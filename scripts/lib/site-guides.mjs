@@ -1124,84 +1124,84 @@ export const guides = [
   {
     id: 'codex-compressed-rollout-recovery',
     published: '2026-11-23',
-    modified: '2026-11-23',
+    modified: '2026-11-30',
     status: 'published',
     locales: {
       zh: {
         slug: 'codex-compressed-rollout-recovery',
         title: 'Codex 会话只剩 .jsonl.zst：Watch 的读取边界与恢复路径 | Watch 指南',
-        description: 'Codex 会把本地线程压缩为同名 .jsonl.zst。Watch 只读未压缩的 .jsonl，因此这些会话不会出现在 sessions / recent / status 里，watch doctor 会把它们计入「读不出目录归属」。本指南说明原因、非空副本与 0 字节副本的区别，以及何时可以让 Codex 重新展开会话。',
+        description: 'Codex 会把本地线程压缩为同名 .jsonl.zst。Watch 的列表与搜索不扫描压缩副本，但不会把它们当成不存在；Node ≥ 22.15 时，已知会话 id 就可以流式解压、只读解析并交接。本指南说明两条恢复路径、0 字节副本的区别，以及列表为什么不逐份解压。',
         h1: 'Codex 会话只剩 .jsonl.zst：Watch 的读取边界与恢复路径',
-        summary: 'Watch 只读取 ~/.codex/sessions 下未压缩的 rollout .jsonl；文件被 Codex 压缩后原 .jsonl 不在、只剩同名 .jsonl.zst，这些会话无法被列出、解析或交接。watch doctor 与列表命令会披露数量，而不是假装它们不存在。若副本确实由 Codex 压缩且内容完好，可尝试在 Codex 里继续该会话并确认 .jsonl 是否重新出现。',
-        answer: 'Codex 压缩本地线程后，原 rollout 只剩 .jsonl.zst；Watch 不读压缩格式，这些会话不会出现在任何列表里。用 watch doctor 看「读不出目录归属」的数量，并在 Codex 里继续该线程触发重新展开。副本是 0 字节时内容已丢失，只能从备份恢复；不要删除或改名 .zst 文件。',
+        summary: 'Watch 列出与搜索会话时只读取 ~/.codex/sessions 下未压缩的 rollout .jsonl，不扫描压缩副本（本机压缩历史可能上千份，逐份解压首行太贵）。未指定 id 时，被 Codex 压缩的会话不会出现在 sessions / recent 里，watch doctor 与列表命令会披露数量，而不是假装它们不存在。Node ≥ 22.15 且已知会话 id 时，watch open / watch prompt / usage 可以流式解压这份副本只读解析并直接交接。0 字节副本内容已丢失。',
+        answer: 'Codex 压缩本地线程后，原 rollout 只剩 .jsonl.zst。列表不扫描压缩副本，但仍会披露数量；已知会话 id 且 Node ≥ 22.15 时，watch open <id> 或 watch prompt <id> 会流式解压并按只读来源解析，可以直接交接。0 字节副本内容已丢失，只能从备份恢复；不要删除或改名 .zst 文件。',
         blocks: [
           {
             type: 'callout',
             tone: 'info',
             title: '核心判断依据',
-            body: 'Watch 读取的是 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl 这类未压缩文件。Codex 压缩本地线程后，原文件不在，同目录只剩同名 .jsonl.zst（例如 rollout-....jsonl.zst）。Watch 不解压、不改写，也不会把「读不出来」讲成「没有这条会话」：列表、status、doctor 与 search 都会披露这一档的数量，并说明它们无法归属到任何目录。',
+            body: 'Watch 读取的是 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl 这类未压缩文件，列出与搜索时不扫描压缩副本：本机压缩历史可能上千份，逐份解压首行太贵。Codex 压缩本地线程后，原文件不在，同目录只剩同名 .jsonl.zst（例如 rollout-....jsonl.zst）。Watch 不会把「读不出来」讲成「没有这条会话」：列表、status、doctor 与 search 都会披露这一档的数量，说明它们无法归属到任何目录，并给出已知会话 id 时的读取入口；Watch 不删除、不改写这份副本。',
           },
           {
             type: 'paragraph',
-            text: 'Codex 的会话归属写在 rollout 首行 session_meta 的 cwd 字段里，而压缩副本无法读取首行，Watch 因此无法判断它属于哪个工作目录。这就是 watch doctor 的「读不出目录归属」与 watch sessions 的 unattributable 字段：它们不是错误，而是「这些文件存在，但这一版看不到里面的内容」。同一台机器上积累大量压缩历史时，这个数量可能很大，属于正常现象。',
+            text: 'Codex 的会话归属写在 rollout 首行 session_meta 的 cwd 字段里。列表阶段 Watch 不打开压缩副本，因此无法判断它属于哪个工作目录——这就是 watch doctor 的「读不出目录归属」与 watch sessions 的 unattributable 字段。Node ≥ 22.15 且已知会话 id 时，Watch 会流式解压取出首行 cwd，再逐行解析出轮次与用量；解压只在内存中进行，不写出任何文件，也不改动 .zst。',
           },
           {
             type: 'paragraph',
-            text: '副本有两种状态，下一步相反。非空副本：如果确实是 Codex 的本地线程压缩且副本完好，在 Codex 里继续该会话可能重新展开为 .jsonl，之后 Watch 才能读取。0 字节副本：内容已经丢失，重新展开也拿不回对话，只能从备份恢复或当作新会话处理。Watch 只 stat 副本是否存在、是否 0 字节，不打开、不解压，因此披露里写的是「若是 Codex 的本地线程压缩且副本完好」。',
+            text: '副本有两种状态，下一步相反，读取能力另有一条运行时前提。非空副本：Node ≥ 22.15 时可用 watch open <id> / watch prompt <id> 直接只读解析并按常规交接；也可以在 Codex 里继续该会话，让它重新展开为 .jsonl，列表就能重新看到它。Node 22.13–22.14 没有内置 zstd 解压，只保留「让原生重新展开」一条路，错误信息会写明版本原因。0 字节副本：内容已经丢失，解压也拿不回对话，只能从备份恢复或当作新会话。副本损坏或只写了一半时，按 id 读取会明确报「无法解压」，不会说会话不存在。',
           },
           {
             type: 'steps',
             items: [
               {
                 title: '步骤 1：确认数量与文件形态',
-                body: '执行 watch doctor --json：storage 里 codex 一行的 count 只统计可读会话，unattributable 给出压缩副本等读不出归属的文件数；文本模式会在会话数旁显示「另有 M 个文件读不出目录归属」。watch sessions --json 与 watch recent --json 带同名字段。警告里会按文件形态写明「只有 .jsonl.zst 压缩副本」或「0 字节的同名压缩副本」，两种情况下一步不同。',
+                body: '执行 watch doctor --json：storage 里 codex 一行的 count 只统计可读会话，unattributable 给出压缩副本等读不出归属的文件数；文本模式会在会话数旁显示「另有 M 个文件读不出目录归属」。watch sessions --json 与 watch recent --json 带同名字段。警告里会按文件形态写明「只有 .jsonl.zst 压缩副本」或「0 字节的同名压缩副本」，并提示已知会话 id 时可用 watch open <id> 只读解析。',
               },
               {
                 title: '步骤 2：区分非空副本与 0 字节副本',
-                body: '找到对应的 .jsonl.zst。非空只说明还有字节，不代表副本完好或可解压；0 字节则说明这份副本没有可恢复的内容，需另找备份。如果该会话是不可用的链尾，watch doctor --json 的 store.brokenTips[].compressedPath 给出副本路径，compressedEmpty 为 true 表示 0 字节。列表的 unattributable 只给文件数。',
+                body: '找到对应的 .jsonl.zst。非空只说明还有字节，不代表副本完好或可解压；0 字节则说明这份副本没有可恢复的内容，需另找备份，任何路径都不会尝试解压。如果该会话是不可用的链尾，watch doctor --json 的 store.brokenTips[].compressedPath 给出副本路径，compressedEmpty 为 true 表示 0 字节。列表的 unattributable 只给文件数。',
               },
               {
-                title: '步骤 3：在 Codex 里继续该会话',
-                body: '在 Codex 中打开或继续该线程。若副本是 Codex 的本地线程压缩且完好，Codex 会把它重新展开为 .jsonl；回到终端执行 watch sessions，这条会话就会重新出现，status / switch / open 也能读到。Watch 不会替你触发展开，也不会改 .zst。',
+                title: '步骤 3：按 id 只读解析（Node ≥ 22.15）',
+                body: 'watch open <id> --to <provider> 或 watch prompt <id> 会流式解压这份副本：首行取 cwd，逐行解析轮次，不产生新的 .jsonl，也不改 .zst。会话 id 就是 rollout 文件名末尾的 UUID。解压失败（损坏、半写或运行时缺少 zstd）会给出对应原因与版本要求，不会静默当成会话不存在；0 字节副本直接按内容已丢失处理。',
               },
               {
-                title: '步骤 4：展开后再交接',
-                body: '拿到重新展开的会话 id 后，按常规路径交接：watch open <id> --to <provider> 或 watch switch <provider>。watch prompt 也不读压缩文件；显式指定该会话时会报错，不生成交接文档。',
+                title: '步骤 4：或让 Codex 重新展开后再交接',
+                body: '如果希望它重新出现在列表里，在 Codex 中打开或继续该线程。副本完好时 Codex 会重新展开为 .jsonl，回到终端执行 watch sessions 就能看到，watch open <id> 也会改读未压缩文件。Watch 不会替你触发展开，也不会改 .zst。',
               },
             ],
           },
           {
             type: 'code',
             language: 'sh',
-            code: '# 1. 只读：数量与原因\nnpm run watch -- doctor --json\nnpm run watch -- sessions --json\n\n# 2. 找到具体文件（原 .jsonl 不在、只剩同名 .zst）\nls ~/.codex/sessions/*/*/*/*.jsonl.zst\n\n# 3. 在 Codex 里继续该会话，让它重新展开；随后 Watch 可列出\nnpm run watch -- sessions --json\n\n# 4. 展开后再交接\nnpm run watch -- open <session-id> --to <provider>',
+            code: '# 1. 只读：数量与原因\nnpm run watch -- doctor --json\nnpm run watch -- sessions --json\n\n# 2. 已知会话 id 时直接只读解析压缩副本（Node >= 22.15）\nnpm run watch -- open <session-id> --to <provider>\nnpm run watch -- prompt <session-id>\n\n# 3. 或者让 Codex 重新展开，列表即可重新看到\nls ~/.codex/sessions/*/*/*/*.jsonl.zst\n\n# 4. 展开后再交接\nnpm run watch -- open <session-id> --to <provider>',
           },
           {
             type: 'callout',
             tone: 'warning',
             title: '边界与不要做的事',
-            body: '1. Watch 不解压、不改写、不删除 .jsonl.zst，也不会替你判断内容是否可解；它只 stat 副本是否存在、是否 0 字节。\n2. .zst 也可能是你自己归档的，Watch 不假定压缩一定是 Codex 做的；「在 Codex 里继续会重新展开」只在确实是 Codex 本地线程压缩且副本完好时成立。\n3. 不要手工解压后放回 sessions 目录：Watch 不校验这种手写文件的形状，Codex 是否接受也没有验证记录。\n4. 不要直接删除或改名 .zst：那是你的原生会话数据，删掉后没有任何恢复路径。\n5. 本指南依据本地文件与 Watch 的披露行为；原生客户端是否接受展开后的会话，按各自版本与平台单独验收，本指南不构成原生验收。',
+            body: '1. 列表不扫描压缩副本是性能取舍；按 id 读取是另一条独立路径，只读取、只在内存解压，不落盘、不改写。\n2. .zst 也可能是你自己归档的，Watch 不假定压缩一定是 Codex 做的；按 id 读取会把任何 zstd 帧当会话尝试解析，解析不出轮次时会明确报错，不会报成功。\n3. 不要手工解压后放回 sessions 目录：Watch 不校验这种手写文件的形状，Codex 是否接受也没有验证记录。\n4. 不要直接删除或改名 .zst：那是你的原生会话数据，删掉后没有任何恢复路径。\n5. 本指南依据本地文件与 Watch 的披露行为；原生客户端是否接受按 id 交接或展开后的会话，按各自版本与平台单独验收，本指南不构成原生验收。',
           },
         ],
         faq: [
           {
             question: 'Watch 会把我的 Codex 会话压缩或删掉吗？',
-            answer: '不会。压缩是 Codex 自己的行为；Watch 不读取、改写或删除 .zst；列出和解析会话时读的是未压缩的 .jsonl。以 Codex 为目标的写入式交接是另一回事，可能新建或更新目标端未压缩的会话文件。',
+            answer: '不会。压缩是 Codex 自己的行为；Watch 只读 .zst（按 id 时在内存中流式解压，不落盘），不改写、不删除。以 Codex 为目标的写入式交接是另一回事，可能新建或更新目标端未压缩的会话文件。',
           },
           {
             question: '为什么 doctor 说「读不出目录归属」，而不是直接说文件被压缩了？',
-            answer: '因为 Watch 只 stat、不打开压缩文件：它能确认原 .jsonl 不在、同名 .zst 在，并把这一档按「压缩副本」写进警告，但无法确认副本内容是否可解，也无法读出 Codex 归属所在的 session_meta 首行。措辞里保留「若是 Codex 的本地线程压缩且副本完好」就是为了不替未验证的事实背书。',
+            answer: '因为列表阶段只 stat、不打开压缩文件：它能确认原 .jsonl 不在、同名 .zst 在，并把这一档按「压缩副本」写进警告，但列表不逐份解压首行，无法读出 Codex 归属所在的 session_meta。已知会话 id 时 watch open <id> 会单独解压并解析，不受列表这一取舍影响。',
           },
           {
             question: '能自己把 .zst 解压回 .jsonl 吗？',
-            answer: '不推荐。那是原生存储目录，手写文件的形状 Watch 不校验，Codex 是否接受也没有验证记录；最稳妥的路径是在 Codex 里继续该会话，让原生自己展开。',
+            answer: '不推荐。那是原生存储目录，手写文件的形状 Watch 不校验，Codex 是否接受也没有验证记录；最稳妥的路径是让原生自己展开，或已知 id 时用 watch open <id> 只读解析、不落盘。',
           },
           {
             question: '0 字节副本和完好副本有什么区别？',
-            answer: '0 字节副本内容已经丢失，重新展开也拿不回对话，只能从备份恢复或当作新会话；完好副本在 Codex 里继续时可能被重新展开为 .jsonl，之后 Watch 就能读取。',
+            answer: '0 字节副本内容已经丢失，解压或重新展开都拿不回对话，只能从备份恢复或当作新会话；完好副本在 Node ≥ 22.15 时可以直接按 id 只读解析，或在 Codex 里继续时被重新展开为 .jsonl，之后列表也能读到。',
           },
           {
             question: '这些压缩会话还能交接给别的 Agent 吗？',
-            answer: '不能直接交接。先让 Codex 重新展开，再按常规路径用 watch open <id> --to <provider> 或 watch switch。交接前仍建议核对工作目录与会话 id，并阅读结果里的 warnings。',
+            answer: '可以，前提是已知会话 id 且 Node ≥ 22.15：watch open <id> --to <provider> 会把压缩副本按只读来源解析并交接；运行时缺少 zstd 或副本损坏时会明确报错并说明原因。若希望它重新出现在列表里，仍需让 Codex 重新展开。交接前建议核对工作目录与会话 id，并阅读结果里的 warnings。',
           },
         ],
         sources: [
@@ -1213,90 +1213,90 @@ export const guides = [
           {
             label: 'Watch repository',
             url: 'https://github.com/can4hou6joeng4/Watch',
-            accessed: '2026-11-23',
+            accessed: '2026-11-30',
           },
           {
             label: 'Watch releases',
             url: 'https://github.com/can4hou6joeng4/Watch/releases',
-            accessed: '2026-11-23',
+            accessed: '2026-11-30',
           },
         ],
       },
       en: {
         slug: 'codex-compressed-rollout-recovery',
         title: 'Codex Sessions Left as .jsonl.zst: Watch Read Boundaries and Recovery | Watch Guide',
-        description: 'Codex compresses local threads into a same-name .jsonl.zst. Watch only reads uncompressed .jsonl, so those sessions do not appear in sessions, recent or status, and watch doctor counts them as unattributable. This guide explains why, what a nonempty or zero-byte copy tells you, and when to try re-expanding it in Codex.',
+        description: 'Codex compresses local threads into a same-name .jsonl.zst. Watch lists and searches do not scan compressed copies, but they never treat those sessions as nonexistent; on Node 22.15 or newer, a known session id can be decompressed in memory, parsed read-only and handed off. This guide explains both recovery paths, the zero-byte case, and why listing does not decompress every copy.',
         h1: 'Codex Sessions Left as .jsonl.zst: Watch Read Boundaries and Recovery',
-        summary: 'Watch reads uncompressed rollout .jsonl files under ~/.codex/sessions. After Codex compresses a local thread, the original .jsonl is gone and only a same-name .jsonl.zst remains; those sessions cannot be listed, parsed or handed off. watch doctor and the list commands disclose the count instead of pretending they do not exist. If Codex compressed the file and the copy is intact, try continuing the session in Codex and check whether the .jsonl reappears.',
-        answer: 'After Codex compresses a local thread, the rollout remains only as a .jsonl.zst; Watch does not read the compressed format, so the session appears in no list. Use watch doctor to see the unattributable count and continue the thread in Codex to trigger re-expansion. A zero-byte copy has lost its content; restore from backup. Do not delete or rename the .zst file.',
+        summary: 'Watch lists and searches sessions by reading uncompressed rollout .jsonl files under ~/.codex/sessions; it does not scan compressed copies, because a local history can hold a thousand of them and decompressing every first line is expensive. Without an id, sessions Codex compressed do not appear in sessions or recent, and watch doctor plus the list commands disclose the count instead of pretending they do not exist. On Node 22.15 or newer, a known session id lets watch open, watch prompt and usage decompress the copy in memory, parse it read-only and hand it off directly. A zero-byte copy has lost its content.',
+        answer: 'After Codex compresses a local thread, the rollout remains only as a .jsonl.zst. Lists do not scan compressed copies but do disclose the count; with a known session id and Node 22.15 or newer, watch open <id> or watch prompt <id> streams, decompresses and parses it as a read-only source, so a direct handoff works. A zero-byte copy has lost its content; restore from backup. Do not delete or rename the .zst file.',
         blocks: [
           {
             type: 'callout',
             tone: 'info',
             title: 'Key Distinction',
-            body: 'Watch reads uncompressed files such as ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl. After Codex compresses a local thread, the original file is gone and only a same-name .jsonl.zst remains in the same directory. Watch does not decompress or rewrite it, and it does not report unreadable as nonexistent: lists, status, doctor and search all disclose the count and say these files cannot be attributed to any directory.',
+            body: 'Watch reads uncompressed files such as ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, and listing and search do not scan compressed copies: a local history can hold a thousand of them, so decompressing every first line is too expensive. After Codex compresses a local thread, the original file is gone and only a same-name .jsonl.zst remains in the same directory. Watch does not report unreadable as nonexistent: lists, status, doctor and search all disclose the count, say these files cannot be attributed to any directory, and point to the known-id read path. Watch never deletes or rewrites the copy.',
           },
           {
             type: 'paragraph',
-            text: 'Codex stores session attribution in the cwd field of the first session_meta line, and a compressed copy cannot have that line read. Watch therefore cannot tell which working directory the session belongs to. That is what the unattributable count in watch doctor and the unattributable field in watch sessions report: not an error, but files that exist while this version cannot see inside them. Large compressed histories can produce a large count, and that is expected.',
+            text: 'Codex stores session attribution in the cwd field of the first session_meta line. During listing Watch does not open compressed copies, so it cannot tell which working directory the session belongs to. That is what the unattributable count in watch doctor and the unattributable field in watch sessions report. On Node 22.15 or newer, a known session id makes Watch stream-decompress the copy, read cwd from the first line, then parse turns and usage line by line; decompression stays in memory, writes no file and never touches the .zst.',
           },
           {
             type: 'paragraph',
-            text: 'A copy has two states with opposite next steps. For a nonempty copy, continuing the session in Codex may re-expand it into .jsonl if Codex made the copy and it is intact. Watch can read the plain file after it reappears. A zero-byte copy has lost its content; re-expansion cannot bring the conversation back, so restore from backup or treat it as a new session. Watch only stats whether a copy exists and whether it is zero bytes; it never opens or decompresses it, which is why the disclosure says it holds only if the copy is intact Codex compression.',
+            text: 'A copy has two states with opposite next steps, plus a runtime precondition for reading. For a nonempty copy on Node 22.15 or newer, watch open <id> or watch prompt <id> parses it read-only and the usual handoff works; alternatively, continuing the session in Codex may re-expand it into .jsonl so lists show it again. Node 22.13 to 22.14 has no built-in zstd decompression, so only the native re-expansion path remains and the error names the version reason. A zero-byte copy has lost its content; decompression cannot bring the conversation back, so restore from backup or treat it as a new session. If the copy is corrupt or half-written, reading by id reports that it cannot be decompressed instead of claiming the session does not exist.',
           },
           {
             type: 'steps',
             items: [
               {
                 title: 'Step 1: Check the count and file shape',
-                body: 'Run watch doctor --json. For codex, count includes only readable sessions while unattributable counts files whose directory cannot be read, such as compressed copies. The text output shows the unattributable total next to the session count. watch sessions --json and watch recent --json carry the same field. The warning names the shape: a same-name .jsonl.zst compressed copy, or a zero-byte same-name copy. The two call for different next steps.',
+                body: 'Run watch doctor --json. For codex, count includes only readable sessions while unattributable counts files whose directory cannot be read, such as compressed copies. The text output shows the unattributable total next to the session count. watch sessions --json and watch recent --json carry the same field. The warning names the shape: a same-name .jsonl.zst compressed copy, or a zero-byte same-name copy, and notes that a known session id can be read with watch open <id>.',
               },
               {
                 title: 'Step 2: Distinguish nonempty copies from zero-byte copies',
-                body: 'Find the matching .jsonl.zst. A nonempty file still has bytes, but that does not prove it is intact or can be decompressed. A zero-byte copy holds no recoverable content; look for a backup. If the session is an unusable chain tip, watch doctor --json shows the copy path in store.brokenTips[].compressedPath and sets compressedEmpty to true for a zero-byte copy. The list field unattributable only reports counts.',
+                body: 'Find the matching .jsonl.zst. A nonempty file still has bytes, but that does not prove it is intact or can be decompressed. A zero-byte copy holds no recoverable content; look for a backup, and no path attempts to decompress it. If the session is an unusable chain tip, watch doctor --json shows the copy path in store.brokenTips[].compressedPath and sets compressedEmpty to true for a zero-byte copy. The list field unattributable only reports counts.',
               },
               {
-                title: 'Step 3: Continue the session in Codex',
-                body: 'Open or continue the thread in Codex. If the copy is intact Codex local thread compression, Codex re-expands it into .jsonl. Run watch sessions afterward and the session appears again; status, switch and open can read it too. Watch never triggers the re-expansion and never touches the .zst.',
+                title: 'Step 3: Parse by id, read-only (Node 22.15 or newer)',
+                body: 'watch open <id> --to <provider> or watch prompt <id> stream-decompresses the copy, reads cwd from the first line and parses turns without creating a new .jsonl or touching the .zst. The session id is the UUID at the end of the rollout file name. A decompression failure (corrupt, half-written, or no zstd in the runtime) reports the cause and version requirement instead of silently treating the session as absent; a zero-byte copy is handled as lost content.',
               },
               {
-                title: 'Step 4: Hand off after re-expansion',
-                body: 'Once you have the re-expanded session id, use the usual paths: watch open <id> --to <provider> or watch switch <provider>. watch prompt does not read the compressed file either. If you specify that session, it reports an error and produces no handoff document.',
+                title: 'Step 4: Or re-expand in Codex, then hand off',
+                body: 'If you want the session back in lists, open or continue the thread in Codex. When the copy is intact, Codex re-expands it into .jsonl; watch sessions then shows it and watch open <id> reads the plain file. Watch never triggers the re-expansion and never touches the .zst.',
               },
             ],
           },
           {
             type: 'code',
             language: 'sh',
-            code: '# 1. Read-only: count and cause\nnpm run watch -- doctor --json\nnpm run watch -- sessions --json\n\n# 2. Find the files (the original .jsonl is gone; only .zst remains)\nls ~/.codex/sessions/*/*/*/*.jsonl.zst\n\n# 3. Continue the session in Codex to re-expand it; Watch can then list it\nnpm run watch -- sessions --json\n\n# 4. Hand off after re-expansion\nnpm run watch -- open <session-id> --to <provider>',
+            code: '# 1. Read-only: count and cause\nnpm run watch -- doctor --json\nnpm run watch -- sessions --json\n\n# 2. With a known session id, parse the compressed copy read-only (Node >= 22.15)\nnpm run watch -- open <session-id> --to <provider>\nnpm run watch -- prompt <session-id>\n\n# 3. Or re-expand in Codex so lists show it again\nls ~/.codex/sessions/*/*/*/*.jsonl.zst\n\n# 4. Hand off after re-expansion\nnpm run watch -- open <session-id> --to <provider>',
           },
           {
             type: 'callout',
             tone: 'warning',
             title: 'Boundaries and What Not To Do',
-            body: '1. Watch does not decompress, rewrite or delete .jsonl.zst, and it does not judge whether the content can be decoded; it only stats existence and zero size.\n2. A .zst file may also be your own archive. Watch does not assume Codex produced it, so the re-expansion path holds only for intact Codex local thread compression.\n3. Do not decompress by hand and put the result back into the sessions directory: Watch does not validate hand-made files, and Codex acceptance has no verification record.\n4. Do not delete or rename the .zst: it is your native session data, and deleting it leaves no recovery path.\n5. This guide follows local files and Watch disclosure behavior. Whether a native client accepts a re-expanded session is validated per version and platform separately, and this guide is not native acceptance.',
+            body: '1. Listing does not scan compressed copies for performance; reading by id is a separate path that only reads and decompresses in memory, writing nothing and rewriting nothing.\n2. A .zst file may also be your own archive. Watch does not assume Codex produced it; reading by id treats any zstd frame as a session to parse, and if no turns come out it reports an error rather than success.\n3. Do not decompress by hand and put the result back into the sessions directory: Watch does not validate hand-made files, and Codex acceptance has no verification record.\n4. Do not delete or rename the .zst: it is your native session data, and deleting it leaves no recovery path.\n5. This guide follows local files and Watch disclosure behavior. Whether a native client accepts a by-id handoff or a re-expanded session is validated per version and platform separately, and this guide is not native acceptance.',
           },
         ],
         faq: [
           {
             question: 'Does Watch compress or delete my Codex sessions?',
-            answer: 'No. Compression is Codex behavior. Watch does not read, rewrite, or delete .zst files; listing and parsing use uncompressed .jsonl. A write-enabled handoff into Codex is separate and may create or update an uncompressed target session file.',
+            answer: 'No. Compression is Codex behavior. Watch only reads .zst files (stream-decompressed in memory for a known id), and it never rewrites or deletes them. A write-enabled handoff into Codex is separate and may create or update an uncompressed target session file.',
           },
           {
             question: 'Why does doctor say the directory cannot be attributed instead of saying the file is compressed?',
-            answer: 'Because Watch only stats the compressed file and never opens it. It can confirm the original .jsonl is gone and a same-name .zst exists, and its warning names that compressed-copy case, but it cannot confirm the copy decodes or read the session_meta first line that holds attribution. The wording stays conditional so it does not vouch for an unverified fact.',
+            answer: 'Because listing only stats a compressed file and never opens it. It can confirm the original .jsonl is gone and a same-name .zst exists, and its warning names that compressed-copy case, but listing does not decompress every first line to read the session_meta that holds attribution. With a known id, watch open <id> decompresses and parses that one file and is not bound by the listing tradeoff.',
           },
           {
             question: 'Can I decompress the .zst back into a .jsonl myself?',
-            answer: 'Not recommended. That is the native storage directory; Watch does not validate hand-made files, and Codex acceptance has no verification record. The safer path is continuing the session in Codex and letting the native client re-expand it.',
+            answer: 'Not recommended. That is the native storage directory; Watch does not validate hand-made files, and Codex acceptance has no verification record. The safer paths are letting the native client re-expand it, or using watch open <id> read-only when the id is known, without writing anything to disk.',
           },
           {
             question: 'What is the difference between a zero-byte copy and an intact copy?',
-            answer: 'A zero-byte copy has lost its content; re-expansion cannot bring the conversation back, so restore from backup or treat it as a new session. An intact copy may be re-expanded when you continue the session in Codex, after which Watch can read it.',
+            answer: 'A zero-byte copy has lost its content; neither decompression nor re-expansion brings the conversation back, so restore from backup or treat it as a new session. An intact copy can be parsed read-only by id on Node 22.15 or newer, or re-expanded when you continue the session in Codex, after which lists can read it too.',
           },
           {
             question: 'Can these compressed sessions still be handed off to another agent?',
-            answer: 'Not directly. Re-expand in Codex first, then use watch open <id> --to <provider> or watch switch. Before handing off, still check the session id and working directory and read the warnings in the result.',
+            answer: 'Yes, when the session id is known and Node is 22.15 or newer: watch open <id> --to <provider> parses the compressed copy as a read-only source and hands it off. A missing zstd runtime or a corrupt copy reports an error with the cause. To rediscover the session through lists, it still has to be re-expanded in Codex. Before handing off, check the working directory and session id and read the warnings in the result.',
           },
         ],
         sources: [
@@ -1308,12 +1308,12 @@ export const guides = [
           {
             label: 'Watch repository',
             url: 'https://github.com/can4hou6joeng4/Watch',
-            accessed: '2026-11-23',
+            accessed: '2026-11-30',
           },
           {
             label: 'Watch releases',
             url: 'https://github.com/can4hou6joeng4/Watch/releases',
-            accessed: '2026-11-23',
+            accessed: '2026-11-30',
           },
         ],
       },
