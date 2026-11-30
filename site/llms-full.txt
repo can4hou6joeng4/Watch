@@ -192,5 +192,7 @@ Watch (Chinese: 值更, also called AgentRelay) is a free, local-only CLI and ma
   A: A zero-byte copy has lost its content; neither decompression nor re-expansion brings the conversation back, so restore from backup or treat it as a new session. An intact copy can be parsed read-only by id on Node 22.15 or newer, or re-expanded when you continue the session in Codex, after which lists can read it too.
 - **Q: Can these compressed sessions still be handed off to another agent?**
   A: Yes, when the session id is known and Node is 22.15 or newer: watch open <id> --to <provider> parses the compressed copy as a read-only source and hands it off. A missing zstd runtime or a corrupt copy reports an error with the cause. To rediscover the session through lists, it still has to be re-expanded in Codex. Before handing off, check the working directory and session id and read the warnings in the result.
+- **Q: Can lists show compressed sessions on demand?**
+  A: Yes, on Node 22.15 or newer: watch sessions --include-compressed attributes each copy by session_meta.cwd and lists only those in the current directory, marked compressed: true, without previews; updatedAt is the compression time. Corrupt or zero-byte copies are disclosed in warnings without blocking other entries. Default listing is unchanged.
 
 ---
