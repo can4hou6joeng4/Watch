@@ -1147,6 +1147,10 @@ export const guides = [
           },
           {
             type: 'paragraph',
+            text: 'watch sessions --include-compressed 可以按需列出压缩副本：只流式解压首行读取 session_meta.cwd，命中当前目录的条目标为 compressed: true，不生成预览；updatedAt 是副本文件的修改时间，也就是压缩发生的时间。默认列表仍不扫描压缩副本，运行时同样要求 Node ≥ 22.15。',
+          },
+          {
+            type: 'paragraph',
             text: '副本有两种状态，下一步相反，读取能力另有一条运行时前提。非空副本：Node ≥ 22.15 时可用 watch open <id> / watch prompt <id> 直接只读解析并按常规交接；也可以在 Codex 里继续该会话，让它重新展开为 .jsonl，列表就能重新看到它。Node 22.13–22.14 没有内置 zstd 解压，只保留「让原生重新展开」一条路，错误信息会写明版本原因。0 字节副本：内容已经丢失，解压也拿不回对话，只能从备份恢复或当作新会话。副本损坏或只写了一半时，按 id 读取会明确报「无法解压」，不会说会话不存在。',
           },
           {
@@ -1203,6 +1207,10 @@ export const guides = [
             question: '这些压缩会话还能交接给别的 Agent 吗？',
             answer: '可以，前提是已知会话 id 且 Node ≥ 22.15：watch open <id> --to <provider> 会把压缩副本按只读来源解析并交接；运行时缺少 zstd 或副本损坏时会明确报错并说明原因。若希望它重新出现在列表里，仍需让 Codex 重新展开。交接前建议核对工作目录与会话 id，并阅读结果里的 warnings。',
           },
+          {
+            question: '能让列表按需显示压缩会话吗？',
+            answer: '可以（Node ≥ 22.15）：watch sessions --include-compressed 按 session_meta.cwd 归因，只列出属于当前目录的副本，条目标为 compressed: true，不生成预览；updatedAt 是压缩时间。损坏或 0 字节副本只进警告，不阻断其他条目。默认列表不变。',
+          },
         ],
         sources: [
           {
@@ -1239,6 +1247,10 @@ export const guides = [
           {
             type: 'paragraph',
             text: 'Codex stores session attribution in the cwd field of the first session_meta line. During listing Watch does not open compressed copies, so it cannot tell which working directory the session belongs to. That is what the unattributable count in watch doctor and the unattributable field in watch sessions report. On Node 22.15 or newer, a known session id makes Watch stream-decompress the copy, read cwd from the first line, then parse turns and usage line by line; decompression stays in memory, writes no file and never touches the .zst.',
+          },
+          {
+            type: 'paragraph',
+            text: 'watch sessions --include-compressed can list compressed copies on demand. It stream-decompresses only the first line for session_meta.cwd, marks matching entries with compressed: true, and skips previews; updatedAt is the modification time of the copy, which is when compression happened. Default listing still does not scan compressed copies, and the runtime still requires Node 22.15 or newer.',
           },
           {
             type: 'paragraph',
@@ -1297,6 +1309,10 @@ export const guides = [
           {
             question: 'Can these compressed sessions still be handed off to another agent?',
             answer: 'Yes, when the session id is known and Node is 22.15 or newer: watch open <id> --to <provider> parses the compressed copy as a read-only source and hands it off. A missing zstd runtime or a corrupt copy reports an error with the cause. To rediscover the session through lists, it still has to be re-expanded in Codex. Before handing off, check the working directory and session id and read the warnings in the result.',
+          },
+          {
+            question: 'Can lists show compressed sessions on demand?',
+            answer: 'Yes, on Node 22.15 or newer: watch sessions --include-compressed attributes each copy by session_meta.cwd and lists only those in the current directory, marked compressed: true, without previews; updatedAt is the compression time. Corrupt or zero-byte copies are disclosed in warnings without blocking other entries. Default listing is unchanged.',
           },
         ],
         sources: [
