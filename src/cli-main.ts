@@ -1492,6 +1492,14 @@ async function cmdOpen(
       // warnings 是降级原因（复用扫描失败、链上配对读不出等），只出现在 --json 里的话，
       // 文本模式的用户看不到「为什么是新建」
       for (const warning of checked.warnings ?? []) console.error(`提示: ${escapeControlChars(warning)}`);
+      // `compressed` 一直只进 --json（第 620 轮起不可写档由 blocked 文案说明），可写档的文本
+      // 只剩「可写入」三个字：读者会把「这次不用写」听成「这个文件可写」。零增量恢复确实不需要
+      // 写文件，但之后要写入前仍得让原生展开——这句只在可写档补，不可写档已有 blocked 说明。
+      if (checked.compressed && checked.writable !== false) {
+        console.error(
+          '提示: 目标会话文件是 .jsonl.zst 压缩副本：这次零增量恢复不需要写入；之后需要写入前，先在原生里继续一次让它重新展开为 .jsonl',
+        );
+      }
       if (!checked.writable) {
         for (const line of [checked.error, checked.blocked?.hint]) if (line) console.error(escapeControlChars(line));
         process.exit(1);
@@ -1531,6 +1539,14 @@ async function cmdOpen(
     // 原始命令留在 JSON；文本转义控制字符，交付限制已在 warnings 披露。
     for (const warning of result.warnings ?? []) console.error(`提示: ${escapeControlChars(warning)}`);
     for (const n of result.notes ?? []) console.log(escapeControlChars(n));
+    // `--json` 一直有 `compressed`，文本只有 cd 与 resume 两行：读者不知道这个会话文件是
+    // 压缩副本，也就不知道 Watch 是按解压流只读解析的（resume 后原生会重新展开）。
+    // 与 sessions / recent / inspect 的标记同一事实，走 stderr，不污染可复制的两行命令。
+    if (result.compressed) {
+      console.error(
+        '提示: 这个会话文件是 .jsonl.zst 压缩副本：Watch 按解压流只读解析（轮次与用量来自副本），不会写入它；resume 后原生会重新展开为 .jsonl',
+      );
+    }
     console.log(escapeControlChars(result.cd ?? ''));
     console.log(escapeControlChars(result.resumeCommand ?? ''));
   } catch (error) {
