@@ -69,6 +69,8 @@ The images below were generated from synthetic sessions in an isolated environme
 </tr>
 </table>
 
+In the desktop Recent Sessions sidebar, compressed sessions are labeled “压缩副本” (compressed copy) with a “压缩于…” (compressed at…) time. This is the copy file modification time, not the last conversation time.
+
 ## Install
 
 The CLI and desktop app both require **Node ≥ 22.13** at runtime, plus whichever agent CLIs you use. Both `package.json` files declare the same floor in `engines.node`, so npm can warn about a mismatch at install time; the CLI entry point also has its own version guard. Reading a compressed Codex session (`.jsonl.zst`) by id additionally needs the built-in zstd decompression in Node ≥ 22.15; below that version the copies still have only the re-expand-in-Codex path, and the output states the version reason.

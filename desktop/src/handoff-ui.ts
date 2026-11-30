@@ -225,6 +225,11 @@ export function recentView(
   const parts: string[] = [];
   if (skipped.length) parts.push(`这几家本次没有读出会话：${skipped.join(' / ')}；下面的近期列表因此不完整`);
   parts.push(...warnings);
+  // recent 的 JSON 以 compressed 标出副本，但时间语义提示只在 CLI 文本模式输出。
+  // 桌面从映射表拿到这些条目时也要说明，避免把压缩时间误当成最后一次对话时间。
+  if (data?.ok !== false && items.some((item) => item !== null && typeof item === 'object' && (item as { compressed?: unknown }).compressed === true)) {
+    parts.push('列表含压缩副本：所标时间为文件压缩时间，不代表最后一次对话。');
+  }
 
   let error: string | null = null;
   if (data && data.ok === false) {
