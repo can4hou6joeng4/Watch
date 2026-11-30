@@ -190,6 +190,24 @@ export function historyCompressedNote(data: {
 }
 
 /**
+ * 「接力记录」页的链记录已展开说明（`status --json` 的 `chainTip.expanded`）。
+ *
+ * 记录里仍是 `.jsonl.zst`，但原生已把同一会话重新展开为同名明文：当前文件可读可写，
+ * 与 `historyCompressedNote()` 的只读边界相反。历史行仍按记录形态标「压缩副本」，
+ * 不说清会被当成链尾仍是压缩副本。失败或历史读不出来不提示；只认严格 `true`。
+ */
+export function historyExpandedNote(data: {
+  ok?: unknown; chainTip?: unknown; historyAvailable?: unknown; historyFailed?: unknown;
+} | null | undefined): string | null {
+  if (data == null || typeof data !== 'object') return null;
+  if (data.ok === false || data.historyAvailable === false || data.historyFailed === true) return null;
+  const tip = data.chainTip;
+  if (tip == null || typeof tip !== 'object') return null;
+  if ((tip as { expanded?: unknown }).expanded !== true) return null;
+  return '链记录里仍写着 .jsonl.zst，但原生已把该会话重新展开为同名明文：这次按明文显示，resume 与后续写入都可用；下一次 switch 会把链记录改指到明文';
+}
+
+/**
  * 接力记录行的压缩标记（`status --json` 的 `history[].compressed`）。
  *
  * 表示该条切换记录的目标路径本身是 `.jsonl.zst`；原生重新展开不会回写旧记录，

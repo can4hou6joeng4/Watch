@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ArrowDownLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ClipboardPaste, Copy, FileText, Folder, History, Info, LoaderCircle, Monitor, Moon, RefreshCw, Search, Settings2, ShieldCheck, Sun, SunMoon, Terminal, Workflow, X } from 'lucide-react';
 import { assertSameCodexImportPlan, beginCodexOpen, completeCodexOpen, failCodexOpen, importedCodexThreadId, parseCodexImportResult, viewForCodexImportResult, type CodexImportResult, type CodexImportView } from './codex-import.js';
-import { AGENTS, assertTerminalTextSafe, blockedHeading, buildCommandView, escapeControlChars, handoffRoute, historyCompressedNote, historyEntryCompressed, historyView, lineageSummary, parsePrecheckBlocked, parseThemePreference, precheckCompressedNote, providerDetectFailures, recentStateFromError, recentStateFromView, recentStateLoading, recentView, resolveTheme, sourceCompressedNote, sourceWarnings, terminalTextProblem, THEME_OPTIONS, usableTerminals, type LineageSummary, type ProviderDetectFailure, type PrecheckResponse, type RecentState, type ThemePreference } from './handoff-ui.js';
+import { AGENTS, assertTerminalTextSafe, blockedHeading, buildCommandView, escapeControlChars, handoffRoute, historyCompressedNote, historyEntryCompressed, historyExpandedNote, historyView, lineageSummary, parsePrecheckBlocked, parseThemePreference, precheckCompressedNote, providerDetectFailures, recentStateFromError, recentStateFromView, recentStateLoading, recentView, resolveTheme, sourceCompressedNote, sourceWarnings, terminalTextProblem, THEME_OPTIONS, usableTerminals, type LineageSummary, type ProviderDetectFailure, type PrecheckResponse, type RecentState, type ThemePreference } from './handoff-ui.js';
 import { version as appVersion } from '../package.json';
 import './App.css';
 
@@ -188,7 +188,7 @@ export default function App() {
         setHistory(view.entries as Record[]);
         setHistoryLineage(lineageSummary(data));
         setHistoryWarnings(view.warnings);
-        setHistoryTip(historyCompressedNote(data) ?? '');
+        setHistoryTip(historyExpandedNote(data) ?? historyCompressedNote(data) ?? '');
         if (view.error) setHistoryError(view.error);
       })
       .catch((error) => { if (version === historyRequest.current) setHistoryError(message(error)); });
