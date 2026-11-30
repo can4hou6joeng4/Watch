@@ -11,12 +11,13 @@ import { promisify } from 'node:util';
 import { digestFile } from '../../core/atomic.js';
 import type { FileDigest } from '../../core/atomic.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
-import { describePathReadFailureReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
+import { describePathReadFailureReason, isMissingPathError } from '../../core/read-text.js';
 import {
   CodexCompressedReadError,
   COMPRESSED_ROLLOUT_SUFFIX,
   compressedRolloutSupport,
   isCompressedRolloutPath,
+  iterateRolloutLines,
   readFirstCompressedLine,
 } from './compressed.js';
 import type { ListSessionsOptions, ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
@@ -354,7 +355,7 @@ export async function listCodexRollouts(
       // 把它当「最近聊过」排序会误导，显式说出来。
       options.onWarning?.(
         '列表中的压缩会话来自 .jsonl.zst 副本，mtime 是副本文件的修改时间（压缩发生的时刻），不是最后一次对话时间；' +
-          '已知会话 id 时可用 watch open <id> 或 watch prompt <id> 只读解析，让它在原生端重新展开后会回到普通列表',
+          '预览只解压到首条用户消息（命中即停），不会整份解压；已知会话 id 时可用 watch open <id> 或 watch prompt <id> 只读解析，让它在原生端重新展开后会回到普通列表',
       );
     }
     if (compressedProblems.length) {
@@ -371,9 +372,8 @@ export async function listCodexRollouts(
   }
   return Promise.all(
     items.map(async (item) => {
-      // 压缩副本只为归因读首行：整份解压取预览会让 --include-compressed 的代价失守，
-      // 预览留给按 id 的 watch open / watch prompt。
-      if (item.compressed) return item;
+      // 压缩副本的预览同样流式解压，但命中首条用户消息就停：通常只需读出开头几条记录，
+      // 不会整份解压；解压失败按 previewError 披露，不吞成「这条会话没有内容」。
       const { text, error } = await codexFirstUserText(item.ref.filePath);
       return { ...item, preview: text ?? undefined, ...(error ? { previewError: error } : {}) };
     }),
@@ -616,8 +616,8 @@ export async function findCodexSessionById(
 
 async function codexFirstUserText(filePath: string): Promise<{ text: string | null; error?: string }> {
   try {
-    // 逐行流式读取、命中首条用户消息就停：rollout 会累积整条会话的全部事件，预览只需要最前面几条
-    for await (const line of iterateFileLines(filePath)) {
+    // 逐行流式读取、命中首条用户消息就停：普通 rollout 不整份读，压缩副本也不整份解压
+    for await (const line of iterateRolloutLines(filePath)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       const record = parseJsonObject(trimmed);
