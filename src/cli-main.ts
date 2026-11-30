@@ -1888,13 +1888,20 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
       const locations = store.listSessionLocations({ limit: limit * 2, ...(cwdGiven ? { cwd } : {}) });
       for (const loc of locations) {
         const key = `${loc.provider}:${loc.sessionId}`;
+        // 解析失败时 catch 里的原因要指向真正 stat 过的路径；默认先记原路径
+        let locationPath = loc.filePath;
         try {
-          const st = await stat(loc.filePath);
+          // 映射记录可能还写着 `.jsonl.zst`，而原生继续该会话时已把它重新展开成同名明文：
+          // 这时 stat 旧路径只会得到 ENOENT，再指望原生扫描补回来——可它排在列表上限之外时
+          // 就彻底消失了。先解析明文再 stat；映射本身不改（只读命令不写库），下一次反查会更新。
+          const expandedLocation = await expandedCompressedSibling(loc.filePath);
+          if (expandedLocation) locationPath = expandedLocation;
+          const st = await stat(locationPath);
           if (!st.isFile()) {
             // 路径还在，但被同名目录 / 设备文件占住：既不是「已删除」（原生扫描也列不出来），
             // 也不是能用的会话。静默跳过会让它从「近期」里凭空消失
             warnings.push(
-              `${loc.provider} 会话 ${escapeControlChars(loc.sessionId)} 的映射记录指向的路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(loc.filePath)}；已跳过映射命中，先恢复该路径再重试`,
+              `${loc.provider} 会话 ${escapeControlChars(loc.sessionId)} 的映射记录指向的路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(locationPath)}；已跳过映射命中，先恢复该路径再重试`,
             );
             continue;
           }
@@ -1908,7 +1915,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
             // 映射记录指向 `.jsonl.zst` 压缩副本时（adopt / open 记下的）也要标出来：
             // 原生扫描的同类条目带 `compressed`，映射命中的这条以前不带，同一份列表里
             // 一个标一个不标；mtime 同样是压缩时间而不是最后一次对话时间，文本提示靠它触发
-            ...(isCompressedSessionPath(loc.filePath) ? { compressed: true as const } : {}),
+            ...(isCompressedSessionPath(locationPath) ? { compressed: true as const } : {}),
           });
         } catch (error) {
           // 文件确实没了：交给原生扫描，它还能按目录重新列出来。
@@ -1917,7 +1924,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
           if (code !== 'ENOENT' && code !== 'ENOTDIR') {
             // 原因要翻成中文：`EACCES: permission denied, stat '…'` 这类原文看不出该修权限还是路径
             warnings.push(
-              `${loc.provider} 会话 ${escapeControlChars(loc.sessionId)} 的映射记录无法确认文件状态（${escapeControlChars(loc.filePath)}）：${describeSessionReadFailureReason(error)}；已跳过映射命中，先确认该路径是否可读再重试`,
+              `${loc.provider} 会话 ${escapeControlChars(loc.sessionId)} 的映射记录无法确认文件状态（${escapeControlChars(locationPath)}）：${describeSessionReadFailureReason(error)}；已跳过映射命中，先确认该路径是否可读再重试`,
             );
           }
         }
