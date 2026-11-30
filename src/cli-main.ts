@@ -1736,7 +1736,7 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
       const hasCompressed = g.sessions.some((s) => s.compressed);
       console.log(
         `${g.provider}${g.capped ? '（已达列表上限，更早的会话未列出）' : ''}` +
-          `${hasCompressed ? '（含压缩副本；mtime 是压缩发生的时间）' : ''}:`,
+          `${hasCompressed ? '（含压缩副本；mtime 是压缩发生的时间，预览解压到首条用户消息即停）' : ''}:`,
       );
       for (const s of g.sessions) {
         console.log(`  ${escapeControlChars(s.ref.sessionId)}  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}`);
@@ -1763,7 +1763,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
     previewError?: string;
     /** `previewError` 属于 0 字节档：内容已丢失，脚本不必解析中文 */
     emptyFile?: true;
-    /** `--include-compressed` 列出的 Codex 压缩副本；无预览，mtime 是压缩时间 */
+    /** `--include-compressed` 列出的 Codex 压缩副本；预览有界（解压到首条用户消息即停），mtime 是压缩时间 */
     compressed?: true;
   };
   // 用 Map 而不是数组 + Set：同一会话可能先由映射表命中、再被原生扫描命中，
@@ -1918,7 +1918,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
   }
   for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);
   if (!json && final.some((s) => s.compressed)) {
-    console.error('提示: 含压缩副本；mtime 是压缩发生的时间，这类条目没有预览（按 id 用 watch open / watch prompt 读取内容）');
+    console.error('提示: 含压缩副本；mtime 是压缩发生的时间，预览只解压到首条用户消息（命中即停）；完整内容按 id 用 watch open / watch prompt 读取');
   }
   if (unavailable.length) console.error(`未读取: ${unavailable.join('、')}（读取失败，已跳过）`);
   if (truncated) {
