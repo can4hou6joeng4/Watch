@@ -17,7 +17,7 @@ export const FLAGS_BY_COMMAND: Record<string, string[]> = {
   status: ['chain'],
   switch: ['chain'],
   adopt: ['chain', 'session'],
-  sessions: ['chain'],
+  sessions: ['chain', 'include-compressed'],
   recent: ['limit'],
   providers: [],
   capabilities: [],
@@ -171,7 +171,7 @@ export function closestCommand(input: string, candidates: readonly string[] = CO
  * 以及 `--chian` 拼错时最接近哪一个。两张表与解析分支的一致性由回归逐个 flag 实跑核对。
  */
 export const VALUE_FLAGS: readonly string[] = ['cwd', 'session', 'chain', 'from', 'provider', 'to', 'profile', 'last', 'limit'];
-export const BOOLEAN_FLAGS: readonly string[] = ['json', 'check', 'strict', 'since-compact', 'reset-index', 'help', 'version'];
+export const BOOLEAN_FLAGS: readonly string[] = ['json', 'check', 'strict', 'since-compact', 'reset-index', 'include-compressed', 'help', 'version'];
 export const FLAG_NAMES: readonly string[] = [...VALUE_FLAGS, ...BOOLEAN_FLAGS];
 
 /**

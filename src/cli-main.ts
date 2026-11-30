@@ -77,7 +77,8 @@ function usageText(): string {
   watch status [--json] [--cwd <path>] [--chain <id|name>]
   watch switch <provider> [--json] [--cwd <path>] [--chain <id|name>]
   watch adopt <provider> [--json] [--cwd <path>] [--chain <id|name>] [--session <id>]
-  watch sessions [--json] [--cwd <path>] [--chain <id|name>]
+  watch sessions [--json] [--cwd <path>] [--chain <id|name>] [--include-compressed]
+                                                    列原生会话；--include-compressed 另列出只有 .jsonl.zst 的 Codex 会话（需 Node ≥ 22.15，mtime 是压缩时间）
   watch recent [--json] [--cwd <path>] [--limit <n>]
   watch providers [--json]
   watch capabilities [--json]                       各 Agent 的读写能力矩阵（代码事实，不探测本机 CLI）
@@ -485,6 +486,7 @@ function parseArgs(argv: string[]): {
   last?: number;
   sinceCompact: boolean;
   resetIndex: boolean;
+  includeCompressed: boolean;
   check: boolean;
   strict: boolean;
   limit?: number;
@@ -508,6 +510,7 @@ function parseArgs(argv: string[]): {
   let last: number | undefined;
   let sinceCompact = false;
   let resetIndex = false;
+  let includeCompressed = false;
   let check = false;
   let strict = false;
   let limit: number | undefined;
@@ -642,6 +645,12 @@ function parseArgs(argv: string[]): {
       resetIndex = true;
       continue;
     }
+    // 只对 sessions 有意义；其它命令由 FLAGS_BY_COMMAND 拒绝。默认不扫描 Codex 的
+    // `.jsonl.zst`（要为每份副本解压首行），显式要求时才并入并披露范围。
+    if (a === '--include-compressed') {
+      includeCompressed = true;
+      continue;
+    }
     if (a === '--limit') {
       const raw = takeValue('--limit');
       // Number() 会接受 '0x10'（16）与 ' 3'（3）：用户只想给十进制条数，别猜他的意思
@@ -675,6 +684,7 @@ function parseArgs(argv: string[]): {
     ...(last !== undefined ? ['last'] : []),
     ...(sinceCompact ? ['since-compact'] : []),
     ...(resetIndex ? ['reset-index'] : []),
+    ...(includeCompressed ? ['include-compressed'] : []),
     ...(limit !== undefined ? ['limit'] : []),
   ];
   return {
@@ -695,6 +705,7 @@ function parseArgs(argv: string[]): {
     last,
     sinceCompact,
     resetIndex,
+    includeCompressed,
     check,
     strict,
     limit,
@@ -1477,7 +1488,7 @@ async function cmdOpen(
   }
 }
 
-async function cmdSessions(cwd: string, json: boolean, chain?: string): Promise<void> {
+async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCompressed = false): Promise<void> {
   const adapters = listAdapters();
   const store = openStore();
   const warnings: string[] = [];
@@ -1553,7 +1564,7 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string): Promise<
     const failedProviders = new Set<string>();
     // 「归属那一行坏了」的条目不属于任何目录，列表里根本不会出现：放在这里披露，
     // 否则「这个目录就这些会话」是一句假结论（doctor 会说明，但用户看的是列表）
-    const unattributableStats = await collectUnattributable(adapters);
+    const unattributableStats = await collectUnattributable(adapters, { includeCompressed });
     for (const stat of unattributableStats) warnings.push(unattributableWarning(stat, cwd));
     const groups = await Promise.all(
       adapters
@@ -1561,13 +1572,16 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string): Promise<
         .map(async (a) => {
           // 单个 provider 读失败（opencode 库损坏/被占用等）不拖垮整张列表
           let sessions: Awaited<ReturnType<NonNullable<typeof a.listSessions>>> = [];
+          // 整份列表级的覆盖说明（如 --include-compressed 的运行时前提、压缩副本的 mtime 语义）
+          // 先收集在组内，等 Promise.all 之后再按适配器注册序追加，避免输出顺序随机。
+          const groupWarnings: string[] = [];
           try {
-            sessions = await a.listSessions!(cwd);
+            sessions = await a.listSessions!(cwd, { includeCompressed, onWarning: (message) => groupWarnings.push(message) });
           } catch (error) {
             failedProviders.add(a.id);
             // 只报 provider id，用户看不出是权限、库损坏还是路径问题，也就无从修
             warnings.push(`${a.id} 会话列表读取失败：${error instanceof Error ? error.message : String(error)}`);
-            return { provider: a.id, sessions: [] };
+            return { provider: a.id, sessions: [] as typeof sessions, warnings: groupWarnings };
           }
           const ids = bound.get(a.id);
           // --chain 时只保留链上绑定过的会话：没绑定的 provider 不能把自家全部会话混进「这条链」
@@ -1639,12 +1653,17 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string): Promise<
           return {
             provider: a.id,
             sessions: linked,
+            warnings: groupWarnings,
             ...(capped ? { capped: true } : {}),
           };
         }),
     );
+    // 整份列表级的扫描说明按适配器注册序追加；不随 result 一起输出，避免把内部字段写进 --json 契约
+    for (const g of groups) warnings.push(...g.warnings);
     for (const a of adapters) if (a.listSessions && failedProviders.has(a.id)) unavailable.push(a.id);
-    const result = groups.filter((g) => g.sessions.length > 0);
+    const result = groups
+      .filter((g) => g.sessions.length > 0)
+      .map((g) => ({ provider: g.provider, sessions: g.sessions, ...(g.capped ? { capped: true as const } : {}) }));
     // 零会话 + `--cwd` 只是同一个目录的另一种写法：正文的「未发现会话」会被当成「真的没聊过」，
     // 而会话可能全记在 realpath 那种写法下（软链 / 大小写），先给可照抄的路径
     if (!result.length) {
@@ -1713,9 +1732,13 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string): Promise<
       return;
     }
     for (const g of result) {
-      console.log(`${g.provider}${g.capped ? '（已达列表上限，更早的会话未列出）' : ''}:`);
+      const hasCompressed = g.sessions.some((s) => s.compressed);
+      console.log(
+        `${g.provider}${g.capped ? '（已达列表上限，更早的会话未列出）' : ''}` +
+          `${hasCompressed ? '（含压缩副本；mtime 是压缩发生的时间）' : ''}:`,
+      );
       for (const s of g.sessions) {
-        console.log(`  ${escapeControlChars(s.ref.sessionId)}  mtime=${fmtTime(s.updatedAt)}`);
+        console.log(`  ${escapeControlChars(s.ref.sessionId)}  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}`);
         if (s.preview) console.log(`    ${escapeControlChars(s.preview)}`);
       }
     }
@@ -3748,7 +3771,7 @@ async function main(): Promise<void> {
     await runImportCodex(process.argv.slice(3));
     return;
   }
-  const { cmd, target, extra, rest, json, cwd, session, chain, from, provider, to, profile, last, sinceCompact, resetIndex, check, strict, limit, usedFlags, cwdGiven, positional } = parseArgs(process.argv);
+  const { cmd, target, extra, rest, json, cwd, session, chain, from, provider, to, profile, last, sinceCompact, resetIndex, includeCompressed, check, strict, limit, usedFlags, cwdGiven, positional } = parseArgs(process.argv);
   if (cmd) {
     rejectUnusedFlags(cmd, usedFlags, json);
     rejectExtraPositionals(cmd, positional, json);
@@ -3768,7 +3791,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === 'sessions') {
-    await cmdSessions(cwd, json, chain);
+    await cmdSessions(cwd, json, chain, includeCompressed);
     return;
   }
   if (cmd === 'recent') {

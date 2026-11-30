@@ -14,11 +14,12 @@ import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
 import {
   CodexCompressedReadError,
+  COMPRESSED_ROLLOUT_SUFFIX,
   compressedRolloutSupport,
   isCompressedRolloutPath,
   readFirstCompressedLine,
 } from './compressed.js';
-import type { ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
+import type { ListSessionsOptions, ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
 import { PreflightBlockedError, SessionLookupFailureError } from '../adapter.js';
 import { acquireThreadWriterLock, probeThreadWriterHolders, threadWriterLockPath, writerLockPathForRef, WriterLockDirError, type WriterLockGuard } from './writer-lock.js';
 export { threadWriterLockPath };
@@ -142,12 +143,17 @@ async function collectRecentRolloutFiles(
 }
 
 function sessionIdFromRolloutPath(filePath: string): string | null {
+  // `.jsonl.zst` 与 `.jsonl` 同一条命名规则，只是多一层后缀：先剥掉 .zst 再交给
+  // 写路径共用的校验器，避免把压缩副本的 id 截成「uuid 前半 + .jsonl.zst」。
+  const plain = isCompressedRolloutPath(filePath)
+    ? filePath.slice(0, -COMPRESSED_ROLLOUT_SUFFIX.length + '.jsonl'.length)
+    : filePath;
   try {
-    validateRolloutFilename(filePath);
+    validateRolloutFilename(plain);
   } catch {
     return null;
   }
-  const stem = path.basename(filePath, '.jsonl');
+  const stem = path.basename(plain, '.jsonl');
   return stem.slice(-36);
 }
 
@@ -271,24 +277,67 @@ export const CODEX_LIST_LIMIT = 50;
 export async function listCodexRollouts(
   cwd: string,
   sessionsRoot?: string,
-): Promise<{ ref: SessionRef; updatedAt: number; preview?: string; previewError?: string }[]> {
+  options?: ListSessionsOptions,
+): Promise<{ ref: SessionRef; updatedAt: number; preview?: string; previewError?: string; compressed?: true }[]> {
   const root = sessionsRoot ?? path.join(codexDir(), 'sessions');
   const walkErrors: string[] = [];
   const unreadCwd: string[] = [];
-  const files = await collectRecentRolloutFiles(root, walkErrors);
+  const compressedFiles: string[] = [];
+  const files = await collectRecentRolloutFiles(root, walkErrors, compressedFiles);
+  const compressedProblems: { filePath: string; reason: string; empty: boolean }[] = [];
+  if (options?.includeCompressed) {
+    const support = compressedRolloutSupport();
+    if (!support.available) {
+      // 显式要求了却没做，必须把原因说清：不能安静地返回一份看起来完整的列表。
+      options.onWarning?.(
+        `Codex 的压缩会话（.jsonl.zst）本次没有列出：${support.reason}；可以先用 watch doctor 查看数量，` +
+          `或在 Codex 里继续这些会话让它们重新展开，升级 Node 后也能用同一条命令列出`,
+      );
+    } else {
+      // 只为归因读每个副本的首行（session_meta），不读全文、不生成预览；代价随压缩副本数量线性增长，
+      // 所以默认列表不扫描，只有显式传 --include-compressed 才走到这里。
+      for (const filePath of compressedFiles) {
+        try {
+          const info = await stat(filePath);
+          files.push({ filePath, mtimeMs: info.mtimeMs });
+        } catch (error) {
+          compressedProblems.push({
+            filePath,
+            reason: describePathReadFailureReason(error),
+            empty: false,
+          });
+        }
+      }
+    }
+  }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const items: { ref: SessionRef; updatedAt: number }[] = [];
+  const items: { ref: SessionRef; updatedAt: number; compressed?: true }[] = [];
   for (const f of files) {
     const sessionId = sessionIdFromRolloutPath(f.filePath);
     if (!sessionId) continue;
-    const { cwd: metaCwd, error: cwdError, code } = await rolloutCwdDetail(f.filePath);
+    const compressed = isCompressedRolloutPath(f.filePath);
+    const { cwd: metaCwd, error: cwdError, code, emptyFile } = await rolloutCwdDetail(f.filePath);
     if (!metaCwd) {
-      // 读不出来时可能正是本 cwd 的会话：静默跳过会让列表少一条且毫无提示
-      if (code) unreadCwd.push(`${escapeControlChars(f.filePath)}（${cwdError ?? code}）`);
+      if (compressed) {
+        // 压缩副本是我们主动并入的：某一份坏掉不能让整份列表按「有位置读不出来」失败，
+        // 那样会把本来能列出的会话一起丢掉；改为逐条收集、整份列表之后统一披露。
+        compressedProblems.push({
+          filePath: f.filePath,
+          reason: emptyFile ? '0 字节压缩副本（内容已丢失）' : (cwdError ?? code ?? '读不出 session_meta 首行'),
+          empty: !!emptyFile,
+        });
+      } else if (code) {
+        // 读不出来时可能正是本 cwd 的会话：静默跳过会让列表少一条且毫无提示
+        unreadCwd.push(`${escapeControlChars(f.filePath)}（${cwdError ?? code}）`);
+      }
       continue;
     }
     if (metaCwd !== cwd) continue;
-    items.push({ ref: { provider: 'codex', sessionId, filePath: f.filePath, cwd }, updatedAt: f.mtimeMs });
+    items.push({
+      ref: { provider: 'codex', sessionId, filePath: f.filePath, cwd },
+      updatedAt: f.mtimeMs,
+      ...(compressed ? { compressed: true as const } : {}),
+    });
     if (items.length >= CODEX_LIST_LIMIT) break;
   }
   const incomplete = walkErrors.length + unreadCwd.length;
@@ -298,8 +347,33 @@ export async function listCodexRollouts(
       `列出 Codex 会话时有不完整：有 ${incomplete} 个位置读不出来，列表可能少了几条：${escapeControlChars(walkErrors[0] ?? unreadCwd[0])}`,
     );
   }
+  if (options?.includeCompressed) {
+    const listedCompressed = items.some((item) => item.compressed);
+    if (listedCompressed) {
+      // mtime 显示的是 `.zst` 被写下的时间（即压缩时刻），不是最后一次对话时间；
+      // 把它当「最近聊过」排序会误导，显式说出来。
+      options.onWarning?.(
+        '列表中的压缩会话来自 .jsonl.zst 副本，mtime 是副本文件的修改时间（压缩发生的时刻），不是最后一次对话时间；' +
+          '已知会话 id 时可用 watch open <id> 或 watch prompt <id> 只读解析，让它在原生端重新展开后会回到普通列表',
+      );
+    }
+    if (compressedProblems.length) {
+      const empty = compressedProblems.filter((p) => p.empty).length;
+      const broken = compressedProblems.length - empty;
+      const firstBroken = compressedProblems.find((p) => !p.empty);
+      options.onWarning?.(
+        `有 ${compressedProblems.length} 个 Codex 压缩副本没能列出` +
+          `${empty ? `（其中 ${empty} 个是 0 字节、内容已丢失，只能从备份恢复或重新开一次会话）` : ''}` +
+          `${broken && firstBroken ? `（其中 ${broken} 个无法解压或读不出 session_meta：${escapeControlChars(firstBroken.filePath)}——${firstBroken.reason}）` : ''}` +
+          '；它们仍留在原处，Watch 没有改动这些文件',
+      );
+    }
+  }
   return Promise.all(
     items.map(async (item) => {
+      // 压缩副本只为归因读首行：整份解压取预览会让 --include-compressed 的代价失守，
+      // 预览留给按 id 的 watch open / watch prompt。
+      if (item.compressed) return item;
       const { text, error } = await codexFirstUserText(item.ref.filePath);
       return { ...item, preview: text ?? undefined, ...(error ? { previewError: error } : {}) };
     }),
@@ -324,6 +398,7 @@ export async function listCodexRollouts(
  */
 export async function codexUnattributableRollouts(
   sessionsRoot?: string,
+  options?: { includeCompressed?: boolean },
 ): Promise<{
   count: number;
   samples: string[];
@@ -359,6 +434,10 @@ export async function codexUnattributableRollouts(
   // 下一步相反（内容已丢失，展开也拿不回），不能共用「在 Codex 里继续会重新展开」。
   const compressedIntact: string[] = [];
   const compressedEmpty: string[] = [];
+  // 本次 `sessions --include-compressed` 已经把可解压的副本按 cwd 归因列出；它们不再是
+  // 「读不出归属」的条目，否则同一次输出里会一边列出会话、一边说它不属于任何目录。
+  // 默认列表（或运行时没有 zstd）仍按旧口径计数并披露。
+  const listableCompressed = options?.includeCompressed === true && compressedRolloutSupport().available;
   for (const file of compressed) {
     let empty = false;
     try {
@@ -367,6 +446,7 @@ export async function codexUnattributableRollouts(
     } catch {
       // 读不到大小不当作 0 字节：仍按「本版不读压缩格式」披露，不能凭空断言内容已丢失
     }
+    if (!empty && listableCompressed) continue;
     (empty ? compressedEmpty : compressedIntact).push(file);
   }
   const kinds: UnattributableKind[] = [];
@@ -398,7 +478,7 @@ export async function codexUnattributableRollouts(
   ]
     .filter(Boolean)
     .join('、');
-  if (!compressed.length) {
+  if (!compressedIntact.length && !compressedEmpty.length) {
     if (!emptyRollouts.length) return { count, samples, summary, kinds };
     return { count, samples, summary, kinds, cause: uncompressedSummary, advice: uncompressedAdvice };
   }
@@ -406,10 +486,12 @@ export async function codexUnattributableRollouts(
   // 引去反复查文件内容，必须换掉原因与建议两句话。
   // 混合计数时 advice 要分开说：压缩副本「文件是完好的」，而坏首行那部分可能真的被截断了——
   // 一句「文件本身是完好的」会把后者讲成健康文件，还会丢掉「从备份恢复」的下一步。
-  const compressedCount = compressed.length;
+  const compressedCount = compressedIntact.length + compressedEmpty.length;
   const compressedSupport = compressedRolloutSupport();
   const compressedReadSummary = compressedSupport.available
-    ? '列表命令不会扫描压缩副本；已知会话 id 时可直接用 watch open <id> 只读解析'
+    ? listableCompressed
+      ? '本次已按 --include-compressed 扫描可解压的副本；0 字节副本无法解压，仍只能备份恢复或重新开一次会话'
+      : '列表命令默认不扫描压缩副本；已知会话 id 时可直接用 watch open <id> 只读解析，或用 watch sessions --include-compressed 按首行归因列出'
     : `本版 Watch 只读取未压缩的 .jsonl（${compressedSupport.reason}）`;
   const compressedAdvice = [
     compressedIntact.length
@@ -900,11 +982,11 @@ export const codexAdapter: ProviderAdapter = {
     return digestFile(ref.filePath);
   },
   findLatestSession: findLatestCodexRollout,
-  listSessions: (cwd) => listCodexRollouts(cwd),
+  listSessions: (cwd, options) => listCodexRollouts(cwd, undefined, options),
   listSessionsCap: CODEX_LIST_LIMIT,
   // rollout 的 cwd 写在 session_meta 首行里：首行读不出来时它连属于哪个目录都不知道，
   // listSessions 只能跳过。跳过之后四条通道都不说话，所以交给 watch doctor 汇总披露。
-  unattributable: () => codexUnattributableRollouts(),
+  unattributable: (options) => codexUnattributableRollouts(undefined, options),
 
   /**
    * 写入 Codex 侧前的目标级保护。

@@ -330,7 +330,7 @@ export const piAdapter: ProviderAdapter = {
     return digestFile(ref.filePath);
   },
   findLatestSession: findLatestPiSession,
-  listSessions: listPiSessions,
+  listSessions: (cwd) => listPiSessions(cwd),
   sessionUsage: piSessionUsage,
 
   /** nezha 式启动：预写一条占位 user 消息，让 `pi --session <id>` 进 PTY 后能直接交互 */

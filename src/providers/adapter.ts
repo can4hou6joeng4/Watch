@@ -7,6 +7,22 @@ export type ImportTurnsOpts = { replace?: boolean };
 export type PreflightContext = { ref?: SessionRef; cwd?: string };
 
 /**
+ * `listSessions` 的可选参数。目前只有 Codex 消费：默认列表不扫描 `.jsonl.zst`
+ * （压缩副本要把每个文件解压到首行，未指定 id 时成本高于收益），显式要求时才并入。
+ * 未实现该能力的适配器直接忽略；`onWarning` 用来把「本次扫描的覆盖范围」交给调用方，
+ * 与 `previewError` 不同，它属于整份列表而不属于某一条会话。
+ */
+export type ListSessionsOptions = {
+  includeCompressed?: boolean;
+  onWarning?: (message: string) => void;
+};
+
+/** `unattributable` 的选项：本次列表是否已经把可归因的压缩副本算进去了 */
+export type UnattributableOptions = {
+  includeCompressed?: boolean;
+};
+
+/**
  * Watch 已知的存储写入限制，包括布局只读（OpenCode 2.x）与配置读取故障。
  *
  * `preflight` 检查本次写入的具体目标与运行状态；这里只探测存储布局和配置条件，
@@ -211,7 +227,14 @@ export interface ProviderAdapter {
   /** 可选（桌面壳用）：列 cwd 下本 provider 的原生会话，mtime 降序。
    *  `preview` 缺省既表示「这条会话还没有可展示的内容」，也可能是「预览读不出来」——后者必须
    *  用 `previewError` 说明原因，否则用户看到的是一模一样的空列表行，而那条会话其实打不开。 */
-  listSessions?(cwd: string): Promise<{ ref: SessionRef; updatedAt: number; preview?: string; previewError?: string }[]>;
+  listSessions?(cwd: string, options?: ListSessionsOptions): Promise<{
+    ref: SessionRef;
+    updatedAt: number;
+    preview?: string;
+    previewError?: string;
+    /** 这条会话只剩压缩副本（Codex 的 `.jsonl.zst`）；`updatedAt` 是副本文件时间 */
+    compressed?: true;
+  }[]>;
 
   /** 可选：`listSessions` 单次最多返回条数。声明后 `watch doctor` 会把「恰好等于上限」的计数
    *  标成下限（`capped`），否则会把截断后的列表当成精确总数展示。 */
@@ -230,7 +253,7 @@ export interface ProviderAdapter {
    * `locations` 是「读不出来的容器位置」（如 Kimi 的工作区分组）：里面可能还有未知数量的会话，
    * 不能按会话条数计，也不能把目录路径叫成「会话文件」。不实现 = 本家没有这一档。
    */
-  unattributable?(): Promise<{
+  unattributable?(options?: UnattributableOptions): Promise<{
     count: number;
     samples: string[];
     summary?: string;

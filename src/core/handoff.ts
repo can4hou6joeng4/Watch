@@ -224,7 +224,7 @@ export function adoptedSessionReadProblemWarning(
     `${subject}的文件${copy.note}；${chainWriteNote}，本次没有改动会话文件——` +
     (copy.kind === 'empty'
       ? `内容已丢失，下面那条 resume 打不开它；只能从备份恢复或重新开一次会话（那是另一条会话），或${switchHint}`
-      : `下面那条 resume 交给原生客户端执行，原生通常会把压缩线程重新展开，展开后 Watch 才能读到它——先不要删除或改名副本；` +
+      : `下面那条 resume 交给原生客户端执行，原生通常会把压缩线程重新展开，展开后 Watch 的列表才能读到它（已知会话 id 时现在也可以只读解析）——先不要删除或改名副本；` +
         `如果它不是原生压缩（例如你自己归档的副本），resume 会失败，先恢复原文件，或${switchHint}`)
   );
 }

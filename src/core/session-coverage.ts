@@ -1,4 +1,4 @@
-import type { ProviderAdapter, UnattributableKind } from '../providers/adapter.js';
+import type { ProviderAdapter, UnattributableKind, UnattributableOptions } from '../providers/adapter.js';
 import { escapeControlChars } from './display.js';
 
 /**
@@ -64,12 +64,13 @@ function locationsText(stat: UnattributableStat): string | null {
 /** 逐家问一次；未实现的跳过，抛错的也跳过（那已由本家 `listSessions` 的失败通道说过） */
 export async function collectUnattributable(
   adapters: readonly ProviderAdapter[],
+  options?: UnattributableOptions,
 ): Promise<UnattributableStat[]> {
   const stats: UnattributableStat[] = [];
   for (const adapter of adapters) {
     if (!adapter.unattributable) continue;
     try {
-      const result = await adapter.unattributable();
+      const result = await adapter.unattributable(options);
       const locations = (result.locations ?? []).filter((l) => l.count > 0);
       if (result.count <= 0 && locations.length === 0) continue;
       stats.push({
