@@ -7,11 +7,13 @@ import type { EmptiedSession } from './session-coverage.js';
 import { escapeControlChars } from './display.js';
 import { scanUnparsableJsonLines } from './jsonl.js';
 import {
+  compressedCopy,
   describePathReadFailureReason,
   describeSessionReadFailureReason,
   expandedCompressedSibling,
   isEmptySessionFileReason,
   isFileSystemErrorCode,
+  sessionFilePresence,
 } from './read-text.js';
 
 /**
@@ -270,6 +272,13 @@ export async function reindexCwd(
         // 从搜索里静默消失；保留旧行，等它再次进入列表时按明文路径重建游标
         // （filePath 对不上会触发重新解析，内容也会随之更新）。
         if (await expandedCompressedSibling(indexed.filePath)) continue;
+        // 另一半生命周期：游标里的明文被原生压缩（原文件被删、同名 `.jsonl.zst` 接管）。
+        // 内容没有消失，只是换了副本格式；第 616 轮已确立「建过的索引在默认搜索里仍保留」，
+        // 这里删行会让本已能搜到的会话静默变成「没聊过」。副本在（含 0 字节）就保留旧行，
+        // 下一次 `--include-compressed` 会按副本路径重新解析并重建游标。
+        // 复核得到「文件又在了 / 状态读不出来」同样保守保留，只有确认不在且无副本才删。
+        const presence = await sessionFilePresence(indexed.filePath);
+        if (presence.state !== 'missing' || compressedCopy(presence)) continue;
         gone = true;
       }
       if (gone) store.removeIndexedSession(cwd, adapter.id, indexed.sessionId);
