@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ArrowDownLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ClipboardPaste, Copy, FileText, Folder, History, Info, LoaderCircle, Monitor, Moon, RefreshCw, Search, Settings2, ShieldCheck, Sun, SunMoon, Terminal, Workflow, X } from 'lucide-react';
 import { assertSameCodexImportPlan, beginCodexOpen, completeCodexOpen, failCodexOpen, importedCodexThreadId, parseCodexImportResult, viewForCodexImportResult, type CodexImportResult, type CodexImportView } from './codex-import.js';
-import { AGENTS, assertTerminalTextSafe, blockedHeading, buildCommandView, escapeControlChars, handoffRoute, historyView, lineageSummary, parsePrecheckBlocked, parseThemePreference, providerDetectFailures, recentStateFromError, recentStateFromView, recentStateLoading, recentView, resolveTheme, sourceWarnings, terminalTextProblem, THEME_OPTIONS, usableTerminals, type LineageSummary, type ProviderDetectFailure, type PrecheckResponse, type RecentState, type ThemePreference } from './handoff-ui.js';
+import { AGENTS, assertTerminalTextSafe, blockedHeading, buildCommandView, escapeControlChars, handoffRoute, historyView, lineageSummary, parsePrecheckBlocked, parseThemePreference, providerDetectFailures, recentStateFromError, recentStateFromView, recentStateLoading, recentView, resolveTheme, sourceCompressedNote, sourceWarnings, terminalTextProblem, THEME_OPTIONS, usableTerminals, type LineageSummary, type ProviderDetectFailure, type PrecheckResponse, type RecentState, type ThemePreference } from './handoff-ui.js';
 import { version as appVersion } from '../package.json';
 import './App.css';
 
@@ -14,7 +14,7 @@ type Recent = { provider: string; sessionId: string; cwd: string; updatedAt: num
 type Provider = { id: string; available: boolean; error?: string };
 type Record = { id: string; fromProvider?: string; toProvider: string; toRef?: { sessionId?: string }; createdAt: number };
 type Summary = { turnCount: number; userTurnCount: number; assistantTurnCount: number; lastUserPrompt?: string; lastAssistantReply?: string; hasThinking: boolean; hasTools: boolean; hasAttachments: boolean; toolNames: string[]; toolCount: number };
-type Source = { cwd: string; provider: string | null; sessionId?: string; usage?: { inputTokens: number; outputTokens: number } | null; summary?: Summary | null; warnings?: string[] };
+type Source = { cwd: string; provider: string | null; sessionId?: string; compressed?: boolean; usage?: { inputTokens: number; outputTokens: number } | null; summary?: Summary | null; warnings?: string[] };
 type Detect = { status: 'idle' | 'loading' } | { status: 'ok'; source: Source } | { status: 'error'; error: string };
 type Blocked = { code: string; sessionId?: string; holders?: { pid: number; command: string }[]; hint?: string };
 type Precheck = { status: 'idle' | 'checking' | 'ok' | 'blocked' | 'error'; writable?: boolean; note?: string; notes?: string[]; warnings?: string[]; blocked?: Blocked; error?: string };
@@ -96,6 +96,7 @@ export default function App() {
   const command = commandView.command;
   const commandProblem = commandView.problem ?? terminalTextProblem(command);
   const sourceTextProblem = source ? terminalTextProblem(source.sessionId ?? id, source.cwd) : null;
+  const sourceCompressed = source ? sourceCompressedNote(source) : null;
   const importedView = result && importedCodexThreadId(result) ? buildCommandView(agent, importedCodexThreadId(result)!, result.plan.source.cwd, false, windows) : { command: '', problem: null };
   const importedCommand = importedView.command;
   const importedCommandProblem = importedView.problem ?? terminalTextProblem(importedCommand);
@@ -283,6 +284,7 @@ export default function App() {
             <div className="session-metrics"><div><span>消息</span><strong>{source.summary?.turnCount ?? '—'}<small>条</small></strong></div><div><span><ArrowDownLeft size={13} />输入 Tokens</span><strong>{tokens(source.usage?.inputTokens)}</strong></div><div><span><ArrowUpRight size={13} />输出 Tokens</span><strong>{tokens(source.usage?.outputTokens)}</strong></div><div><span>来源内容</span><div className="content-flags">{source.summary?.hasThinking && <span>思考记录</span>}{source.summary?.hasTools && <span>工具调用</span>}{source.summary?.hasAttachments && <span>附件</span>}{!source.summary && <span>未提供摘要</span>}</div></div></div>
             {sourceTextProblem && <p className="warning-message" role="alert">{sourceTextProblem}；已停止复制这些值。</p>}
             {sourceWarnings(source).map((warning, index) => <p className="warning-message" key={`sw${index}`}><Info size={15} />{warning}</p>)}
+            {sourceCompressed && <p className="muted source-compressed-note">{sourceCompressed}</p>}
             {source.summary && <div className="context-section"><div className="section-heading"><h3>上下文摘录</h3><button className="text-button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开'}<ChevronDown size={14} className={expanded ? 'rotate' : ''} /></button></div>{source.summary.lastUserPrompt && <div className="excerpt-row"><span className="role-label">用户</span><p className={expanded ? '' : 'clamped'}>{source.summary.lastUserPrompt}</p></div>}{source.summary.lastAssistantReply && <div className="excerpt-row"><span className="role-label assistant">助手</span><p className={expanded ? '' : 'clamped'}>{source.summary.lastAssistantReply}</p></div>}{!!source.summary.toolNames.length && <div className="tool-list"><span>工具</span>{source.summary.toolNames.map((tool) => <code key={tool}>{tool}</code>)}{source.summary.toolCount > source.summary.toolNames.length && <span>等 {source.summary.toolCount} 种</span>}</div>}</div>}
           </div>}
         </section>

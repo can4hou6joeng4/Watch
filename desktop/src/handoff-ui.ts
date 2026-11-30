@@ -105,6 +105,18 @@ export function sourceWarnings(data: { warnings?: unknown } | null | undefined):
   return out;
 }
 
+/**
+ * `resolve_cwd`（= `watch open <id> --json`）的 `compressed` 标记：来源会话文件是
+ * `.jsonl.zst` 压缩副本，按解压流只读解析。文件完好、不是失败也不是降级，所以不并进
+ * `sourceWarnings()`；但来源面板要说明轮次 / 用量来自副本、Watch 不写入它，否则用户
+ * 会把副本当成普通会话，以为下次转入会照常写回。只接受严格 `true`，失败响应不提示。
+ */
+export function sourceCompressedNote(data: { ok?: unknown; compressed?: unknown } | null | undefined): string | null {
+  if (data == null || typeof data !== 'object') return null;
+  if (data.ok === false || data.compressed !== true) return null;
+  return '这个来源会话文件是 .jsonl.zst 压缩副本：Watch 按解压流只读解析（轮次与用量来自副本），不会写入它；resume 后原生会重新展开为 .jsonl';
+}
+
 export type HistoryView = {
   entries: unknown[];
   warnings: string[];
