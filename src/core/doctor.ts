@@ -11,7 +11,7 @@ import { readWatchVersion } from './watch-version.js';
 import { describeCwdProblem, inspectCwd, splitElsewhereByDirectory, type CwdInspection } from './cwd.js';
 import { clipCodePoints, escapeControlChars } from './display.js';
 import { describeBadLinesScanFailure, scanUnparsableJsonLines, unparsableLinesField, zeroTurnResumeClaim, type BadLinesScan } from './jsonl.js';
-import { compressedCopy, compressedRetryAdvice, describeSessionReadFailureReason, isEmptySessionFileReason, isFileSystemErrorCode, probeSessionReadable, sessionFilePresence } from './read-text.js';
+import { compressedCopy, compressedRetryAdvice, describeSessionReadFailureReason, isEmptySessionFileReason, isCompressedSessionPath, isFileSystemErrorCode, probeSessionReadable, sessionFilePresence } from './read-text.js';
 import { collectUnattributable, unattributableWarning } from './session-coverage.js';
 import { CLAUDE_DEFAULT_CLEANUP_DAYS, hasHigherPrecedenceClaudeRetentionSetting, probeClaudeProjectRetention, probeClaudeRetention, resolveEffectiveClaudeRetention, type ClaudeProjectRetentionProbe, type ClaudeRetentionProbe } from '../providers/claude/retention.js';
 
@@ -67,6 +67,22 @@ export type EmptyTip = {
   filePath: string;
   /** 0 轮同一次扫描确认的坏行；扫描未完成时有 `error` 且 `count` 是下界，干净文件不输出 */
   badLines?: BadLinesScan;
+};
+
+/**
+ * 链记录直接指向 `.jsonl.zst` 压缩副本（`adopt` 接入压缩会话、或 `switch` 改指过）。
+ *
+ * 文件完好、可按解压流只读解析，所以不是 `brokenTips`、也不进 warnings（`--strict` 不该
+ * 因此常红）；但切回它并需要增量时 Watch 不写入。`status` 的 `chainTip.compressed` 与
+ * `chain list` 的 `tip.compressed` 已经说了同一件事，doctor 的链摘要与 `--json` 不能沉默。
+ * 仅在文件在、读得出来时登记；缺失 / 0 字节 / 缺 zstd 走 `brokenTips`。
+ */
+export type CompressedTip = {
+  chainId: string;
+  chainName: string;
+  provider: string;
+  sessionId: string;
+  filePath: string;
 };
 
 /** 报告来源：贴到 issue 里要能定位「哪一版、什么环境、看的是哪个库」 */
@@ -207,6 +223,8 @@ export type DoctorReport = {
         brokenTips: BrokenTip[];
         driftedPairs: DriftedPair[];
         emptyTips: EmptyTip[];
+        /** 链尾记录直接指向完好压缩副本：只读可用，写入前需原生展开（不进 warnings） */
+        compressedTips: CompressedTip[];
       }
     | { available: false; error: string };
   /**
@@ -628,6 +646,8 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
       // 可读 0 轮链尾（`chainTipEmpty` 的 doctor 同档）：不在 brokenTips 里——
       // 文件没坏，坏的是「resume 打开是空会话」这个预期
       const emptyTips: EmptyTip[] = [];
+      // 链记录直指完好压缩副本：只读可用、不是故障，但要说出写入边界（与 status / chain list 同字段口径）
+      const compressedTips: CompressedTip[] = [];
       // 内容对账里 parse 成功过的链：链尾轮数已经在那边判断过，补漏循环不再读一次
       const reconciledTips = new Set<string>();
       const adapterById = new Map(adapters.map((a) => [a.id, a]));
@@ -646,6 +666,17 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
         }
         if (!tip) continue;
         const tipPresence = await pathPresence(tip.filePath);
+        // 文件在、读得出来、路径本身是 `.zst`：这条链尾只读可用，写入前需原生展开。
+        // 放在 presence 分档之前登记，缺失 / 读不出来仍只进 brokenTips，两个字段不重叠。
+        if (tipPresence.state === 'present' && isCompressedSessionPath(tip.filePath)) {
+          compressedTips.push({
+            chainId: chain.id,
+            chainName: chain.name,
+            provider: tip.provider,
+            sessionId: tip.sessionId,
+            filePath: tip.filePath,
+          });
+        }
         if (tipPresence.state !== 'present') {
           const unreadable = tipPresence.state === 'unreadable';
           const missing = tipPresence.state === 'missing';
@@ -975,6 +1006,7 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
         brokenTips,
         driftedPairs,
         emptyTips,
+        compressedTips,
       };
     } catch (error) {
       const reason = describeStoreErrorReason(error);

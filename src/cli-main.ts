@@ -2967,13 +2967,16 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
       const unknown = report.store.brokenTips.length - broken - compressed - compressedEmpty - unreadable;
       const drifted = report.store.driftedPairs.length;
       const empty = report.store.emptyTips.length;
+      // 链记录直指完好压缩副本：只读可用、不是故障（不进 warnings，--strict 不因此失败），
+      // 但写入边界要在摘要里可见——status / chain list 已标，doctor 不能沉默
+      const compressedTips = report.store.compressedTips.length;
       // 摘要里的「链尾是空的」不能把截断文件算成健康空会话：明细行会说坏行，
       // 但只看摘要的人会以为这些链可以继续聊
       const emptyDamaged = report.store.emptyTips.filter(
         (e) => e.badLines && (e.badLines.count > 0 || e.badLines.error),
       ).length;
       console.log(
-        `本地库: 可用，本目录 ${report.store.chains} 条链（${report.store.activeChains} 条活跃${broken ? `，${broken} 条链尾缺失` : ''}${compressed ? `，${compressed} 条链尾只剩压缩副本` : ''}${compressedEmpty ? `，${compressedEmpty} 条链尾只剩 0 字节压缩副本（内容已丢失）` : ''}${unreadable ? `，${unreadable} 条链尾读不出来` : ''}${unknown ? `，${unknown} 条链尾状态无法确认` : ''}${drifted ? `，${drifted} 条链尾内容落后于来源` : ''}${empty ? `，${empty} 条链尾是空的（0 轮${emptyDamaged ? `，其中 ${emptyDamaged} 条文件有坏行或扫描未完成` : ''}）` : ''}）`,
+        `本地库: 可用，本目录 ${report.store.chains} 条链（${report.store.activeChains} 条活跃${broken ? `，${broken} 条链尾缺失` : ''}${compressed ? `，${compressed} 条链尾只剩压缩副本` : ''}${compressedEmpty ? `，${compressedEmpty} 条链尾只剩 0 字节压缩副本（内容已丢失）` : ''}${unreadable ? `，${unreadable} 条链尾读不出来` : ''}${unknown ? `，${unknown} 条链尾状态无法确认` : ''}${drifted ? `，${drifted} 条链尾内容落后于来源` : ''}${compressedTips ? `，${compressedTips} 条链尾是压缩副本（只读，写入前需展开）` : ''}${empty ? `，${empty} 条链尾是空的（0 轮${emptyDamaged ? `，其中 ${emptyDamaged} 条文件有坏行或扫描未完成` : ''}）` : ''}）`,
       );
       // 上一行是结论：本目录没有链。别处有链时必须接着指路，否则会被当成链丢了 / 没建成功。
       // 「同一个目录的另一种写法」不是「别的目录」：两种说法分开，否则用户会以为链不在这个项目里
@@ -3021,6 +3024,13 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
           : '如果在原生客户端里还没聊过属正常，否则从备份恢复该文件，或';
         console.log(
           `  链「${escapeControlChars(e.chainName)}」: ${escapeControlChars(e.provider)}:${escapeControlChars(e.sessionId)} 链尾是空的${detail}；${damaged ? 'resume 打开的内容可能不完整' : 'resume 打开就是空会话'}——${next} watch switch ${e.provider} 重新绑定，或 watch chain new <新名字> 另起一条链`,
+        );
+      }
+      // 不是故障，是写入边界：只读解析与 resume 都成立，切回它并需要增量时才会被拒绝。
+      // 与 status / chain list 的提示同一说法，给到链名与具体会话，照抄下一步就能处理
+      for (const c of report.store.compressedTips) {
+        console.log(
+          `  链「${escapeControlChars(c.chainName)}」: ${escapeControlChars(c.provider)}:${escapeControlChars(c.sessionId)} 链尾是压缩副本（${escapeControlChars(c.filePath)}）；只读解析与 resume 可用，resume 后原生会重新展开——切回它并需要增量时 Watch 不会写入，先在原生里继续一次`,
         );
       }
     } else {
