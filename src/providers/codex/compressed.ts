@@ -4,6 +4,7 @@ import { PassThrough, type Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
 import { escapeControlChars } from '../../core/display.js';
+import { scanUnparsableLines, type BadLinesScan } from '../../core/jsonl.js';
 import { isFileSystemErrorCode, iterateFileLines } from '../../core/read-text.js';
 
 /** Codex 的本地线程压缩格式：与原 rollout 同名，仅多一个 `.zst` 后缀。 */
@@ -96,4 +97,14 @@ export async function* iterateRolloutLines(filePath: string): AsyncGenerator<str
 export async function readFirstCompressedLine(filePath: string): Promise<string> {
   for await (const line of iterateCompressedLines(filePath)) return line;
   return '';
+}
+
+/**
+ * 数 rollout 里的坏行：明文与 `.jsonl.zst` 共用同一判据，压缩副本流式解压。
+ *
+ * 这是搜索索引的坏行入口。缺省实现只看 `.jsonl`，对 `.zst` 会直接返回 0——
+ * 那等于把「没数过」缓存成「没有坏行」，所以 Codex 适配器必须声明 `scanBadLines`。
+ */
+export async function scanRolloutBadLines(filePath: string): Promise<BadLinesScan> {
+  return scanUnparsableLines(iterateRolloutLines(filePath), filePath);
 }

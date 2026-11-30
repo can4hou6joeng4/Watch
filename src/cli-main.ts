@@ -91,7 +91,8 @@ function usageText(): string {
   watch doctor [--json] [--strict] [--cwd <path>]   环境诊断：Agent 检测、本地库、导入日志（不改动原生会话；本地库不存在时会创建 Watch 本地库）
   watch new <provider> [--json] [--cwd <path>] [--chain <id|name>]
   watch chain list|new <name>|rename <id|name> <new>|archive <id|name>|use <id|name> [--json] [--cwd]
-  watch search <query> [--json] [--cwd <path>] [--reset-index]   查询词以 - 开头时写成 watch search -- <query>
+  watch search <query> [--json] [--cwd <path>] [--reset-index] [--include-compressed]
+                                                    查询词以 - 开头时写成 watch search -- <query>；--include-compressed 把 .jsonl.zst 压缩副本一起索引（需 Node ≥ 22.15）
   watch usage [--json] [--cwd <path>] [--chain <id|name>]
   watch import-codex prepare|confirm|status <id> [--cwd <path>] [--desktop-project] [--experimental] [--json]
   watch import-codex list [--json]                  只读列出执行日志里的导入计划与状态（不连 Codex）
@@ -3844,7 +3845,7 @@ async function main(): Promise<void> {
     // 文本模式于是打「无结果」、--json 带 ok:true——看着像「搜过了没有」，其实一次都没查
     const q = [target, ...rest].filter(Boolean).join(' ').trim();
     if (!q) usage('search 需要查询词；例：watch search 迁移');
-    await cmdSearch(cwd, json, q, resetIndex);
+    await cmdSearch(cwd, json, q, resetIndex, includeCompressed);
     return;
   }
   if (cmd === 'usage') {
@@ -4039,7 +4040,7 @@ function describeIndexReset(info: { rows: number; sessions: number; directories:
   );
 }
 
-async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex = false): Promise<void> {
+async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex = false, includeCompressed = false): Promise<void> {
   const store = openStore();
   if (!store) fail(json, storeUnavailableError());
   // 声明在 try 外面：`--reset-index` 成功之后、搜索本身才失败时，失败输出必须带上这件事。
@@ -4080,14 +4081,14 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
       warnings.push(ephemeralStoreWarning('搜索索引建在这份临时库里，命令结束就没了（每次 search 都要重新全量索引）'));
     }
     const coverage: SearchCoverage = { capped: [], incomplete: [] };
-    await reindexCwd(cwd, listAdapters(), store, warnings, unavailable, emptied, coverage);
+    await reindexCwd(cwd, listAdapters(), store, warnings, unavailable, emptied, coverage, { includeCompressed });
     // 0 字节会话（进程被杀 / 只写了一半 / 磁盘满）索引里一行内容都没有，命中永远为零。
     // 只回「没有匹配」会被读成「那句话没聊过」，而它可能正躺在一条内容已丢失的会话里。
     // `sessions` / `recent` / `doctor` 早已披露这一档，搜索是最后一个沉默的入口。
     if (emptied.length) warnings.push(emptiedSessionsWarning(emptied));
     // 归属读不出来的会话（Codex 是 `session_meta` 首行坏了）不属于任何 cwd，因此永远进不了索引。
     // 搜索恰恰是「我还记得那句话」的入口：只报「无结果」会把「这几条根本没被搜到」讲成「没聊过」
-    const unattributableStats = await collectUnattributable(listAdapters());
+    const unattributableStats = await collectUnattributable(listAdapters(), { includeCompressed });
     for (const stat of unattributableStats) warnings.push(unattributableWarning(stat, cwd));
     // 三种上限各自独立：全局 40 条、单会话 3 条、session id 前缀 10 条；只说「truncated」会混淆是哪一种
     const { hits, truncated, perSessionCapped, idPrefixCapped, candidatesSaturated } = store.searchMessagesWithMeta(query, cwd);

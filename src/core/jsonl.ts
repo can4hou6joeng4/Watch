@@ -39,6 +39,30 @@ export type BadLinesScan = {
 };
 
 /**
+ * 扫描调用方给定的行源。
+ *
+ * 给非明文 `.jsonl` 的容器用（目前是 Codex 的 `.jsonl.zst`）：解压由适配器负责，
+ * 这里只按同一判据数坏行，并把读 / 解压失败的 errno 与路径按统一格式写进 `error`。
+ */
+export async function scanUnparsableLines(
+  lines: Iterable<string> | AsyncIterable<string>,
+  filePath: string,
+): Promise<BadLinesScan> {
+  let count = 0;
+  try {
+    for await (const line of lines) {
+      if (isUnparsableJsonLine(line)) count++;
+    }
+    return { count };
+  } catch (error) {
+    return {
+      count,
+      error: `${describePathReadFailureReason(error)}：${escapeControlChars(filePath)}`,
+    };
+  }
+}
+
+/**
  * 数一个 JSONL 文件里有多少非空行不是合法 JSON 对象。
  *
  * 各家 `parse` 对坏行一律「跳过继续」：截断的最后一笔、被并发写坏的半行都不会报错，

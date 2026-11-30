@@ -67,13 +67,17 @@ export async function reindexCwd(
   unavailable?: string[],
   emptied?: EmptiedSession[],
   coverage?: SearchCoverage,
+  options?: { includeCompressed?: boolean },
 ): Promise<number> {
   let n = 0;
   for (const adapter of adapters) {
     if (!adapter.listSessions) continue;
     let list;
     try {
-      list = await adapter.listSessions(cwd);
+      list = await adapter.listSessions(cwd, {
+        ...(options?.includeCompressed ? { includeCompressed: true } : {}),
+        ...(warnings ? { onWarning: (message: string) => warnings.push(message) } : {}),
+      });
     } catch (error) {
       // 列目录失败时无法确认会话状态，保留既有索引；但要披露，否则搜索结果会静默缺一家
       unavailable?.push(adapter.id);
@@ -151,8 +155,11 @@ export async function reindexCwd(
       try {
         const turns = await adapter.parse(s.ref);
         // `parse` 成功不代表内容齐全：半行 / 坏行被逐行跳过，这些轮次不进索引，搜不到。
-        // 判据与 `prompt` / `usage` 同源（`scanUnparsableJsonLines()`；opencode 是 SQLite，返回 0）
-        const badScan = await scanUnparsableJsonLines(s.ref.filePath, { allowMissing: false });
+        // 判据与 `prompt` / `usage` 同源（默认 `scanUnparsableJsonLines()`；Codex 的压缩
+        // 副本走适配器的 `scanBadLines()` 流式解压，opencode 是 SQLite，返回 0）
+        const badScan = adapter.scanBadLines
+          ? await adapter.scanBadLines(s.ref)
+          : await scanUnparsableJsonLines(s.ref.filePath, { allowMissing: false });
         // 扫描读失败时 `badScan.count` 只是出错前已确认的部分：「内容完整」没有依据。
         // 与 parse 失败同一处置——本轮不写游标、下轮重试；照常写索引会把「未知」缓存成
         // `bad_lines = 0`，之后文件不变就再也不会重新披露，等于把「没扫成」永久讲成「没有坏行」。

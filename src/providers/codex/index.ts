@@ -19,6 +19,7 @@ import {
   isCompressedRolloutPath,
   iterateRolloutLines,
   readFirstCompressedLine,
+  scanRolloutBadLines,
 } from './compressed.js';
 import type { ListSessionsOptions, ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
 import { PreflightBlockedError, SessionLookupFailureError } from '../adapter.js';
@@ -1113,6 +1114,8 @@ export const codexAdapter: ProviderAdapter = {
   writeLockPlatforms: CODEX_WRITE_LOCK_PLATFORMS,
 
   sessionUsage: codexSessionUsage,
+  // 明文与 `.jsonl.zst` 都走这条：搜索索引的坏行统计不能对压缩副本直接返回 0
+  scanBadLines: (ref) => scanRolloutBadLines(ref.filePath),
 
   zeroTurnProblem: codexZeroTurnProblem,
 };

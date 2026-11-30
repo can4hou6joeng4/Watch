@@ -1143,11 +1143,11 @@ export const guides = [
           },
           {
             type: 'paragraph',
-            text: 'Codex 的会话归属写在 rollout 首行 session_meta 的 cwd 字段里。列表阶段 Watch 不打开压缩副本，因此无法判断它属于哪个工作目录——这就是 watch doctor 的「读不出目录归属」与 watch sessions 的 unattributable 字段。Node ≥ 22.15 且已知会话 id 时，Watch 会流式解压取出首行 cwd，再逐行解析出轮次与用量；解压只在内存中进行，不写出任何文件，也不改动 .zst。',
+            text: 'Codex 的会话归属写在 rollout 首行 session_meta 的 cwd 字段里。默认列表不打开压缩副本，因此不会把它们列出来；这就是 watch doctor 的 unattributable 统计与 watch sessions 的 unattributable 字段，警告会说明「本次没有扫描」，而不是声称它的归属读不出来。Node ≥ 22.15 且已知会话 id 时，Watch 会流式解压取出首行 cwd，再逐行解析出轮次与用量；解压只在内存中进行，不写出任何文件，也不改动 .zst。',
           },
           {
             type: 'paragraph',
-            text: 'watch sessions --include-compressed / watch recent --include-compressed 可以按需列出压缩副本：只流式解压到首条用户消息，读取 session_meta.cwd 归因并生成有界预览（命中即停，不整份解压）；命中当前目录的条目标为 compressed: true，updatedAt 是副本文件的修改时间，也就是压缩发生的时间。默认列表仍不扫描压缩副本，运行时同样要求 Node ≥ 22.15。',
+            text: 'watch sessions --include-compressed / watch recent --include-compressed 可以按需列出压缩副本：只流式解压到首条用户消息，读取 session_meta.cwd 归因并生成有界预览（命中即停，不整份解压）；命中当前目录的条目标为 compressed: true，updatedAt 是副本文件的修改时间，也就是压缩发生的时间。默认列表仍不扫描压缩副本，运行时同样要求 Node ≥ 22.15。watch search --include-compressed 会把这些副本一并建进本地搜索索引（坏行数同样从解压流统计），已建索引在之后不带开关的搜索里仍可命中；默认搜索零命中时会披露压缩副本没有进索引。',
           },
           {
             type: 'paragraph',
@@ -1246,11 +1246,11 @@ export const guides = [
           },
           {
             type: 'paragraph',
-            text: 'Codex stores session attribution in the cwd field of the first session_meta line. During listing Watch does not open compressed copies, so it cannot tell which working directory the session belongs to. That is what the unattributable count in watch doctor and the unattributable field in watch sessions report. On Node 22.15 or newer, a known session id makes Watch stream-decompress the copy, read cwd from the first line, then parse turns and usage line by line; decompression stays in memory, writes no file and never touches the .zst.',
+            text: 'Codex stores session attribution in the cwd field of the first session_meta line. Default listing does not open compressed copies, so they are not listed. That is what the unattributable count in watch doctor and the unattributable field in watch sessions report, and the warning says the copy was not scanned rather than claiming its attribution cannot be read. On Node 22.15 or newer, a known session id makes Watch stream-decompress the copy, read cwd from the first line, then parse turns and usage line by line; decompression stays in memory, writes no file and never touches the .zst.',
           },
           {
             type: 'paragraph',
-            text: 'watch sessions --include-compressed or watch recent --include-compressed can list compressed copies on demand. It stream-decompresses only up to the first user message, reads session_meta.cwd for attribution and builds a bounded preview (stops there, never the whole file); matching entries are marked compressed: true, and updatedAt is the modification time of the copy, which is when compression happened. Default listing still does not scan compressed copies, and the runtime still requires Node 22.15 or newer.',
+            text: 'watch sessions --include-compressed or watch recent --include-compressed can list compressed copies on demand. It stream-decompresses only up to the first user message, reads session_meta.cwd for attribution and builds a bounded preview (stops there, never the whole file); matching entries are marked compressed: true, and updatedAt is the modification time of the copy, which is when compression happened. Default listing still does not scan compressed copies, and the runtime still requires Node 22.15 or newer. watch search --include-compressed also indexes these copies into the local search index, counting malformed lines from the same decompressed stream; copies indexed this way remain searchable in later runs without the flag, and a zero-hit default search discloses that compressed copies were not indexed.',
           },
           {
             type: 'paragraph',

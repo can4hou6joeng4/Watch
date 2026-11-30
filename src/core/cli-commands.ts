@@ -26,7 +26,7 @@ export const FLAGS_BY_COMMAND: Record<string, string[]> = {
   doctor: ['strict'],
   new: ['chain'],
   chain: [],
-  search: ['reset-index'],
+  search: ['reset-index', 'include-compressed'],
   usage: ['chain'],
   open: ['from', 'provider', 'to', 'check'],
 };

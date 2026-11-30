@@ -1,4 +1,5 @@
 import type { FileDigest } from '../core/atomic.js';
+import type { BadLinesScan } from '../core/jsonl.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../core/types.js';
 
 export type ImportTurnsOpts = { replace?: boolean };
@@ -305,6 +306,16 @@ export interface ProviderAdapter {
    * 不声明它的话，调用方核对「这个文件里有没有无法解析的行」会看错对象。
    */
   sessionUsagePath?(ref: SessionRef): string;
+
+  /**
+   * 可选：统计这份会话里有多少非空行不是合法 JSON 对象。
+   *
+   * 缺省由调用方走 `scanUnparsableJsonLines(ref.filePath)`，只处理明文 `.jsonl`。
+   * 容器不是明文 JSONL 的适配器（目前是 Codex 的 `.jsonl.zst`）必须自己实现：
+   * 流式解压后交给 `scanUnparsableLines()`，不得返回 0 冒充「没有坏行」。
+   * 搜索索引据此披露「这些内容没有进索引」，与 `prompt` / `usage` 同一判据。
+   */
+  scanBadLines?(ref: SessionRef): Promise<BadLinesScan>;
 
   /**
    * 可选：`parse()` 返回 0 轮时，给出「这不是合法空会话」的反证；null = 没有相反证据。
