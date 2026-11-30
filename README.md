@@ -71,7 +71,7 @@ Watch 只做一件事：**把已保存的会话记录连同工作目录交到目
 
 ## 安装
 
-CLI 和桌面端运行时都需要 **Node ≥ 22.13**，以及实际使用的 Agent CLI。两份 `package.json` 也用 `engines.node` 声明这个下限，npm 安装时会提前提示版本不匹配；CLI 入口另有自己的版本守卫。
+CLI 和桌面端运行时都需要 **Node ≥ 22.13**，以及实际使用的 Agent CLI。两份 `package.json` 也用 `engines.node` 声明这个下限，npm 安装时会提前提示版本不匹配；CLI 入口另有自己的版本守卫。Codex 压缩会话（`.jsonl.zst`）的按 id 只读解析另需 Node ≥ 22.15 的内置 zstd 解压；低于该版本时，这些副本仍只走「在 Codex 里重新展开」一条路，输出会写明版本原因。
 
 按系统和处理器选择桌面安装包，下载见 [GitHub Releases](https://github.com/can4hou6joeng4/Watch/releases)。
 
@@ -179,7 +179,7 @@ import-codex  prepare|confirm|status|list|project-prepare|project-confirm|projec
 
 `status` / `sessions` / `recent` / `usage` / `search` / `doctor` / `chain list` 的 `--json` 在 `--cwd` 不可用时还带 `cwdState: { state }`（`missing` / `not-directory` / `denied` / `unknown`，最后一种附 `reason`），健康目录不输出该字段。`new --json` 写入成功时也带该字段：会话与链记录**已经写入**，但 `resume` 会在进入该目录时失败——它表示「目录不可用」，不是「操作被阻止」；`chain new` 同理（链记录已写入），`chain rename` / `chain archive` / `chain use` 成功时也带同一字段：链按 `--cwd` 原字符串分组，目录没了照样改得动，但这条链绑在一个不可用的路径上。`switch` / `adopt` 成功时同样带：会话内容已经写进目标 provider 的原生文件、链记录也按该字符串写入，但 `resume` 会在进入目录时失败。`open` / `open --to` / `open --check` 成功时也带：返回的 `cd` 与 `resume` 都已给出，但 `cd` 会在会话记录的工作目录上失败。文本模式的写入口径警告不变。字段与文本模式那条「--cwd 目录不存在…」的警告来自同一次探测：空列表、零命中或 `total: 0` 加 `ok: true` 都不能读成「这个目录没有会话或匹配」，先看 `cwdState` 再下结论。
 
-`sessions` / `recent` / `status` / `search` 的 `--json` 对「归属那一行读不出来、任何目录列表都不会出现」的会话带 `unattributable: [{ provider, count, kinds?, locations? }]`；`doctor --json` 在 `storage[].unattributable` 给条数，并用 `unattributableKinds` 给同一份分类。`kinds` 为 `damaged`（首行坏掉、可能只是被截断）、`compressed`（完好压缩副本，等原生展开）、`compressed-empty`（0 字节压缩副本）或 `empty`（0 字节未压缩文件）；后两档与 `empty` 都表示内容已丢，下一步是备份恢复或重开会话。脚本按 `kinds` 选下一步，不必解析中文警告。
+`sessions` / `recent` / `status` / `search` 的 `--json` 对「归属那一行读不出来、任何目录列表都不会出现」的会话带 `unattributable: [{ provider, count, kinds?, locations? }]`；`doctor --json` 在 `storage[].unattributable` 给条数，并用 `unattributableKinds` 给同一份分类。`kinds` 为 `damaged`（首行坏掉、可能只是被截断）、`compressed`（非空压缩副本；Node ≥ 22.15 时可按会话 id 用 `watch open` 只读解析，列表仍不扫描）、`compressed-empty`（0 字节压缩副本）或 `empty`（0 字节未压缩文件）；后两档与 `empty` 都表示内容已丢，下一步是备份恢复或重开会话。脚本按 `kinds` 选下一步，不必解析中文警告。
 
 `sessions --json` 与 `usage --json` 在本地库打不开时另带 `storeAvailable: false`：前者此时只列出原生扫描结果（`--chain` 过滤不生效），后者的 `chain: null` / `byProvider: []` 只表示读不出来。`sessions --json` 在给了 `--chain` 却没用上时（本目录没有这条链、链查询失败或库没打开）另带 `chainFilterApplied: false`——此时 `providers` 是全部会话，不是过滤结果；不带 `--chain` 或过滤已生效时该字段不出现。`status --json` 同样带 `storeAvailable: false`，用来把 `historyAvailable: false` 分成「库没打开」与「库打开但切换历史读失败」两档。`recent --json` 同样带 `storeAvailable: false`，并继续在 `unavailable` 里列出「本地库」；库正常打开时这些命令都不出现 `storeAvailable`。写操作 `new` / `switch` / `adopt` 在库打不开时仍会完成原生会话的写入并返回 `ok: true`，此时同样带 `storeAvailable: false`，表示这次绑定没有写进链记录（后续 `status` / `switch` 不认它）；库打开了但链记录写入抛错时带 `chainRecordFailed: true`。两个字段都只在异常时出现，原因仍在 `warnings` 里。`open`、`open --to` 与 `open --check` 在本地库打不开时照常成功，`--json` 同样带 `storeAvailable: false`：这次反查是全盘扫描，命中也没有写回会话位置映射。`status` / `usage` / `recent` 的 `--json` 始终回显本次使用的 `cwd`（`--cwd` 省略时即进程工作目录），与 sessions / search / doctor 一致。
 
@@ -195,8 +195,8 @@ import-codex  prepare|confirm|status|list|project-prepare|project-confirm|projec
 - `targetUnfinished` 使用同样的键，描述恢复命令指向的既有会话，适用于单独 `open <id>`、`open --from`、`open --to` 的同家恢复、链上配对和复用，以及 `switch`。没有结果的调用始终计入，悬空用户消息只在本次没有并入内容时计入。
 - `contextDisclosures: { source?, target? }` 分别统计来源与目标去重后的上下文声明，比如压缩记录、转入后台、未识别的记录类型或失败请求。`warnings` 包含对应的文字说明。只列出有声明的一侧。
 - `emptySessions: { source?, target? }` 表示 `open` 读取时的空会话。`zero-byte` 表示会话文件 0 字节，`zero-turns` 表示解析出 0 轮。即使 `mergedTurns` 同为 0，也可通过该字段识别空来源。`open --to` 因来源为空而拒绝时，失败结果也包含该字段。`adopt` 接入空会话时以 `target` 给出同一组值。`switch` 零增量且来源解析出 0 轮时以 `source` 给出同一组值；其中 0 字节来源的文本结论会说明文件是空的、内容已丢失并给出备份恢复指引，「可读 0 轮」仍说没有可交接的内容。若链上既有目标本身为空，同一结果也以 `target` 标出 0 字节或解析出 0 轮的目标；目标健康时不报这一侧。扫描到坏行或扫描未完成时，文本只报告解析出 0 轮，不会断言该文件是空会话。`switch` 因来源为空而拒绝时，失败结果同样带 `emptySessions` 与 `unparsableLines`；`new <另一家>` 经同一条交接路径拒绝空来源时也带这两个字段。同家 `switch` 返回恢复命令，或向既有目标写入内容时，也用 `emptySessions.target` 标出 0 字节原文件或解析出 0 轮的目标。写入时记录的是写入前的状态。
-- `sourceReadFailure: { state, provider, sessionId, filePath, compressedKind? }` 用于 `switch` 或 `new <另一家>` 读取来源失败，或未扫描到会话且确认链尾原文件缺失的情形。`state` 为 `denied`（无权读取）、`missing`（文件缺失）、`compressed`（只剩同名压缩副本）或 `unreadable`（其他读取失败）。`compressedKind` 仅随 `compressed` 返回。`intact` 表示副本非零字节，能否解压仍需由原生客户端确认。`empty` 表示副本为 0 字节，需要从备份恢复历史。
-- `resumeCompressed` 表示 `switch` 返回的同家恢复命令指向的原文件已缺失，只找到同名压缩副本。`intact` 表示副本非零字节，是否能解压仍需原生客户端确认。`empty` 表示副本为 0 字节，需要从备份恢复历史。两种情况都会同时给出 `resumeUnreadable: true`。
+- `sourceReadFailure: { state, provider, sessionId, filePath, compressedKind? }` 用于 `switch` 或 `new <另一家>` 读取来源失败，或未扫描到会话且确认链尾原文件缺失的情形。`state` 为 `denied`（无权读取）、`missing`（文件缺失）、`compressed`（只剩同名压缩副本）或 `unreadable`（其他读取失败）。`compressedKind` 仅随 `compressed` 返回。`intact` 表示副本非零字节；Node ≥ 22.15 时 Watch 可按 id 流式解压只读解析，原生客户端能否展开仍是另一项未验证事实。`empty` 表示副本为 0 字节，需要从备份恢复历史。
+- `resumeCompressed` 表示 `switch` 返回的同家恢复命令指向的原文件已缺失，只找到同名压缩副本。`intact` 表示副本非零字节；Node ≥ 22.15 时 Watch 可按 id 流式解压只读解析，原生客户端能否展开仍是另一项未验证事实。`empty` 表示副本为 0 字节，需要从备份恢复历史。两种情况都会同时给出 `resumeUnreadable: true`。
 - `resumeUnreadable: true` 也出现在 `switch` 零增量、恢复命令指向既有目标、而目标文件缺失或读不出来时。`warnings` 会点名原因并给出换绑建议；文件为 0 字节或解析出 0 轮时仍按 `emptySessions.target` 报告，不重复算作读不出来。
 - `pairedTurnsMissingEvents` 统计既有目标中已有同文本回复却缺少可保留来源过程事件的轮数。适用于 `open --from` 及 `open --to` 的链上配对和内容复用。这些轮次按已包含处理。计数为 0 或使用新建目标时省略。
 
