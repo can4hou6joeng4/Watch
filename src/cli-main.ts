@@ -1678,16 +1678,21 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
             const listed = new Set(sessions.map((s) => s.ref.sessionId));
             const missingFiles: string[] = [];
             const compressedFiles: { id: string; note: string; empty: boolean }[] = [];
+            const expandedFiles: { id: string; recorded: string; expanded: string }[] = [];
             const unreadableFiles: { id: string; reason: string }[] = [];
             const occupiedFiles: string[] = [];
             const tooOld: string[] = [];
             for (const [id, ref] of ids) {
               if (listed.has(id)) continue;
+              // 记录里的 `.jsonl.zst` 可能已被原生重新展开为同名明文：继续按旧路径 stat 会落进
+              // 「文件已不存在，下次切换会失败」，而实际按明文就能读。先解析再判档；与
+              // status / chain list / doctor 共用 `expandedCompressedSibling()` 的判据。
+              const expandedPath = await expandedCompressedSibling(ref.filePath);
               // 与 status / chain list / doctor 共用同一判定：只有 ENOENT / ENOTDIR 才算文件不在，
               // EACCES 等读不出来时状态未知——说成「已不存在」会把人引去重新 adopt（下一次照样读不出来）。
               // 路径被同名目录占住既不算「还在」也不算「没了」：混进 tooOld 会被报成
               // 「不在最近 N 个里（可能属于另一个目录）」，让人去核对 --cwd，而实际要恢复的是这个路径
-              const presence = await sessionFilePresence(ref.filePath);
+              const presence = await sessionFilePresence(expandedPath ?? ref.filePath);
               if (presence.state === 'missing') {
                 // 只剩 Codex 压缩副本不算「文件已不存在」：下次切换照样会失败，但下一步不同；
                 // 0 字节副本是第三种状态（内容已丢失），下一步是备份恢复而不是重新展开
@@ -1696,6 +1701,7 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
                 else missingFiles.push(id);
               } else if (presence.state === 'unknown') unreadableFiles.push({ id, reason: presence.reason });
               else if (!presence.isFile) occupiedFiles.push(id);
+              else if (expandedPath) expandedFiles.push({ id, recorded: ref.filePath, expanded: expandedPath });
               else tooOld.push(id);
             }
             if (missingFiles.length) {
@@ -1716,6 +1722,13 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
                 : `——0 字节副本的内容已丢失，只能从备份恢复；${rebindHint(a.id)}`;
               warnings.push(
                 `链 ${escapeControlChars(chainRow.name)} 绑定的 ${a.id} 会话 ${compressedFiles.map((c) => `${c.id}：${c.note}`).join('；')}，本次未列出；下次切换会失败${next}`,
+              );
+            }
+            if (expandedFiles.length) {
+              warnings.push(
+                `链 ${escapeControlChars(chainRow.name)} 绑定的 ${a.id} 会话 ${expandedFiles
+                  .map((e) => `${escapeControlChars(e.id)}：记录里的压缩副本 ${escapeControlChars(e.recorded)} 已被原生重新展开为同名明文（${escapeControlChars(e.expanded)}）`)
+                  .join('；')}，本次列表没有列到它（可能排在列表上限之外）；同名明文文件还在，下次切换会按明文读取并在写入时改指记录——这不表示会话文件已不存在`,
               );
             }
             if (unreadableFiles.length) {
