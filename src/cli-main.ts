@@ -863,9 +863,19 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
   if (history.length) {
     console.log('');
     console.log('切换链:');
-    for (const h of history) {
+    for (const [i, h] of history.entries()) {
       const from = h.fromProvider ?? '?';
-      console.log(`  ${from} → ${h.toProvider}  (${escapeControlChars(h.toRef.sessionId)})  @ ${fmtTime(h.createdAt)}`);
+      // 链记录直接指向压缩副本时（adopt / switch 改指过），最后一行的链尾要标出来：
+      // 这一行是文本模式里链尾唯一的落点，不标的话 `.zst` 只藏在下一行的路径里。
+      const compressedMark = i === history.length - 1 && chainTip?.compressed ? '  [压缩副本]' : '';
+      console.log(`  ${from} → ${h.toProvider}  (${escapeControlChars(h.toRef.sessionId)})  @ ${fmtTime(h.createdAt)}${compressedMark}`);
+    }
+    if (chainTip?.compressed) {
+      // 标记本身说明不了「能不能继续用」：resume 可以，Watch 的写回不行。与 recent 的
+      // 压缩提示同走 stderr，`status` 的正文列表保持可逐行解析；下一步与 adopt 的告警一致
+      console.error(
+        '提示: 链尾记录指向 .jsonl.zst 压缩副本：按 id 只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入——先在原生里继续一次，让它重新展开为 .jsonl',
+      );
     }
     // 只报计数与来源：节点 / 边的原值在 --json 的 lineage 里，文本模式不再铺一张图。
     // 没有节点（历史只有读不出来的损坏记录）时整行省略，不说「0 个会话」。
@@ -3393,6 +3403,8 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           error?: string;
           /** `missing` 且只剩 0 字节压缩副本：内容已丢失，不能标成「只剩压缩副本」 */
           compressedEmpty?: boolean;
+          /** 链记录直接指向 `.jsonl.zst` 压缩副本（adopt / switch 改指过）：只读可用，Watch 不写入 */
+          compressed?: boolean;
           /** 文件在、但读不出来（`chmod 000` 之类）：`missing` 为假也不代表可用 */
           unreadable?: boolean;
           /** `unreadable` 的其中一档：0 字节，内容已丢失，下一步是备份恢复而不是修权限 */
@@ -3470,6 +3482,10 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           missing,
           ...(tipError ? { error: tipError } : {}),
           ...(compressedEmpty ? { compressedEmpty: true } : {}),
+          // 链记录直接指向 `.jsonl.zst`（adopt 接入压缩会话 / switch 改指过）：与 status 的
+          // `chainTip.compressed` 同字段。以前这里只在 `missing` 时才讲压缩，文件在却照样
+          // 显示成普通链尾，文本与 --json 都看不出它不可写入（第 628 轮）。
+          ...(isCompressedSessionPath(last.toRef.filePath) ? { compressed: true as const } : {}),
           ...(readProblem ? { unreadable: true } : {}),
           ...(emptyFile ? { emptyFile: true } : {}),
           ...(turns !== undefined ? { turns } : {}),
@@ -3542,6 +3558,13 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
         return;
       }
       for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);
+      // 标记本身说明不了「能不能继续用」：resume 可以，Watch 的写回不行。与 status / recent
+      // 同一说法；`missing` 的压缩链尾已由警告分档说明，这里只针对文件还在的那种
+      if ([...tips.values()].some((t) => t.compressed && !t.missing)) {
+        console.error(
+          '提示: 标 [压缩副本] 的链尾指向 .jsonl.zst：只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入——先在原生里继续一次，让它重新展开为 .jsonl',
+        );
+      }
       if (!chains.length) {
         console.log('（无链）');
         if (splitElsewhere.same.length) console.log(chainsSameDirectoryHint(splitElsewhere.same));
@@ -3579,7 +3602,7 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
                       : tip.turns !== undefined
                         ? `（${tip.turns} 轮）`
                         : ''
-            }`
+            }${tip.compressed && !tip.missing ? ' [压缩副本]' : ''}`
           : '';
         console.log(`  ${escapeControlChars(c.name)}${mark}${here}  ${escapeControlChars(c.id)}  lastUsed=${fmtTime(c.lastUsedAt)}${tipText}`);
       }

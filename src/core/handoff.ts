@@ -1469,6 +1469,13 @@ export type ProviderTip = {
    * `--json` 都要能区分这两种情况，不再从中文原因里猜。
    */
   emptyFile?: boolean;
+  /**
+   * 链记录直接指向 `.jsonl.zst` 压缩副本（`adopt` 接入压缩会话时记录的就是它）。
+   *
+   * resume 时原生会重新展开，所以可以直接恢复；但 Watch 不写入它——切回它并需要增量时
+   * 会被结构化拒绝。与 `unreadable` 分开：文件完好、能按解压流只读，不是故障。
+   */
+  compressed?: true;
 };
 
 /**
@@ -1789,7 +1796,16 @@ export async function chainStatus(
   let chainTipBadLines: BadLinesScan | undefined;
   if (history.length) {
     const last = history.at(-1)!;
-    chainTip = { provider: last.toProvider, ref: last.toRef, updatedAt: last.createdAt, onChain: true };
+    chainTip = {
+      provider: last.toProvider,
+      ref: last.toRef,
+      updatedAt: last.createdAt,
+      onChain: true,
+      // 链记录直接指向 `.jsonl.zst`（adopt 接入压缩会话、或 switch 改指过）时把事实带进
+      // `status --json`：文本模式靠 `[压缩副本]` 标记，脚本不该只能从 `.zst` 后缀自己猜。
+      // 文件缺失 / 读不出来另有 `unreadable` 与警告分档，这个字段只说记录的路径形态。
+      ...(isCompressedSessionPath(last.toRef.filePath) ? { compressed: true as const } : {}),
+    };
     // 链尾指向的会话文件被删/被移走时，status 不能假装一切正常：下次 switch 会在这里失败
     // 只有 ENOENT / ENOTDIR 才能说「已不存在」；EACCES 等读不出来照实说「状态无法确认」，
     // 否则权限问题会被讲成会话丢了，把人引去白换一次绑定
