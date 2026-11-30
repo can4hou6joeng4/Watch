@@ -46,6 +46,17 @@ function locationCount(stat: UnattributableStat): number {
   return (stat.locations ?? []).reduce((sum, l) => sum + l.count, 0);
 }
 
+/**
+ * 「完好的压缩副本本次没扫描」与「归属元数据坏了」是两件事：前者的工作目录写在首行里、
+ * 只是默认列表不读 `.jsonl.zst`，说成「读不出目录归属」会把可恢复的文件讲成损坏。
+ * 只有整条统计都来自 `compressed` 一档时才换口径；混有 0 字节副本（`compressed-empty`，
+ * 首行都没有）或坏首行时，确实存在读不出归属的文件，沿用原句。
+ */
+function isUnscannedCompressedOnly(stat: UnattributableStat): boolean {
+  const kinds = stat.kinds ?? [];
+  return stat.count > 0 && kinds.length > 0 && kinds.every((k) => k === 'compressed');
+}
+
 /** 「另有 N 个工作区分组读不出来（里面可能还有会话）」一句；没有位置故障时 `null` */
 function locationsText(stat: UnattributableStat): string | null {
   const locs = (stat.locations ?? []).filter((l) => l.count > 0);
@@ -108,6 +119,13 @@ export function unattributableWarning(stat: UnattributableStat, cwd?: string): s
   const { cause, advice } = causeAdvice(stat);
   const where = cwd ? `，也无法判断它们是否属于 ${escapeControlChars(cwd)}` : '';
   const locations = locationsText(stat);
+  if (isUnscannedCompressedOnly(stat)) {
+    const mayContain = cwd ? `（其中可能包含 ${escapeControlChars(cwd)} 的会话）` : '';
+    return (
+      `${stat.displayName} 有 ${stat.count} 个会话文件是完好的压缩副本，本次没有扫描（${cause}）：` +
+      `${sampleText(stat)}${mayContain}；这不代表它们不存在——${advice}`
+    );
+  }
   if (stat.count <= 0) {
     // 只有读不出来的位置（如 Kimi 的工作区分组）：不能说成「N 个会话文件」，
     // 一个分组里可能还有若干会话，数量根本未知。
@@ -134,6 +152,14 @@ export function unattributableEmptyNote(stats: readonly UnattributableStat[]): s
   const locationTotal = stats.reduce((sum, s) => sum + locationCount(s), 0);
   const names = stats.map((s) => s.displayName).join(' / ');
   const advice = [...new Set(stats.map((s) => causeAdvice(s).advice))].join('；');
+  // 全是「完好的压缩副本」时不能说「读不出目录归属」：归属就在副本首行里，
+  // 只是默认列表不扫描。0 字节副本（首行都没有）仍走通用句。
+  if (stats.every(isUnscannedCompressedOnly)) {
+    return (
+      `未发现可列出的原生会话；但 ${names} 另有 ${total} 个完好的压缩副本本次没有扫描（原因见上方警告），` +
+      `无法确认这个目录里是否还有它们的会话——${advice}`
+    );
+  }
   const what = [
     ...(total ? [`${total} 个会话文件读不出目录归属`] : []),
     ...(locationTotal ? [`${locationTotal} 个位置读不出来（里面可能还有会话）`] : []),
@@ -168,7 +194,7 @@ export function unattributableJson(
  */
 function hiddenByAttribution(
   stats: readonly UnattributableStat[],
-): { names: string; parts: string[]; advice: string } | null {
+): { names: string; parts: string[]; advice: string; compressedOnly: boolean } | null {
   if (!stats.length) return null;
   const names = stats.map((s) => s.displayName).join(' / ');
   const total = stats.reduce((sum, s) => sum + s.count, 0);
@@ -176,6 +202,7 @@ function hiddenByAttribution(
   if (total === 0 && locationTotal === 0) return null;
   const causes = [...new Set(stats.map((s) => causeAdvice(s).cause))];
   const advice = [...new Set(stats.map((s) => causeAdvice(s).advice))].join('；');
+  const compressedOnly = stats.every(isUnscannedCompressedOnly);
   const parts: string[] = [];
   if (total > 0) {
     const samples = stats
@@ -184,8 +211,11 @@ function hiddenByAttribution(
       .slice(0, 3)
       .join('、');
     parts.push(
-      `另有 ${total} 个会话文件读不出目录归属（${causes.join(' / ')}），` +
-        `Watch 读不出它们属于哪个目录，因此不会出现在会话列表里${samples ? `：${samples}` : ''}`,
+      compressedOnly
+        ? `另有 ${total} 个会话文件是完好的压缩副本，本次没有扫描（${causes.join(' / ')}），` +
+            `因此不在候选里${samples ? `：${samples}` : ''}`
+        : `另有 ${total} 个会话文件读不出目录归属（${causes.join(' / ')}），` +
+            `Watch 读不出它们属于哪个目录，因此不会出现在会话列表里${samples ? `：${samples}` : ''}`,
     );
   }
   if (locationTotal > 0) {
@@ -196,7 +226,7 @@ function hiddenByAttribution(
       .join('、');
     parts.push(`另有 ${locationTotal} 个位置读不出来（里面可能还有若干会话）${samples ? `：${samples}` : ''}`);
   }
-  return { names, parts, advice };
+  return { names, parts, advice, compressedOnly };
 }
 
 /**
@@ -219,9 +249,10 @@ export function unattributablePickWarning(
 ): string | null {
   const hidden = hiddenByAttribution(stats);
   if (!hidden) return null;
+  const scope = hidden.compressedOnly ? '只在已扫描的会话里挑' : '只在能读出的会话里挑';
   return (
     `${hidden.names} ${hidden.parts.join('；')}；` +
-    `本次${subject}只在能读出的会话里挑，没有把它们算进去——${consequence}；` +
+    `本次${subject}${scope}，没有把它们算进去——${consequence}；` +
     `${hidden.advice}`
   );
 }
@@ -302,6 +333,13 @@ export function unattributableSearchNote(stats: readonly UnattributableStat[]): 
   const locationTotal = stats.reduce((sum, s) => sum + locationCount(s), 0);
   const names = stats.map((s) => s.displayName).join(' / ');
   const advice = [...new Set(stats.map((s) => causeAdvice(s).advice))].join('；');
+  if (stats.every(isUnscannedCompressedOnly)) {
+    return (
+      `本次没有命中；但 ${names} 另有 ${total} 个完好的压缩副本没有进搜索索引（原因见上方警告）——` +
+      '无法确认里面是否有你要找的内容，搜索没有覆盖到它们；' +
+      `${advice}`
+    );
+  }
   const what = [
     ...(total ? [`${total} 个会话文件读不出目录归属`] : []),
     ...(locationTotal ? [`${locationTotal} 个位置读不出来（里面可能还有会话）`] : []),
