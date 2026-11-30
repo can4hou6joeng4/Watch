@@ -242,6 +242,18 @@ export interface ProviderAdapter {
   listSessionsCap?: number;
 
   /**
+   * 可选：本家的所有会话共用一个存储文件（目前只有 OpenCode 的 SQLite 库）。
+   *
+   * 本地库的 `session_locations` 映射把 `ref.filePath` 的存在当作「这条会话还在」的证据
+   * （`resolveById` 快返、`recent` 映射命中都只 stat 这个路径）。共享容器不满足这个前提：
+   * 库文件在、甚至很新，某条会话却可能早已被原生删除——映射命中会把它列成一条正常的近期
+   * 会话（`updatedAt` 还是整个库的 mtime）。声明本字段后，这类会话来不写入映射、不按映射
+   * 快返，也不出现在 `recent` 的映射条目里；它们仍由 `listSessions` / `findById` 按各家
+   * 存储的真实查询列出。缺省 = `ref.filePath` 唯一标识这一条会话。
+   */
+  sharedSessionFile?: true;
+
+  /**
    * 可选：本家存储里「连一行都列不出来」的条目数。
    *
    * 与 `listSessions` 的 `previewError` 互补：那是「已经列出来了，只是内容读不出来」；这一档是

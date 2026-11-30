@@ -367,6 +367,10 @@ export async function resolveById(
 
   if (store) {
     for (const a of candidates) {
+      // 共享存储文件（OpenCode 的 SQLite 库）：映射只记了容器路径，`stat` 通过证明不了
+      // 这条会话还在——按映射快返会把一条已被原生删除的会话讲成「找到了」，`recent`
+      // 还会把它的数据库 mtime 当成会话时间。跳过缓存，交给 findById 查原生存储确认。
+      if (a.sharedSessionFile) continue;
       // 库查询与「探测映射文件」分开 catch：前者是本地库问题（按库的说法翻），后者是会话
       // 文件问题（按会话文件的说法翻），混成一句会把「文件没权限」讲成「本地库坏了」
       let loc: ReturnType<Store['getSessionLocation']>;
@@ -421,7 +425,9 @@ export async function resolveById(
     try {
       const found = await a.findById(sessionId);
       if (found) {
-        if (store) {
+        // 共享存储文件（OpenCode）：filePath 是整份库，记下来既证明不了会话存在，
+        // 又会让 `recent` 把库的 mtime 当会话时间——不写映射，下次仍按 id 查原生存储。
+        if (store && !a.sharedSessionFile) {
           try {
             store.rememberSessionLocation(a.id, found.ref);
           } catch (error) {
@@ -2119,7 +2125,9 @@ export async function openInProvider(
       );
       if (drift) warnings.push(drift);
     }
-    if (mapping) {
+    // 共享存储文件（OpenCode）：不把整份库当成「这条会话的路径」记进映射——它只能
+    // 证明库还在，证明不了这条会话还在，`recent` 还会把库的 mtime 当成会话时间。
+    if (mapping && !target.sharedSessionFile) {
       try {
         mapping.rememberSessionLocation(providerId, newRef, Date.now());
       } catch (error) {

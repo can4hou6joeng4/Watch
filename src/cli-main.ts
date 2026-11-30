@@ -1894,12 +1894,24 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
       storeUnavailableWarning('近期的映射表与链信息未参与，列表只来自原生存储', lastStoreError ?? undefined),
     );
   }
+  // 原生存储里可能有映射表还没见过的更新会话，所以始终扫一遍；
+  // 不能凑够 limit 条就提前收手——那会按 registry 顺序先到先得，把别家更新的会话挤掉。
+  const recentAdapters = listAdapters();
+  // 共享存储文件（OpenCode）：映射记录的 filePath 是整份 SQLite 库，`stat` 通过证明不了
+  // 这条会话还在——照列会把已删除的会话当成近期条目（updatedAt 还是整个库的 mtime）。
+  // 这类会话只从原生查询来。库里有旧版本写下的映射行同样跳过，见 `sharedSessionFile`。
+  const sharedLocationProviders = new Set(
+    recentAdapters.filter((a) => a.sharedSessionFile).map((a) => a.id),
+  );
   if (store) {
     try {
       // 显式 --cwd 时映射表也要按目录过滤：原生扫描一直按 cwd 精确匹配，
       // 映射表不过滤会把别的项目的会话混进「这个目录的近期会话」
       const locations = store.listSessionLocations({ limit: limit * 2, ...(cwdGiven ? { cwd } : {}) });
       for (const loc of locations) {
+        // 共享存储文件（OpenCode）的映射行不列：filePath 是整份库，库在≠会话在。
+        // 跳过是回到「只信原生查询」，不是少列——真实存在的会话由 listSessions 列出。
+        if (sharedLocationProviders.has(loc.provider)) continue;
         const key = `${loc.provider}:${loc.sessionId}`;
         // 解析失败时 catch 里的原因要指向真正 stat 过的路径；默认先记原路径
         let locationPath = loc.filePath;
@@ -1962,7 +1974,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
 
   // 原生存储里可能有映射表还没见过的更新会话，所以始终扫一遍；
   // 不能凑够 limit 条就提前收手——那会按 registry 顺序先到先得，把别家更新的会话挤掉。
-  const recentAdapters = listAdapters();
+  // （`recentAdapters` 已在上方映射循环之前取好，共享存储文件的判定也用它。）
   // 归属那一行坏了的条目不属于任何目录，因此不会出现在「近期」里；不说就会被读成「最近没聊过」
   const unattributableStats = await collectUnattributable(recentAdapters, { includeCompressed });
   for (const stat of unattributableStats) warnings.push(unattributableWarning(stat, cwd));

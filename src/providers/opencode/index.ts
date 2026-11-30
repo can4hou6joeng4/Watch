@@ -225,6 +225,8 @@ export const opencodeAdapter: ProviderAdapter = {
   attachmentSupport: 'all',
   findLatestSession: findLatestOpencodeSession,
   listSessions: listOpencodeSessions,
+  // 所有会话共用一个 SQLite 库：库文件在不能证明某条会话还在，映射表不缓存、不快返
+  sharedSessionFile: true,
   findById: findOpencodeSessionById,
   sessionUsage: opencodeSessionUsage,
 
