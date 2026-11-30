@@ -234,6 +234,17 @@ export type SessionFilePresence =
   | { state: 'unknown'; reason: string };
 
 /**
+ * 压缩会话副本的固定后缀（Codex 的本地线程压缩）：供展示层与搜索索引标记用，
+ * **不打开文件**。读取侧仍需 `compressedSibling()` / provider 的流式解压。
+ */
+export const COMPRESSED_SESSION_SUFFIX = '.jsonl.zst';
+
+/** 路径本身是不是压缩副本（按后缀判定，不 stat、不解压）。 */
+export function isCompressedSessionPath(filePath: string): boolean {
+  return filePath.endsWith(COMPRESSED_SESSION_SUFFIX);
+}
+
+/**
  * 原路径缺失时只读探一次同名 `.jsonl.zst`。
  *
  * Codex 会把闲置 rollout 压成 `<原名>.jsonl.zst` 并删除普通副本（上游固定提交

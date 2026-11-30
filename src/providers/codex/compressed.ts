@@ -5,13 +5,19 @@ import { pipeline } from 'node:stream/promises';
 import * as zlib from 'node:zlib';
 import { escapeControlChars } from '../../core/display.js';
 import { scanUnparsableLines, type BadLinesScan } from '../../core/jsonl.js';
-import { isFileSystemErrorCode, iterateFileLines } from '../../core/read-text.js';
+import {
+  COMPRESSED_SESSION_SUFFIX,
+  isCompressedSessionPath,
+  isFileSystemErrorCode,
+  iterateFileLines,
+} from '../../core/read-text.js';
 
 /** Codex 的本地线程压缩格式：与原 rollout 同名，仅多一个 `.zst` 后缀。 */
-export const COMPRESSED_ROLLOUT_SUFFIX = '.jsonl.zst';
+export const COMPRESSED_ROLLOUT_SUFFIX = COMPRESSED_SESSION_SUFFIX;
 
+/** 与核心层的通用判定同源：搜索 / inspect 的展示标记也用它，避免两处后缀定义漂移。 */
 export function isCompressedRolloutPath(filePath: string): boolean {
-  return filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX);
+  return isCompressedSessionPath(filePath);
 }
 
 /** Node 在 22.15 / 23.8 才提供 `zlib.createZstdDecompress()`；更低的运行时保持旧的只披露行为。 */

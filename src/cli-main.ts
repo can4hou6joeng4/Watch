@@ -39,7 +39,7 @@ import { BOOLEAN_FLAGS, CHAIN_POSITIONAL, COMMAND_LIST, CWD_UNUSED_COMMANDS, FLA
 import { commandControlWarnings } from './core/terminal-command.js';
 import { trimUserKey } from './core/cli-input.js';
 import { describeResumeTargetUnfinished, emptySessionsField } from './core/rich.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, isEmptySessionFileReason, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
 import { describeWriteFailureReason } from './core/atomic.js';
 import { collectUnattributable, emptiedJson, emptiedSearchNote, emptiedSessionsWarning, unattributableEmptyNote, unattributableJson, unattributableNoPickMessage, unattributablePickWarning, unattributableSearchNote, unattributableWarning } from './core/session-coverage.js';
 import type { EmptiedSession } from './core/session-coverage.js';
@@ -2143,7 +2143,10 @@ async function cmdPrompt(
   // 所以这一档既进 warnings（终端里立刻能看到）也进正文（`sourceBadLines`）。
   // 先扫再判 0 轮：文件被截断时 parse 同样返回 0 轮，不能把「可读、只有系统事件 / 元数据」
   // 当成结论——0 轮的原因要看坏行扫描，与 open / switch / doctor 用同一个判据。
-  const badSourceScan = await scanUnparsableJsonLines(foundRef.filePath, { allowMissing: false });
+  // 压缩副本（Codex `.jsonl.zst`）必须走适配器的解压流；直接按行读 `.zst` 会把整份算成坏行。
+  const badSourceScan = adapter.scanBadLines
+    ? await adapter.scanBadLines(foundRef)
+    : await scanUnparsableJsonLines(foundRef.filePath, { allowMissing: false });
   const badSourceLines = badSourceScan.count;
 
   // 0 轮有三种完全不同的原因：`probeSessionReadable()` 管 0 字节 / 读不出来（与 open / switch 共用），
@@ -2613,6 +2616,9 @@ async function cmdInspect(
   if (cwdIgnored) warnings.push(cwdIgnored);
   const id = escapeControlChars(foundRef.sessionId);
   const sharedDatabase = adapter.id === 'opencode';
+  // `.jsonl.zst` 副本：大小 / mtime 是副本本身，parse / 坏行都走解压流；输出必须标出来，
+  // 否则 inspect 的「文件」与大小会被读成展开后会话的体积。
+  const compressed = isCompressedSessionPath(foundRef.filePath);
   const recordedUpdatedAt = sharedDatabase ? isoFromEpochMs(resolved.found.updatedAt) || null : null;
   if (sharedDatabase && recordedUpdatedAt === null) {
     warnings.push(`会话 ${id} 的 OpenCode 更新时间缺失或无效`);
@@ -2640,14 +2646,18 @@ async function cmdInspect(
   // OpenCode 的数据库可通过环境变量指定任意文件名，格式不能只靠后缀判断。
   // 先扫描再判 0 轮：文件被截断时 parse 同样返回 0 轮，不能把「可读、只有系统事件 / 元数据」
   // 当成结论——与 prompt / open / switch 用同一个判据（describeZeroTurnReason）。
-  const badScan = !sharedDatabase && foundRef.filePath.endsWith('.jsonl')
-    ? await scanUnparsableJsonLines(foundRef.filePath, { allowMissing: false })
+  const badScan = !sharedDatabase && (foundRef.filePath.endsWith('.jsonl') || (compressed && adapter.scanBadLines))
+    ? adapter.scanBadLines
+      ? await adapter.scanBadLines(foundRef)
+      : await scanUnparsableJsonLines(foundRef.filePath, { allowMissing: false })
     : null;
 
   if (turns.length === 0) {
     // 0 轮有三种来路（与 prompt / open 同一判据）：0 字节要恢复来源，可读 0 轮要看是有坏行
     // 还是格式没被识别。`badScan` 为 null（opencode / 非 JSONL）时只说格式。
-    const emptyReason = await probeSessionReadable(foundRef.filePath);
+    // 压缩副本本来就没有原路径：`probeSessionReadable()` 只会返回「只剩压缩副本」，
+    // 而这条命令已经把它解压读过了，不能把这句当成 0 轮的原因。
+    const emptyReason = compressed ? null : await probeSessionReadable(foundRef.filePath);
     if (emptyReason) {
       warnings.push(`会话 ${id} 没有可展示的内容：${emptyReason}`);
     } else if (badScan) {
@@ -2724,6 +2734,7 @@ async function cmdInspect(
           sizeBytes,
           modifiedAt,
           storageScope: sharedDatabase ? 'shared-database' : 'session-file',
+          ...(compressed ? { compressed: true } : {}),
           ...(sharedDatabase ? { recordedUpdatedAt } : {}),
           recordedCwd: foundRef.cwd || null,
           ...(recordedCwdProbe && recordedCwdProbe.state !== 'ok' ? { recordedCwdState: recordedCwdProbe } : {}),
@@ -2747,7 +2758,10 @@ async function cmdInspect(
   for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);
   const fileLine = sizeBytes === null ? escapeControlChars(foundRef.filePath) : `${escapeControlChars(foundRef.filePath)}（${formatBytes(sizeBytes)}${modifiedAt ? `，修改于 ${modifiedAt}` : ''}）`;
   console.log(`会话: ${id}（${adapter.id}）`);
-  console.log(`${sharedDatabase ? '共享数据库文件' : '文件'}: ${fileLine}`);
+  console.log(`${sharedDatabase ? '共享数据库文件' : compressed ? '压缩副本' : '文件'}: ${fileLine}`);
+  if (compressed) {
+    console.log('（.jsonl.zst 副本；大小与修改时间是压缩副本本身，不是展开后的会话；轮次与坏行按解压流只读解析）');
+  }
   if (sharedDatabase) console.log(`会话更新时间: ${recordedUpdatedAt ?? '不可用'}`);
   if (foundRef.cwd) console.log(`记录的工作目录: ${escapeControlChars(foundRef.cwd)}`);
   console.log(`轮次: ${structure.turns}（user ${structure.userTurns} · assistant ${structure.assistantTurns}）`);
@@ -4092,6 +4106,9 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
     for (const stat of unattributableStats) warnings.push(unattributableWarning(stat, cwd));
     // 三种上限各自独立：全局 40 条、单会话 3 条、session id 前缀 10 条；只说「truncated」会混淆是哪一种
     const { hits, truncated, perSessionCapped, idPrefixCapped, candidatesSaturated } = store.searchMessagesWithMeta(query, cwd);
+    // 索引里可能有 `--include-compressed` 建进来的 `.jsonl.zst` 副本（之后的默认搜索也会命中）：
+    // 命中必须标出来，否则用户会以为片段来自普通 `.jsonl`，去文件里找不到这段话。
+    const compressedHits = hits.filter((h) => isCompressedSessionPath(h.filePath));
     // 零命中时先把「本目录之外的命中」查出来：它决定下一步给什么，也决定要不要再问 cwdAliasHint。
     // 同一个目录的另一种写法（软链、/var 与 /private/var 这类前缀）在索引里是另一个 cwd 字符串，
     // `searchElsewhere()` 会把它一起返回——那不能说成「其它目录」，而索引行自己的 cwd 就是可直接照抄的
@@ -4177,7 +4194,10 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
         cwd,
         // 零命中 + ok:true 分不清「这个目录没有匹配」与「--cwd 不可用」：与 status / sessions / recent / usage 同字段
         ...cwdStateField(cwdProbe),
-        hits,
+        // 命中可能是压缩副本（之后不带 --include-compressed 也会命中）：结构化字段与文本标记同源
+        hits: compressedHits.length
+          ? hits.map((h) => (isCompressedSessionPath(h.filePath) ? { ...h, compressed: true as const } : h))
+          : hits,
         ...(Object.keys(coverageJson).length ? { coverage: coverageJson } : {}),
         ...(truncated ? { truncated: true } : {}),
         ...(perSessionCapped ? { perSessionCapped: true } : {}),
@@ -4218,8 +4238,11 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
       return;
     }
     for (const h of hits) {
-      console.log(`${h.provider}  ${escapeControlChars(h.sessionId)}`);
+      console.log(`${h.provider}  ${escapeControlChars(h.sessionId)}${isCompressedSessionPath(h.filePath) ? '  [压缩副本]' : ''}`);
       console.log(`  ${escapeControlChars(h.snippet.replace(/\s+/g, ' '))}`);
+    }
+    if (compressedHits.length) {
+      console.error('提示: 命中含压缩副本（.jsonl.zst）；片段按解压流生成，完整内容按 id 用 watch open / watch prompt 读取');
     }
     if (truncated) {
       console.error(

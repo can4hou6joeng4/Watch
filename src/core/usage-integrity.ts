@@ -54,7 +54,14 @@ export async function usageBadLinesDetail(
   // 旁路用量文件（Grok 的 updates.jsonl）可以缺失，缺失 = 没有用量记录；
   // 会话自己的文件是本轮刚 parse 过的，缺了就必须报告，不能当成「没有坏行」。
   const allowMissing = usagePath !== undefined && usagePath !== ref.filePath;
-  const scan = knownScan && filePath === ref.filePath ? knownScan : await scanUnparsableJsonLines(filePath, { allowMissing });
+  // 用量数据源就是会话文件时，走适配器的 `scanBadLines()`：Codex 的 `.jsonl.zst`
+  // 必须流式解压后再数行，直接把压缩字节按行喂给 JSON 判据会把副本整份算成坏行。
+  const scan =
+    knownScan && filePath === ref.filePath
+      ? knownScan
+      : filePath === ref.filePath && adapter.scanBadLines
+        ? await adapter.scanBadLines(ref)
+        : await scanUnparsableJsonLines(filePath, { allowMissing });
   if (scan.error) {
     return {
       count: scan.count,
