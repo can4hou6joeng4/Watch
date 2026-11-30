@@ -119,6 +119,13 @@ export type PromptSessionMeta = {
   sessionId: string;
   /** 源会话文件的绝对路径：文档脱离 Watch 之后，读者要核对原文只能靠它 */
   sourcePath?: string;
+  /**
+   * 来源文件是 Codex 的 `.jsonl.zst` 压缩副本（按解压流只读解析）。
+   *
+   * 文档被复制走之后，读者看到 `.zst` 可能以为正文是另一份文件，或把文件大小 /
+   * 修改时间当成展开后会话的体积与对话时间。这一行把事实写进正文，不靠读者认后缀。
+   */
+  sourceCompressed?: boolean;
   cwd: string;
   /**
    * 源会话首条**有时间戳**的记录的时间（毫秒）。它不是第一条记录、或部分轮次缺时间戳时，
@@ -1067,6 +1074,11 @@ export function buildHandoffPrompt(
     }
   }
   if (meta.sourcePath) lines.push(`- 源文件：${metadataCode(meta.sourcePath)}`);
+  if (meta.sourceCompressed) {
+    lines.push(
+      '- 存储形态：压缩副本（.jsonl.zst；正文按解压流只读生成，文件大小与修改时间是副本本身，不是展开后的会话）',
+    );
+  }
   if (meta.sourceBadLines && meta.sourceBadLines > 0) {
     addFinding(findings, 'prompt_source_bad_lines', 'degraded', meta.sourceBadLines);
     lines.push(

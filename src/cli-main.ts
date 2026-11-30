@@ -2330,6 +2330,7 @@ async function cmdPrompt(
       providerName: adapter.displayName,
       sessionId: foundRef.sessionId,
       sourcePath: foundRef.filePath,
+      ...(isCompressedSessionPath(foundRef.filePath) ? { sourceCompressed: true } : {}),
       cwd: foundRef.cwd,
       // 首条有时间戳的记录当起点：首轮缺时间戳时不能把「后面有时间」讲成「没读到时间戳」。
       // 起点不是第一条、或部分轮次缺时间戳时，`buildHandoffPrompt()` 会在括注与 findings 里说明。
@@ -2383,6 +2384,8 @@ async function cmdPrompt(
       // 脚本要能区分「按 id 查到的」与「替你猜的」：两者的可信度不一样
       ...(autoPicked ? { autoPicked: true } : {}),
       markdown: result.markdown,
+      // 正文「存储形态」一行的结构化版本：来源是 `.jsonl.zst` 压缩副本时，脚本不必解析中文
+      ...(isCompressedSessionPath(foundRef.filePath) ? { sourceCompressed: true } : {}),
       // 来源是 0 字节（内容已丢失）时的结构化结论：正文里那句中文与 warnings 同源，
       // 但脚本不该解析中文；可读的空会话、坏行截断都不出现该字段
       ...(sourceEmptyFile ? { sourceEmptyFile: true } : {}),

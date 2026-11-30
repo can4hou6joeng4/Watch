@@ -199,7 +199,7 @@ import-codex  prepare|confirm|status|list|project-prepare|project-confirm|projec
 - `contextDisclosures: { source?, target? }` 分别统计来源与目标去重后的上下文声明，比如压缩记录、转入后台、未识别的记录类型或失败请求。`warnings` 包含对应的文字说明。只列出有声明的一侧。
 - `emptySessions: { source?, target? }` 表示 `open` 读取时的空会话。`zero-byte` 表示会话文件 0 字节，`zero-turns` 表示解析出 0 轮。即使 `mergedTurns` 同为 0，也可通过该字段识别空来源。`open --to` 因来源为空而拒绝时，失败结果也包含该字段。`adopt` 接入空会话时以 `target` 给出同一组值。`switch` 零增量且来源解析出 0 轮时以 `source` 给出同一组值；其中 0 字节来源的文本结论会说明文件是空的、内容已丢失并给出备份恢复指引，「可读 0 轮」仍说没有可交接的内容。若链上既有目标本身为空，同一结果也以 `target` 标出 0 字节或解析出 0 轮的目标；目标健康时不报这一侧。扫描到坏行或扫描未完成时，文本只报告解析出 0 轮，不会断言该文件是空会话。`switch` 因来源为空而拒绝时，失败结果同样带 `emptySessions` 与 `unparsableLines`；`new <另一家>` 经同一条交接路径拒绝空来源时也带这两个字段。同家 `switch` 返回恢复命令，或向既有目标写入内容时，也用 `emptySessions.target` 标出 0 字节原文件或解析出 0 轮的目标。写入时记录的是写入前的状态。
 - `sourceReadFailure: { state, provider, sessionId, filePath, compressedKind? }` 用于 `switch` 或 `new <另一家>` 读取来源失败，或未扫描到会话且确认链尾原文件缺失的情形。`state` 为 `denied`（无权读取）、`missing`（文件缺失）、`compressed`（只剩同名压缩副本）或 `unreadable`（其他读取失败）。`compressedKind` 仅随 `compressed` 返回。`intact` 表示副本非零字节；Node ≥ 22.15 时 Watch 可按 id 流式解压只读解析，原生客户端能否展开仍是另一项未验证事实。`empty` 表示副本为 0 字节，需要从备份恢复历史。
-- `resumeCompressed` 表示 `switch` 返回的同家恢复命令指向的原文件已缺失，只找到同名压缩副本。`intact` 表示副本非零字节；Node ≥ 22.15 时 Watch 可按 id 流式解压只读解析，原生客户端能否展开仍是另一项未验证事实。`empty` 表示副本为 0 字节，需要从备份恢复历史。两种情况都会同时给出 `resumeUnreadable: true`。
+- `resumeCompressed` 表示 `switch` 返回的同家恢复命令指向的原文件已缺失，只找到同名压缩副本。`intact` 表示副本非零字节；Node ≥ 22.15 时 Watch 可按 id 流式解压只读解析，原生客户端能否展开仍是另一项未验证事实。`empty` 表示副本为 0 字节，需要从备份恢复历史。两种情况都会同时给出 `resumeUnreadable: true`。`open <id> --json` 在 `filePath` 指向 `.jsonl.zst` 压缩副本时另带 `compressed: true`。
 - `resumeUnreadable: true` 也出现在 `switch` 零增量、恢复命令指向既有目标、而目标文件缺失或读不出来时。`warnings` 会点名原因并给出换绑建议；文件为 0 字节或解析出 0 轮时仍按 `emptySessions.target` 报告，不重复算作读不出来。
 - `pairedTurnsMissingEvents` 统计既有目标中已有同文本回复却缺少可保留来源过程事件的轮数。适用于 `open --from` 及 `open --to` 的链上配对和内容复用。这些轮次按已包含处理。计数为 0 或使用新建目标时省略。
 
@@ -227,7 +227,7 @@ import-codex  prepare|confirm|status|list|project-prepare|project-confirm|projec
 
 **时间、用量和读取状态**
 
-头部的时间范围会注明两端各取什么（起点是首条记录，终点可能是文件修改时间；grok 的记录行内没有逐轮时间戳，逐轮时间由 `summary.json` 的创建时间按顺序推定，缺这份摘要时以会话文件的修改时间为锚点，头部括注会写明这一点——那个时间不是逐轮的真实时间；首条记录没有时间戳时，起点取后面第一条有时间戳的记录并照实写出，部分轮次缺时间戳时括注覆盖比例，如「2/3 轮有时间戳」）。`--json` 的 `timeRangeNote`（推定时间的来源）与 `timestampNote`（覆盖比例）和头部括注同源，缺时间戳的轮数另记 `findings` 的 `prompt_turns_without_timestamp`；用量读不出来或用量数据源已被清空时，那一行写的是原因并说明「这不代表来源会话没有用量」，不会一律落回「没有用量记录」；数据源里有无法解析的行时，数字照印但会括注它只是下界；源文件本身有坏行时，正文会另起一行说明「可能缺少这些记录」，坏行扫描未完成时写明行数无法确认与失败原因；来源解析出 0 轮时，正文会说清是 0 字节（需要从备份恢复）、文件里有坏行（更可能是截断），还是文件可读但没有可交接的记录；其中 0 字节这一档在 `--json` 里另给 `sourceEmptyFile: true`，其余两种原因不出现该字段，脚本不必解析正文中文来分档。
+头部的时间范围会注明两端各取什么（起点是首条记录，终点可能是文件修改时间；grok 的记录行内没有逐轮时间戳，逐轮时间由 `summary.json` 的创建时间按顺序推定，缺这份摘要时以会话文件的修改时间为锚点，头部括注会写明这一点——那个时间不是逐轮的真实时间；首条记录没有时间戳时，起点取后面第一条有时间戳的记录并照实写出，部分轮次缺时间戳时括注覆盖比例，如「2/3 轮有时间戳」）。`--json` 的 `timeRangeNote`（推定时间的来源）与 `timestampNote`（覆盖比例）和头部括注同源，缺时间戳的轮数另记 `findings` 的 `prompt_turns_without_timestamp`；用量读不出来或用量数据源已被清空时，那一行写的是原因并说明「这不代表来源会话没有用量」，不会一律落回「没有用量记录」；数据源里有无法解析的行时，数字照印但会括注它只是下界；源文件本身有坏行时，正文会另起一行说明「可能缺少这些记录」，坏行扫描未完成时写明行数无法确认与失败原因；来源解析出 0 轮时，正文会说清是 0 字节（需要从备份恢复）、文件里有坏行（更可能是截断），还是文件可读但没有可交接的记录；其中 0 字节这一档在 `--json` 里另给 `sourceEmptyFile: true`，其余两种原因不出现该字段，脚本不必解析正文中文来分档。来源是 Codex 的 `.jsonl.zst` 压缩副本时，正文另起一行「存储形态：压缩副本」，说明正文按解压流只读生成、文件大小与修改时间是副本本身，`--json` 另给 `sourceCompressed: true`。
 
 **工作目录与分支**
 

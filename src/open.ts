@@ -23,6 +23,7 @@ import {
   describeSessionReadFailure,
   describeSessionReadFailureReason,
   isEmptySessionFileReason,
+  isCompressedSessionPath,
   isFileSystemErrorCode,
   probeSessionReadable,
   sessionFilePresence,
@@ -69,6 +70,11 @@ export type OpenSessionResult = {
   cwd?: string;
   sessionId?: string;
   filePath?: string;
+  /**
+   * `filePath` 指向 Codex 的 `.jsonl.zst` 压缩副本（按解压流只读解析）。
+   * 结构化的存储形态：脚本不必靠后缀判断，也不会把副本大小 / mtime 当成展开后的会话。
+   */
+  compressed?: true;
   cd?: string;
   resumeCommand?: string;
   command?: string;
@@ -1199,6 +1205,7 @@ export async function openSession(
     cwd: target.found.ref.cwd,
     sessionId: target.found.ref.sessionId,
     filePath: target.found.ref.filePath,
+    ...(isCompressedSessionPath(target.found.ref.filePath) ? { compressed: true as const } : {}),
     cd,
     resumeCommand,
     command: buildCommand(cd, resumeCommand),
@@ -1965,6 +1972,7 @@ export async function openInProvider(
       cwd,
       sessionId: sourceRef.sessionId,
       filePath: sourceRef.filePath,
+      ...(isCompressedSessionPath(sourceRef.filePath) ? { compressed: true as const } : {}),
       cd,
       resumeCommand,
       command: buildCommand(cd, resumeCommand),
@@ -2095,6 +2103,7 @@ export async function openInProvider(
       cwd,
       sessionId: newRef.sessionId,
       filePath: newRef.filePath,
+      ...(isCompressedSessionPath(newRef.filePath) ? { compressed: true as const } : {}),
       cd,
       resumeCommand,
       command: buildCommand(cd, resumeCommand),
@@ -2218,6 +2227,7 @@ export async function checkOpenInProvider(
     cwd,
     sessionId: plan.targetRef?.sessionId,
     filePath: plan.targetRef?.filePath,
+    ...(plan.targetRef?.filePath && isCompressedSessionPath(plan.targetRef.filePath) ? { compressed: true as const } : {}),
     notes: [describePlan(target, plan)],
     ...(planned.cwdState ? { cwdState: planned.cwdState } : {}),
     // 预检同样受影响：复用判定少了映射库这一路，执行时也不会写回
