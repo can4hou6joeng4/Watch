@@ -18,7 +18,7 @@ export const FLAGS_BY_COMMAND: Record<string, string[]> = {
   switch: ['chain'],
   adopt: ['chain', 'session'],
   sessions: ['chain', 'include-compressed'],
-  recent: ['limit'],
+  recent: ['limit', 'include-compressed'],
   providers: [],
   capabilities: [],
   prompt: ['provider', 'profile', 'last', 'since-compact'],

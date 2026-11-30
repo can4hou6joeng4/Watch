@@ -79,7 +79,8 @@ function usageText(): string {
   watch adopt <provider> [--json] [--cwd <path>] [--chain <id|name>] [--session <id>]
   watch sessions [--json] [--cwd <path>] [--chain <id|name>] [--include-compressed]
                                                     列原生会话；--include-compressed 另列出只有 .jsonl.zst 的 Codex 会话（需 Node ≥ 22.15，mtime 是压缩时间）
-  watch recent [--json] [--cwd <path>] [--limit <n>]
+  watch recent [--json] [--cwd <path>] [--limit <n>] [--include-compressed]
+                                                    最近会话；--include-compressed 另列出只有 .jsonl.zst 的 Codex 会话（需 Node ≥ 22.15，mtime 是压缩时间）
   watch providers [--json]
   watch capabilities [--json]                       各 Agent 的读写能力矩阵（代码事实，不探测本机 CLI）
   watch prompt [<session-id>] [--provider <name>] [--profile minimal|standard|verbose|full] [--last <n>] [--since-compact] [--json]
@@ -1750,7 +1751,7 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
   }
 }
 
-async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven = false): Promise<void> {
+async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven = false, includeCompressed = false): Promise<void> {
   const store = openStore();
   type RecentItem = {
     provider: string;
@@ -1762,6 +1763,8 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
     previewError?: string;
     /** `previewError` 属于 0 字节档：内容已丢失，脚本不必解析中文 */
     emptyFile?: true;
+    /** `--include-compressed` 列出的 Codex 压缩副本；无预览，mtime 是压缩时间 */
+    compressed?: true;
   };
   // 用 Map 而不是数组 + Set：同一会话可能先由映射表命中、再被原生扫描命中，
   // 原生那边的 mtime 与 preview 更准，合并时不能被「先到先得」丢掉（以前映射先入就丢 preview）。
@@ -1830,7 +1833,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
   // 不能凑够 limit 条就提前收手——那会按 registry 顺序先到先得，把别家更新的会话挤掉。
   const recentAdapters = listAdapters();
   // 归属那一行坏了的条目不属于任何目录，因此不会出现在「近期」里；不说就会被读成「最近没聊过」
-  const unattributableStats = await collectUnattributable(recentAdapters);
+  const unattributableStats = await collectUnattributable(recentAdapters, { includeCompressed });
   for (const stat of unattributableStats) warnings.push(unattributableWarning(stat, cwd));
   // 文本模式靠 warnings 里那句「已达列表上限」说明列表不完整；`--json` 只有 `truncated` / `total`
   // 两个数，脚本分不清「这个目录就这么多会话」与「某一家枚举时就只拿到最近 N 个」——
@@ -1839,7 +1842,10 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
   for (const adapter of recentAdapters) {
     if (!adapter.listSessions) continue;
     try {
-      const sessions = await adapter.listSessions(cwd);
+      const sessions = await adapter.listSessions(cwd, {
+        includeCompressed,
+        onWarning: (message) => warnings.push(message),
+      });
       // 撞上适配器上限时枚举到的只是「最近 N 个」：更早的会话根本没进结果，
       // truncated / total 都会低估，不说明就会被当成「这个目录只有这些会话」
       const cap = adapter.listSessionsCap;
@@ -1858,6 +1864,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
           preview: s.preview,
           ...(s.previewError ? { previewError: s.previewError } : {}),
           ...(s.previewError && isEmptySessionFileReason(s.previewError) ? { emptyFile: true as const } : {}),
+          ...(s.compressed ? { compressed: true as const } : {}),
         });
       }
     } catch (error) {
@@ -1910,6 +1917,9 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
     return;
   }
   for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);
+  if (!json && final.some((s) => s.compressed)) {
+    console.error('提示: 含压缩副本；mtime 是压缩发生的时间，这类条目没有预览（按 id 用 watch open / watch prompt 读取内容）');
+  }
   if (unavailable.length) console.error(`未读取: ${unavailable.join('、')}（读取失败，已跳过）`);
   if (truncated) {
     console.error(`提示: 只显示最近 ${final.length} 条，另有 ${results.length - final.length} 条更早的会话未列出（--limit 可调，最大 50）`);
@@ -1930,7 +1940,7 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
   }
   for (const s of final) {
     // 「最近」的价值就在时间与摘要：JSON 一直带 updatedAt / preview，文本模式不能只留 id
-    console.log(`  [${s.provider}] ${escapeControlChars(s.sessionId)} (${escapeControlChars(s.cwd)})  mtime=${fmtTime(s.updatedAt)}`);
+    console.log(`  [${s.provider}] ${escapeControlChars(s.sessionId)} (${escapeControlChars(s.cwd)})  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}`);
     if (s.preview) console.log(`    ${escapeControlChars(s.preview)}`);
   }
 }
@@ -3795,7 +3805,7 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === 'recent') {
-    await cmdRecent(cwd, json, limit, cwdGiven);
+    await cmdRecent(cwd, json, limit, cwdGiven, includeCompressed);
     return;
   }
   if (cmd === 'providers') {
