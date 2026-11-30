@@ -2267,6 +2267,22 @@ export async function checkOpenInProvider(
     };
   }
   if (plan.turns.length === 0) return base; // 无需写入（直接打开既有会话）
+  // 目标文件本身是压缩副本（.jsonl.zst）且有内容要写：执行时适配器会在读写前拒绝（第 619 轮），
+  // 预检不能先说可写。零增量不需要写入，所以放在 turns === 0 之后；「先展开再重试」那条路仍可走。
+  if (plannedRef && isCompressedSessionPath(plannedRef.filePath)) {
+    return {
+      ...base,
+      writable: false,
+      blocked: {
+        code: 'target_compressed',
+        sessionId: plannedRef.sessionId,
+        hint: '先在原生里继续该会话让它重新展开为 .jsonl 再重试，或改选其它目标会话；本次未写入任何内容。',
+      },
+      error:
+        `目标会话 ${escapeControlChars(plannedRef.sessionId)}（${target.displayName}）的文件是压缩副本（.jsonl.zst）：` +
+        `Watch 只按解压流读取它，不能写入`,
+    };
+  }
   try {
     await target.preflight?.({ ref: plan.targetRef, cwd });
   } catch (error) {
