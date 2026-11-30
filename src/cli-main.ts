@@ -23,7 +23,7 @@ import { handleFatal } from './core/fatal.js';
 import { getAdapter, listAdapters, listProviders, noSessionHint, unknownProviderMessage } from './providers/registry.js';
 import { checkOpenInProvider, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
 import type { LookupMiss } from './open.js';
-import { PreflightBlockedError } from './providers/adapter.js';
+import { PreflightBlockedError, SessionLookupFailureError } from './providers/adapter.js';
 import { sessionIdCommandProblem } from './core/shell-quote.js';
 import type { ProviderAdapter } from './providers/adapter.js';
 import { runImportCodex } from './import-codex.js';
@@ -1096,7 +1096,9 @@ async function cmdAdopt(
       if (!adapter?.listSessions) throw new Error(unknownProviderMessage(providerId));
       const all = await adapter.listSessions(cwd);
       const hit = all.find((s) => s.ref.sessionId === sessionId);
-      if (!hit) {
+      if (hit) {
+        targetRef = hit.ref;
+      } else {
         // 会话确实存在、只是属于另一个目录时，说「在当前目录找不到」会让人以为 id 写错了。
         // findById 是按 id 全局反查，不受 listSessions 的 cwd 过滤与条数上限影响。
         let elsewhere: string | null = null;
@@ -1104,96 +1106,126 @@ async function cmdAdopt(
         // 说成「另一个目录」会让人以为 id 抄错了或该去别的项目找
         let sameDirAs: string | null = null;
         let lookupError: string | null = null;
+        // findById 找到、且 cwd 与本命令一致：这条会话确实属于当前目录，只是没出现在
+        // listSessions 的结果里——Codex 默认列表不列压缩副本（要 include-compressed），
+        // 列表还有条数上限，更早的会话同样会被截掉。用户已显式给出 id，这里直接接入；
+        // 否则最终那句「在当前目录找不到会话」会与刚刚成功的按 id 反查自相矛盾（第 624 轮）。
+        let sameCwdSession: SessionRef | null = null;
+        // 按 id 命中文件却读不出来（如 0 字节压缩副本、缺少 zstd）：要按「找到了但读不出来」报，
+        // 不能混进「找不到」，也不能把 0 字节内容已丢讲成修权限（与 open 的 lookupMissHeadline 同口径）。
+        let lookupFailure: SessionLookupFailureError | null = null;
         if (adapter.findById) {
           try {
             const found = await adapter.findById(sessionId);
-            if (found && found.ref.cwd !== cwd) {
-              if (sameDirectorySync(cwd, found.ref.cwd)) sameDirAs = found.ref.cwd;
-              else elsewhere = found.ref.cwd;
+            if (found) {
+              if (found.ref.cwd === cwd) {
+                sameCwdSession = found.ref;
+              } else if (sameDirectorySync(cwd, found.ref.cwd)) {
+                sameDirAs = found.ref.cwd;
+              } else {
+                elsewhere = found.ref.cwd;
+              }
             }
           } catch (error) {
             // 反查失败不能静默退成「在当前目录找不到会话」：权限、库损坏会被读成 id 写错或会话不存在。
             // 适配器自己写好的中文原因原样保留（`describePathReadFailureReason` 只翻漏网的 fs errno），
             // 否则这里会漏出 `EACCES: permission denied, scandir '…'`——与 resolveById 同一口径
             lookupError = describePathReadFailureReason(error);
+            if (error instanceof SessionLookupFailureError) lookupFailure = error;
           }
         }
-        if (sameDirAs) {
-          throw new Error(
-            `会话 ${escapeControlChars(sessionId)} 在同一个目录的另一种写法下: ${escapeControlChars(sameDirAs)}；adopt 按 cwd 绑定、按字符串精确匹配，` +
-              `把 --cwd 换成 ${sameDirAs} 重跑同一条命令（其余参数照旧）。本次未写入任何内容`,
-          );
-        }
-        if (elsewhere) {
-          throw new Error(
-            `会话 ${escapeControlChars(sessionId)} 属于另一个目录: ${escapeControlChars(elsewhere)}；adopt 按 cwd 绑定，请用 --cwd ${elsewhere}。本次未写入任何内容`,
-          );
-        }
-        // id 属于另一家 provider 时，「在当前目录找不到」会被读成 id 写错：adopt <provider>
-        // 只在这家自己的存储里找，provider 写错（或从 sessions 输出里拿错一行）都会走到这里。
-        // 只在原 provider 没找到时才跨家反查，正常路径不多付一次扫描。
-        //
-        // 别家读不出来既不算命中、也不能当成「这家没有」：静默 `continue` 时，最终那句
-        // 「在当前目录找不到会话」会被读成「哪一家都没有这个 id」，用户就去核对那串其实
-        // 没错的 uuid 了——而真正要修的是那家的目录权限 / 索引。`open --provider` 早就会补
-        // 「另有 N 家没能查（…），无法确认它是否属于那些 provider」（findOwnerElsewhere），
-        // 这里以前只有一句结论。收集起来，未命中时一并披露。
-        const unreadableOthers: string[] = [];
-        for (const other of listAdapters()) {
-          if (other.id === providerId || !other.findById) continue;
-          let found: Awaited<ReturnType<NonNullable<typeof other.findById>>>;
-          try {
-            found = await other.findById(sessionId);
-          } catch (error) {
-            unreadableOthers.push(`${other.id} 反查失败：${describePathReadFailureReason(error)}`);
-            continue;
-          }
-          if (found) {
+        if (sameCwdSession) {
+          targetRef = sameCwdSession;
+        } else {
+          if (sameDirAs) {
             throw new Error(
-              `会话 ${escapeControlChars(sessionId)} 属于 ${other.id}，不是 ${providerId}；请改用 watch adopt ${other.id} --session ${escapeControlChars(sessionId)}${
-                found.ref.cwd === cwd
-                  ? ''
-                  : sameDirectorySync(cwd, found.ref.cwd)
-                    ? `（它在同一个目录的另一种写法下: ${escapeControlChars(found.ref.cwd)}，还要把 --cwd 换成 ${escapeControlChars(found.ref.cwd)}）`
-                    : `（它属于另一个目录: ${escapeControlChars(found.ref.cwd)}，还要加 --cwd ${escapeControlChars(found.ref.cwd)}）`
-              }`,
+              `会话 ${escapeControlChars(sessionId)} 在同一个目录的另一种写法下: ${escapeControlChars(sameDirAs)}；adopt 按 cwd 绑定、按字符串精确匹配，` +
+                `把 --cwd 换成 ${sameDirAs} 重跑同一条命令（其余参数照旧）。本次未写入任何内容`,
             );
           }
+          if (elsewhere) {
+            throw new Error(
+              `会话 ${escapeControlChars(sessionId)} 属于另一个目录: ${escapeControlChars(elsewhere)}；adopt 按 cwd 绑定，请用 --cwd ${elsewhere}。本次未写入任何内容`,
+            );
+          }
+          // 按 id 命中文件却读不出来：id 没写错。沿用 open 里的同一句结论，别让人去核对 uuid；
+          // 0 字节压缩副本 / 缺 zstd 的下一步各不相同，`lookupMissHeadline` 已按结构化 emptyFile 分档。
+          if (lookupFailure?.kind === 'found-unreadable') {
+            const headline = lookupMissHeadline('会话', sessionId, [
+              {
+                provider: adapter.id,
+                kind: lookupFailure.kind,
+                reason: lookupFailure.message,
+                emptyFile: lookupFailure.emptyFile,
+              },
+            ]);
+            throw new Error(`${headline ?? lookupFailure.message}；adopt 没有接入它，本次未写入任何内容`);
+          }
+          // id 属于另一家 provider 时，「在当前目录找不到」会被读成 id 写错：adopt <provider>
+          // 只在这家自己的存储里找，provider 写错（或从 sessions 输出里拿错一行）都会走到这里。
+          // 只在原 provider 没找到时才跨家反查，正常路径不多付一次扫描。
+          //
+          // 别家读不出来既不算命中、也不能当成「这家没有」：静默 `continue` 时，最终那句
+          // 「在当前目录找不到会话」会被读成「哪一家都没有这个 id」，用户就去核对那串其实
+          // 没错的 uuid 了——而真正要修的是那家的目录权限 / 索引。`open --provider` 早就会补
+          // 「另有 N 家没能查（…），无法确认它是否属于那些 provider」（findOwnerElsewhere），
+          // 这里以前只有一句结论。收集起来，未命中时一并披露。
+          const unreadableOthers: string[] = [];
+          for (const other of listAdapters()) {
+            if (other.id === providerId || !other.findById) continue;
+            let found: Awaited<ReturnType<NonNullable<typeof other.findById>>>;
+            try {
+              found = await other.findById(sessionId);
+            } catch (error) {
+              unreadableOthers.push(`${other.id} 反查失败：${describePathReadFailureReason(error)}`);
+              continue;
+            }
+            if (found) {
+              throw new Error(
+                `会话 ${escapeControlChars(sessionId)} 属于 ${other.id}，不是 ${providerId}；请改用 watch adopt ${other.id} --session ${escapeControlChars(sessionId)}${
+                  found.ref.cwd === cwd
+                    ? ''
+                    : sameDirectorySync(cwd, found.ref.cwd)
+                      ? `（它在同一个目录的另一种写法下: ${escapeControlChars(found.ref.cwd)}，还要把 --cwd 换成 ${escapeControlChars(found.ref.cwd)}）`
+                      : `（它属于另一个目录: ${escapeControlChars(found.ref.cwd)}，还要加 --cwd ${escapeControlChars(found.ref.cwd)}）`
+                }`,
+              );
+            }
+          }
+          // 列表有上限时，更早的会话根本没被枚举到：直接说「找不到」会让用户以为 id 写错了
+          const cap = adapter.listSessionsCap;
+          const capped = cap !== undefined && all.length >= cap;
+          const lookupNote = lookupError
+            ? `；按 id 全局反查也失败：${lookupError}——无法确认它是否属于另一个目录，请先确认该会话存储是否可读`
+            : '';
+          // 别家没查成时同样不能说成「谁都不认识这个 id」：那会把权限 / 索引问题讲成 id 写错
+          const othersNote = unreadableOthers.length
+            ? `；另有 ${unreadableOthers.length} 家没能查（${unreadableOthers.join('；')}），无法确认它是否属于那些 provider`
+            : '';
+          // 链 id 也是 UUID，chain list 里就印在同一行：说清它是链并给出链尾绑定，避免反复核对 id
+          const chainUse = store?.describeChainIdMisuse(sessionId, cwd) ?? null;
+          // 本地库打不开时上面那步根本做不了——而「是不是链 id」恰恰是这条分支唯一需要库才能排除的
+          // 可能。静默跳过就只剩一句「找不到会话」，用户照着去核对那串没抄错的 uuid；同一状态下
+          // `status` / `chain list` 早就说了库不可用。这里同样披露，并指明这次没核对成的是什么。
+          const storeNote = store
+            ? ''
+            : `；${storeUnavailableWarning('没法核对这个 id 是不是链 id（链 id 与会话 id 都是 UUID，chain list 里印在同一行）', lastStoreError ?? undefined)}`;
+          // `adopt` 是四条按 id 反查的路径里唯一没接共用下一步的那条，也是唯一「多说了一个 id、
+          // 提示反而更弱」的那条：不给 `--session` 时 `adoptIntoChain()` 走 `adoptNoSessionMessage()`
+          // 有完整指引，给了却掉进这里只剩一句事实。它同样是写路径（会写 switch_events、动链尾），
+          // 失败时还要说清没有写入——否则用户不知道链有没有被改过。
+          throw new Error(
+            (chainUse ? `${chainUse}；` : '') +
+              (capped
+                ? `在当前目录最近 ${all.length} 个会话里找不到: ${escapeControlChars(sessionId)}（${adapter.id} 列表上限 ${cap}，更早的会话不在其中）`
+                : `在当前目录找不到会话: ${escapeControlChars(sessionId)}`) +
+              `；${LOOKUP_NEXT_STEP}。本次未写入任何内容` +
+              lookupNote +
+              othersNote +
+              storeNote,
+          );
         }
-        // 列表有上限时，更早的会话根本没被枚举到：直接说「找不到」会让用户以为 id 写错了
-        const cap = adapter.listSessionsCap;
-        const capped = cap !== undefined && all.length >= cap;
-        const lookupNote = lookupError
-          ? `；按 id 全局反查也失败：${lookupError}——无法确认它是否属于另一个目录，请先确认该会话存储是否可读`
-          : '';
-        // 别家没查成时同样不能说成「谁都不认识这个 id」：那会把权限 / 索引问题讲成 id 写错
-        const othersNote = unreadableOthers.length
-          ? `；另有 ${unreadableOthers.length} 家没能查（${unreadableOthers.join('；')}），无法确认它是否属于那些 provider`
-          : '';
-        // 链 id 也是 UUID，chain list 里就印在同一行：说清它是链并给出链尾绑定，避免反复核对 id
-        const chainUse = store?.describeChainIdMisuse(sessionId, cwd) ?? null;
-        // 本地库打不开时上面那步根本做不了——而「是不是链 id」恰恰是这条分支唯一需要库才能排除的
-        // 可能。静默跳过就只剩一句「找不到会话」，用户照着去核对那串没抄错的 uuid；同一状态下
-        // `status` / `chain list` 早就说了库不可用。这里同样披露，并指明这次没核对成的是什么。
-        const storeNote = store
-          ? ''
-          : `；${storeUnavailableWarning('没法核对这个 id 是不是链 id（链 id 与会话 id 都是 UUID，chain list 里印在同一行）', lastStoreError ?? undefined)}`;
-        // `adopt` 是四条按 id 反查的路径里唯一没接共用下一步的那条，也是唯一「多说了一个 id、
-        // 提示反而更弱」的那条：不给 `--session` 时 `adoptIntoChain()` 走 `adoptNoSessionMessage()`
-        // 有完整指引，给了却掉进这里只剩一句事实。它同样是写路径（会写 switch_events、动链尾），
-        // 失败时还要说清没有写入——否则用户不知道链有没有被改过。
-        throw new Error(
-          (chainUse ? `${chainUse}；` : '') +
-            (capped
-              ? `在当前目录最近 ${all.length} 个会话里找不到: ${escapeControlChars(sessionId)}（${adapter.id} 列表上限 ${cap}，更早的会话不在其中）`
-              : `在当前目录找不到会话: ${escapeControlChars(sessionId)}`) +
-            `；${LOOKUP_NEXT_STEP}。本次未写入任何内容` +
-            lookupNote +
-            othersNote +
-            storeNote,
-        );
       }
-      targetRef = hit.ref;
     }
     const result = await adoptIntoChain(
       providerId,
@@ -1218,6 +1250,14 @@ async function cmdAdopt(
     // 与 switch 对齐：接入之后用户下一步就是打开这个会话，resume 命令不能只给 --json
     const adoptedAdapter = listAdapters().find((a) => a.id === result.adoptedRef.provider);
     const resumeCommand = adoptedAdapter ? adoptedAdapter.resumeCommand(result.adoptedRef) : undefined;
+    // 链上接入的是压缩副本时，读得出来不等于写得回去：adopt 只写链记录、不改动会话文件，
+    // 但之后的 switch 若需要增量仍会被写入守卫拒绝。与第 623 轮 switch 的来源侧恢复同一披露口径。
+    if (isCompressedSessionPath(result.adoptedRef.filePath)) {
+      result.warnings.push(
+        `会话 ${escapeControlChars(result.adoptedRef.sessionId)}（${adoptedAdapter?.displayName ?? result.adoptedRef.provider}）只剩压缩副本（${escapeControlChars(result.adoptedRef.filePath)}）：` +
+          `adopt 只写链记录、不改动会话文件，链记录会指向这个压缩副本；它可以作为来源按解压流只读读取，但切回它且需要增量时不会写入——先在原生里继续一次，让它重新展开为 .jsonl，再重试`,
+      );
+    }
     // 链记录这次到底写没写：`unchanged` 时什么都没写（已绑定 / 自动挑到别条链两条空操作分支都会走到
     // 这里），`recordSwitch` 失败或无库时同样没写；只有 written 才能说「已写入」。下面三处警告都会把
     // 这句话原样带出去，接入一条读不出来 / 空着的会话时说错就是假话（第 310 轮）。
