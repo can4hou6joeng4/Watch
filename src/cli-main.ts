@@ -1845,6 +1845,11 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
             : '  [预览读不出来]';
         console.log(`  ${escapeControlChars(s.ref.sessionId)}  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}${readMark}`);
         if (s.preview) console.log(`    ${escapeControlChars(s.preview)}`);
+        // 原因逐行给：列表级警告最多点名 3 条，超过时终端用户只看到标记却不知道该修什么；
+        // 0 字节那档行内标记已说明内容已丢失，不再重复整句（与桌面悬停同口径）
+        if (s.previewError && !isEmptySessionFileReason(s.previewError)) {
+          console.log(`    预览读不出来：${s.previewError}`);
+        }
       }
     }
     if (unavailable.length) console.error(`未读取: ${unavailable.join('、')}（原生存储读取失败）`);
@@ -2071,6 +2076,9 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
     const readMark = s.emptyFile ? '  [空文件]' : s.previewError ? '  [预览读不出来]' : '';
     console.log(`  [${s.provider}] ${escapeControlChars(s.sessionId)} (${escapeControlChars(s.cwd)})  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}${readMark}`);
     if (s.preview) console.log(`    ${escapeControlChars(s.preview)}`);
+    // 与 `sessions` 同口径：原因逐行落在条目下方，不依赖最多点名 3 条的列表级警告；
+    // 0 字节仍只留标记（`emptyFile`），不重复整句
+    if (s.previewError && !s.emptyFile) console.log(`    预览读不出来：${s.previewError}`);
   }
 }
 
