@@ -1850,6 +1850,10 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
             // 用文件 mtime 而不是 last_seen_at：后者是「Watch 上次反查它的时间」，
             // 反复 open 一个老会话会让它排到最前面，和原生扫描的 updatedAt 也不是一回事
             updatedAt: st.mtimeMs,
+            // 映射记录指向 `.jsonl.zst` 压缩副本时（adopt / open 记下的）也要标出来：
+            // 原生扫描的同类条目带 `compressed`，映射命中的这条以前不带，同一份列表里
+            // 一个标一个不标；mtime 同样是压缩时间而不是最后一次对话时间，文本提示靠它触发
+            ...(isCompressedSessionPath(loc.filePath) ? { compressed: true as const } : {}),
           });
         } catch (error) {
           // 文件确实没了：交给原生扫描，它还能按目录重新列出来。
