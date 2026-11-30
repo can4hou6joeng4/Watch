@@ -41,7 +41,7 @@ import { trimUserKey } from './core/cli-input.js';
 import { describeResumeTargetUnfinished, emptySessionsField } from './core/rich.js';
 import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
 import { describeWriteFailureReason } from './core/atomic.js';
-import { collectUnattributable, emptiedJson, emptiedSearchNote, emptiedSessionsWarning, unattributableEmptyNote, unattributableJson, unattributableNoPickMessage, unattributablePickWarning, unattributableSearchNote, unattributableWarning } from './core/session-coverage.js';
+import { collectUnattributable, emptiedJson, emptiedSearchNote, emptiedSessionsWarning, unattributableCountLabel, unattributableEmptyNote, unattributableJson, unattributableNoPickMessage, unattributablePickWarning, unattributableSearchNote, unattributableWarning } from './core/session-coverage.js';
 import type { EmptiedSession } from './core/session-coverage.js';
 import { describeSpawnFailure } from './core/platform.js';
 import { usageBadLinesDetail, usageSidecarProblem } from './core/usage-integrity.js';
@@ -2902,9 +2902,10 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
       for (const st of report.storage) {
         // 「连归属都读不出来」的条目不属于任何目录，所以只能挂在全局计数旁边说；
         // 不加这一句，用户看到的「0 个会话」就是结论，而那条会话可能只是被截断了。
+        // 完好的 `.jsonl.zst` 压缩副本归属就在首行里、只是默认列表不扫描，不能跟着说「读不出」。
         // 位置（工作区分组）与会话文件分开数：一个分组里可能有若干会话，不能并进同一个数字。
         const unattributableBits = [
-          ...(st.unattributable ? [`${st.unattributable} 个文件读不出目录归属`] : []),
+          ...(st.unattributable ? [unattributableCountLabel(st.unattributable, st.unattributableKinds)] : []),
           ...(st.unattributableLocations
             ? [`${st.unattributableLocations} 个位置读不出来（里面可能还有会话）`]
             : []),

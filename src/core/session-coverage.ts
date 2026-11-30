@@ -57,6 +57,19 @@ function isUnscannedCompressedOnly(stat: UnattributableStat): boolean {
   return stat.count > 0 && kinds.length > 0 && kinds.every((k) => k === 'compressed');
 }
 
+/**
+ * 「只报条数」的短句（`watch doctor` 的存储行）：完好压缩副本不是「读不出归属」——
+ * 归属就写在副本首行里，只是默认列表不扫描。判据与 `isUnscannedCompressedOnly` 同一口径；
+ * `kinds` 缺省（旧适配器 / 旧报告）或混有损坏、0 字节副本时沿用原句。
+ */
+export function unattributableCountLabel(count: number, kinds?: readonly UnattributableKind[]): string {
+  const list = kinds ?? [];
+  const compressedOnly = count > 0 && list.length > 0 && list.every((k) => k === 'compressed');
+  return compressedOnly
+    ? `${count} 个文件是完好的压缩副本，本次没有扫描`
+    : `${count} 个文件读不出目录归属`;
+}
+
 /** 「另有 N 个工作区分组读不出来（里面可能还有会话）」一句；没有位置故障时 `null` */
 function locationsText(stat: UnattributableStat): string | null {
   const locs = (stat.locations ?? []).filter((l) => l.count > 0);
