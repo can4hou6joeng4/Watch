@@ -715,6 +715,14 @@ export async function openSession(
           `Watch 只按解压流读取它，不能把 --from 的内容写进去；本次未写入任何内容——` +
           `先在 ${target.adapter.displayName} 里继续这个会话让它重新展开为 .jsonl 再重试，` +
           `或改用 watch open <来源会话 id> --to ${target.adapter.id} 另建目标会话`,
+        // 与 open --to 的预检/执行共用同一个 code：脚本按 blocked 分支时不必解析中文错误。
+        blocked: {
+          code: 'target_compressed',
+          sessionId: target.found.ref.sessionId,
+          hint:
+            `未写入任何内容；先在 ${target.adapter.displayName} 里继续这个会话让它重新展开为 .jsonl 再重试，` +
+            `或改用 watch open <来源会话 id> --to ${target.adapter.id} 另建目标会话。`,
+        },
         ...(warnings.length || lookup.length ? { warnings: [...warnings, ...lookup] } : {}),
       };
     }
