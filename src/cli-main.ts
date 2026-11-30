@@ -1255,7 +1255,7 @@ async function cmdAdopt(
     if (isCompressedSessionPath(result.adoptedRef.filePath)) {
       result.warnings.push(
         `会话 ${escapeControlChars(result.adoptedRef.sessionId)}（${adoptedAdapter?.displayName ?? result.adoptedRef.provider}）只剩压缩副本（${escapeControlChars(result.adoptedRef.filePath)}）：` +
-          `adopt 只写链记录、不改动会话文件，链记录会指向这个压缩副本；它可以作为来源按解压流只读读取，但切回它且需要增量时不会写入——先在原生里继续一次，让它重新展开为 .jsonl，再重试`,
+          `adopt 只写链记录、不改动会话文件，链记录会指向这个压缩副本；它可以作为来源按解压流只读读取，但切回它且需要增量时不会写入——先在原生里继续一次，让它重新展开为 .jsonl，之后才能写入`,
       );
     }
     // 链记录这次到底写没写：`unchanged` 时什么都没写（已绑定 / 自动挑到别条链两条空操作分支都会走到

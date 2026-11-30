@@ -668,9 +668,9 @@ export async function adoptIntoChain(
       ? `；本目录现在可列出的有: ${available.join(' / ')}——可直接 watch adopt ${available[0]} --session <会话 id> 接入`
       : '';
     if (hiddenNote) {
-      // 下一步按结构化原因分档，不靠匹配 advice 文案：压缩副本要先让原生展开、
-      // 0 字节副本只能备份恢复、坏首行要先恢复；三者都不能直接说「用 adopt --session 接入」。
-      // 混合档保留「或开一条新的」备选；只有完好压缩副本时那条是相反指引（新会话不会展开原会话）。
+      // 下一步按结构化原因分档，不靠匹配 advice 文案：完好压缩副本自第 624 轮起可以直接
+      // adopt（只写链记录、不改动副本；真正写入仍要先让原生展开），0 字节副本只能备份恢复、
+      // 坏首行要先恢复。
       const kinds = new Set(hiddenStats.flatMap((st) => st.kinds ?? []));
       const compressed = kinds.has('compressed');
       const compressedEmpty = kinds.has('compressed-empty');
@@ -692,8 +692,14 @@ export async function adoptIntoChain(
           : damaged
             ? '恢复后'
             : '按上面的建议处理后再';
+      // 只有完好压缩副本时，不要再把「展开」写成接入的前置条件：adopt --session 现在就能
+      // 绑定它并按解压流只读读取；展开只影响之后的写入。混合档仍按恢复 / 展开来说。
+      const adoptStep =
+        compressed && !damaged && !lost
+          ? `确认是你要的那条后，现在就可以用 watch adopt ${providerId} --session <会话 id> 接入（只写链记录、不改动压缩副本；之后切回它需要写入前，仍要先让原生展开为 .jsonl）`
+          : `${recovery}确认是你要的那条，用 watch adopt ${providerId} --session <会话 id> 接入`;
       throw new Error(
-        `${hiddenNote}；${recovery}确认是你要的那条，用 watch adopt ${providerId} --session <会话 id> 接入` +
+        `${hiddenNote}；${adoptStep}` +
           (compressed && !damaged ? '' : '；或先在原生 CLI 里开一次新会话，再用 watch adopt 把它接入') +
           others,
       );
