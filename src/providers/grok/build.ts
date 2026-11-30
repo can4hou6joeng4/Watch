@@ -9,7 +9,7 @@ import path from 'node:path';
 import { writeFileAtomic } from '../../core/atomic.js';
 import { assertDataDirectory, providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
-import { describePathReadFailureReason, emptySessionFileReasonFromStat, readTextOrEmpty } from '../../core/read-text.js';
+import { describePathReadFailureReason, probeSessionReadable, readTextOrEmpty } from '../../core/read-text.js';
 import { verifyWrittenTurns, expectAttachmentPlaceholders } from '../../core/verify.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, mergeConsecutiveAssistant, userTurnTextForWrite } from '../../core/rich.js';
 import { parseGrokSession, parseToolArguments } from './parse.js';
@@ -511,9 +511,11 @@ async function listGrokGroupSessions(
       updatedAt = updatedAtRaw;
     }
     // 「列出来了，但会话内容读不出来 / 已经没了」要单独披露：grok 的预览取的是 summary.json 的标题、
-    // updatedAt 多半也来自 summary，**会话文件本身在这些分支里根本不会被读**，于是 0 字节的会话
-    // 一路「正常」——`open` 会说「会话文件是空的…内容已丢失」，sessions / recent / doctor 却把它
-    // 算成健康的一条、`warnings` 一个字都没有。判据与 pi 之流共用 `emptySessionFileReasonFromStat()`。
+    // updatedAt 多半也来自 summary，**会话文件本身在这些分支里根本不会被读**，于是 0 字节、权限坏掉的
+    // 会话一路「正常」——`open` 会说「会话文件是空的…内容已丢失」或读不出来，sessions / recent / doctor
+    // 却把它算成健康的一条、`warnings` 一个字都没有。`stat` 成功不代表读得出来（`chmod 000` 照常返回），
+    // 所以只 `stat` 不够：判据与 `open` / `switch` / recent 映射命中共用 `probeSessionReadable()`
+    // （open + fstat，不读内容），0 字节也由它统一判成「内容已丢失」。
     let previewError: string | undefined;
     if (!updatedAt) {
       // 旧版 Grok 会话目录没有 summary.json，用 chat_history.jsonl mtime 兜底，否则排序全 0 不稳定。
@@ -528,7 +530,7 @@ async function listGrokGroupSessions(
           throw Object.assign(new Error('不是普通文件'), { code: 'NOT_REGULAR_FILE' });
         }
         updatedAt = st.mtimeMs;
-        previewError = emptySessionFileReasonFromStat(st, chatPath);
+        previewError = (await probeSessionReadable(chatPath)) ?? undefined;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         // 残留的会话目录（没有 chat_history.jsonl）不是会话，跳过即可
@@ -541,11 +543,12 @@ async function listGrokGroupSessions(
         throw new Error(`无法读取 Grok 会话文件状态 ${escapeControlChars(chatPath)}：${describePathReadFailureReason(error)}`);
       }
     } else {
-      // summary 已经给了时间，这次 stat 只为披露：它不参与「是否列出」与 updatedAt 的判定。
+      // summary 已经给了时间，这段探测只为披露：它不参与「是否列出」与 updatedAt 的判定。
+      // `stat` 只能分「不是普通文件」与 errno，权限坏掉（EACCES / chmod 000）仍要靠 open 探测。
       try {
         const st = await stat(chatPath);
         previewError = st.isFile()
-          ? emptySessionFileReasonFromStat(st, chatPath)
+          ? ((await probeSessionReadable(chatPath)) ?? undefined)
           : `会话文件路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(chatPath)}；请先恢复该路径`;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
