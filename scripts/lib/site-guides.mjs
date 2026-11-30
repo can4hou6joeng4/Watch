@@ -1147,7 +1147,7 @@ export const guides = [
           },
           {
             type: 'paragraph',
-            text: 'watch sessions --include-compressed 可以按需列出压缩副本：只流式解压首行读取 session_meta.cwd，命中当前目录的条目标为 compressed: true，不生成预览；updatedAt 是副本文件的修改时间，也就是压缩发生的时间。默认列表仍不扫描压缩副本，运行时同样要求 Node ≥ 22.15。',
+            text: 'watch sessions --include-compressed / watch recent --include-compressed 可以按需列出压缩副本：只流式解压到首条用户消息，读取 session_meta.cwd 归因并生成有界预览（命中即停，不整份解压）；命中当前目录的条目标为 compressed: true，updatedAt 是副本文件的修改时间，也就是压缩发生的时间。默认列表仍不扫描压缩副本，运行时同样要求 Node ≥ 22.15。',
           },
           {
             type: 'paragraph',
@@ -1209,7 +1209,7 @@ export const guides = [
           },
           {
             question: '能让列表按需显示压缩会话吗？',
-            answer: '可以（Node ≥ 22.15）：watch sessions --include-compressed 按 session_meta.cwd 归因，只列出属于当前目录的副本，条目标为 compressed: true，不生成预览；updatedAt 是压缩时间。损坏或 0 字节副本只进警告，不阻断其他条目。默认列表不变。',
+            answer: '可以（Node ≥ 22.15）：watch sessions --include-compressed 或 watch recent --include-compressed 按 session_meta.cwd 归因，只列出属于当前目录的副本，条目标为 compressed: true，并从开头读到首条用户消息生成预览（命中即停）；updatedAt 是压缩时间。损坏或 0 字节副本只进警告，不阻断其他条目。默认列表不变。',
           },
         ],
         sources: [
@@ -1250,7 +1250,7 @@ export const guides = [
           },
           {
             type: 'paragraph',
-            text: 'watch sessions --include-compressed can list compressed copies on demand. It stream-decompresses only the first line for session_meta.cwd, marks matching entries with compressed: true, and skips previews; updatedAt is the modification time of the copy, which is when compression happened. Default listing still does not scan compressed copies, and the runtime still requires Node 22.15 or newer.',
+            text: 'watch sessions --include-compressed or watch recent --include-compressed can list compressed copies on demand. It stream-decompresses only up to the first user message, reads session_meta.cwd for attribution and builds a bounded preview (stops there, never the whole file); matching entries are marked compressed: true, and updatedAt is the modification time of the copy, which is when compression happened. Default listing still does not scan compressed copies, and the runtime still requires Node 22.15 or newer.',
           },
           {
             type: 'paragraph',
@@ -1312,7 +1312,7 @@ export const guides = [
           },
           {
             question: 'Can lists show compressed sessions on demand?',
-            answer: 'Yes, on Node 22.15 or newer: watch sessions --include-compressed attributes each copy by session_meta.cwd and lists only those in the current directory, marked compressed: true, without previews; updatedAt is the compression time. Corrupt or zero-byte copies are disclosed in warnings without blocking other entries. Default listing is unchanged.',
+            answer: 'Yes, on Node 22.15 or newer: watch sessions --include-compressed or watch recent --include-compressed attributes each copy by session_meta.cwd and lists only those in the current directory, marked compressed: true, with a preview read only up to the first user message (stops there); updatedAt is the compression time. Corrupt or zero-byte copies are disclosed in warnings without blocking other entries. Default listing is unchanged.',
           },
         ],
         sources: [
