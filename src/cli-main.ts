@@ -39,7 +39,7 @@ import { BOOLEAN_FLAGS, CHAIN_POSITIONAL, COMMAND_LIST, CWD_UNUSED_COMMANDS, FLA
 import { commandControlWarnings } from './core/terminal-command.js';
 import { trimUserKey } from './core/cli-input.js';
 import { describeResumeTargetUnfinished, emptySessionsField } from './core/rich.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, emptySessionFileReasonFromStat, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadDetail, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
 import { describeWriteFailureReason } from './core/atomic.js';
 import { collectUnattributable, emptiedJson, emptiedSearchNote, emptiedSessionsWarning, unattributableCountLabel, unattributableEmptyNote, unattributableJson, unattributableNoPickMessage, unattributablePickWarning, unattributableSearchNote, unattributableWarning } from './core/session-coverage.js';
 import type { EmptiedSession } from './core/session-coverage.js';
@@ -1908,11 +1908,15 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
             );
             continue;
           }
-          // 映射命中同样要判 0 字节：这条会话可能排在原生列表上限之外、或那一家整片读失败，
-          // 此时原生扫描给不出 previewError，只有这里 stat 过它。不判的话，一条内容已丢失的
-          // 会话会以正常条目出现在 recent 的文本、JSON 与桌面卡片上（emptyFile 缺失），
-          // 与「列表照常列出、但要标出空会话」的既有口径相反
-          const emptyReason = emptySessionFileReasonFromStat(st, locationPath);
+          // `stat` 成功不等于读得出来：映射命中可能排在原生列表之外（或那一家整片读失败），
+          // 原生扫描的 previewError 覆盖不到它；不探这一下，一条权限坏掉的会话会以正常条目
+          // 出现在 recent 里。文件刚被删（missing）与 stat 缺失同档，交给原生扫描，不列这一行。
+          const readProbe = await probeSessionReadDetail(locationPath);
+          if (readProbe.missing) continue;
+          // 0 字节与「读不出来」都写进 previewError，与原生扫描条目同一披露面；
+          // emptyFile 只认 0 字节那一档，脚本不必解析中文（与 sessions / status 同口径）
+          const previewProblem = readProbe.problem;
+          const emptyFile = Boolean(previewProblem && isEmptySessionFileReason(previewProblem));
           merged.set(key, {
             provider: loc.provider,
             sessionId: loc.sessionId,
@@ -1920,7 +1924,8 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
             // 用文件 mtime 而不是 last_seen_at：后者是「Watch 上次反查它的时间」，
             // 反复 open 一个老会话会让它排到最前面，和原生扫描的 updatedAt 也不是一回事
             updatedAt: st.mtimeMs,
-            ...(emptyReason ? { previewError: emptyReason, emptyFile: true as const } : {}),
+            ...(previewProblem ? { previewError: previewProblem } : {}),
+            ...(emptyFile ? { emptyFile: true as const } : {}),
             // 映射记录指向 `.jsonl.zst` 压缩副本时（adopt / open 记下的）也要标出来：
             // 原生扫描的同类条目带 `compressed`，映射命中的这条以前不带，同一份列表里
             // 一个标一个不标；mtime 同样是压缩时间而不是最后一次对话时间，文本提示靠它触发

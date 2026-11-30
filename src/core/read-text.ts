@@ -416,6 +416,42 @@ export function isEmptySessionFileReason(reason: string): boolean {
 }
 
 /**
+ * `probeSessionReadable()` 的结构化版本，只把「文件刚被删」单独分出来。
+ *
+ * 列表类入口（`recent` 的映射表命中）需要区分两种结论：文件已不在时这一行本来就不该列出
+ * （交给原生扫描）；文件在、只是读不出来时必须照常列出并披露，否则权限问题会以一条正常
+ * 条目的样子出现。字符串版本把两者都讲成原因，调用方只能再匹配文案——判据收在这里一次。
+ */
+export type SessionReadProbe = {
+  /** 探测时文件已不在（`ENOENT` / `ENOTDIR`）：调用方通常跳过这一行 */
+  missing: boolean;
+  /** 读不出来 / 0 字节的中文原因；可读时为 `null`。`missing` 为真时也带一句说明 */
+  problem: string | null;
+};
+
+export async function probeSessionReadDetail(filePath: string): Promise<SessionReadProbe> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(filePath, 'r');
+    const info = await handle.stat();
+    // 只有普通文件才按字节数判；目录 / 设备文件走原来的「打得开就算读得出」，
+    // 它们的「不是普通文件」由 sessionFilePresence() 单独说，两处不重复下结论
+    if (info.isFile() && info.size === 0) {
+      return { missing: false, problem: describeEmptySessionFile(filePath) };
+    }
+    return { missing: false, problem: null };
+  } catch (error) {
+    // 这里只报「读不出来」：文件确实不在时也要说清，否则用户会去反复试 resume
+    if (isMissingPathError(error)) {
+      return { missing: true, problem: `会话文件已不存在：${escapeControlChars(filePath)}` };
+    }
+    return { missing: false, problem: describeSessionReadFailure(filePath, error) };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+/**
  * 只读探一次「这个会话文件现在读得出来吗」：`open` 一下外加一次 `fstat`，不读内容。
  *
  * `stat` 成功不代表读得出来（`chmod 000` 的文件 `stat` 照常返回），所以只 `stat` /
@@ -429,23 +465,10 @@ export function isEmptySessionFileReason(reason: string): boolean {
  * `--to` 同家快路径、`--to` 的空来源）得自己探这一下。`switch` 的链尾、`new` 的同家拒绝、
  * `status` 的链尾与 tips、`chain list` 的 tip、`doctor` 的 pathPresence、`adopt` 也共用它；
  * 漏了任何一处都会替一条空文件宣称「可以直接打开」。判据放在这里而不是各调用点各写一遍。
+ *
+ * 字符串接口：可读返回 `null`，否则是中文原因。需要把「文件刚被删」与「文件在但读不出来」
+ * 分开的列表入口（`recent` 的映射表命中）用 `probeSessionReadDetail()`，两处共用同一段探测。
  */
 export async function probeSessionReadable(filePath: string): Promise<string | null> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  try {
-    handle = await open(filePath, 'r');
-    const info = await handle.stat();
-    // 只有普通文件才按字节数判；目录 / 设备文件走原来的「打得开就算读得出」，
-    // 它们的「不是普通文件」由 sessionFilePresence() 单独说，两处不重复下结论
-    if (info.isFile() && info.size === 0) {
-      return describeEmptySessionFile(filePath);
-    }
-    return null;
-  } catch (error) {
-    // 这里只报「读不出来」：文件确实不在时也要说清，否则用户会去反复试 resume
-    if (isMissingPathError(error)) return `会话文件已不存在：${escapeControlChars(filePath)}`;
-    return describeSessionReadFailure(filePath, error);
-  } finally {
-    await handle?.close().catch(() => {});
-  }
+  return (await probeSessionReadDetail(filePath)).problem;
 }
