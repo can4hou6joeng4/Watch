@@ -48,12 +48,28 @@ export type PrecheckResponse = {
   warnings?: string[];
   sessionId?: string;
   error?: string;
+  /** 目标文件是 `.jsonl.zst` 压缩副本；零增量预检时 `writable:true` 仍成立（本次不写文件） */
+  compressed?: boolean;
   /** `open --check` 返回嵌套对象 `{code, sessionId, holders, hint}`；旧形状把字段放在顶层 */
   blocked?: boolean | PrecheckBlocked;
   code?: string;
   holders?: { pid: number; command: string }[];
   hint?: string;
 };
+
+/**
+ * 可写预检遇到压缩副本目标时的说明。
+ *
+ * 目标文件是 `.jsonl.zst`、本次零增量（不需要写入）时，CLI 给 `writable: true` +
+ * `compressed: true`，桌面此前只渲染「可写入」，容易把「这次不用写」读成「这个文件
+ * 可写」。有增量要写时 CLI 给 `writable: false` + `blocked.code: target_compressed`，
+ * 由 blocked 卡片说明，这里不重复；失败响应也不提示。
+ */
+export function precheckCompressedNote(data: PrecheckResponse | null | undefined): string | null {
+  if (data == null || typeof data !== 'object') return null;
+  if (data.ok === false || data.writable === false || data.compressed !== true) return null;
+  return '目标会话文件是 .jsonl.zst 压缩副本：这次零增量恢复不需要写入；之后需要写入前，先在原生里继续一次让它重新展开为 .jsonl';
+}
 
 /** 统一 `check_open` 的 blocked 形状；`open_in` 失败仍用顶层扁平字段，两条都要能读。 */
 export function parsePrecheckBlocked(data: PrecheckResponse): PrecheckBlocked | undefined {

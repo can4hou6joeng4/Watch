@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { ArrowDownLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ClipboardPaste, Copy, FileText, Folder, History, Info, LoaderCircle, Monitor, Moon, RefreshCw, Search, Settings2, ShieldCheck, Sun, SunMoon, Terminal, Workflow, X } from 'lucide-react';
 import { assertSameCodexImportPlan, beginCodexOpen, completeCodexOpen, failCodexOpen, importedCodexThreadId, parseCodexImportResult, viewForCodexImportResult, type CodexImportResult, type CodexImportView } from './codex-import.js';
-import { AGENTS, assertTerminalTextSafe, blockedHeading, buildCommandView, escapeControlChars, handoffRoute, historyView, lineageSummary, parsePrecheckBlocked, parseThemePreference, providerDetectFailures, recentStateFromError, recentStateFromView, recentStateLoading, recentView, resolveTheme, sourceCompressedNote, sourceWarnings, terminalTextProblem, THEME_OPTIONS, usableTerminals, type LineageSummary, type ProviderDetectFailure, type PrecheckResponse, type RecentState, type ThemePreference } from './handoff-ui.js';
+import { AGENTS, assertTerminalTextSafe, blockedHeading, buildCommandView, escapeControlChars, handoffRoute, historyView, lineageSummary, parsePrecheckBlocked, parseThemePreference, precheckCompressedNote, providerDetectFailures, recentStateFromError, recentStateFromView, recentStateLoading, recentView, resolveTheme, sourceCompressedNote, sourceWarnings, terminalTextProblem, THEME_OPTIONS, usableTerminals, type LineageSummary, type ProviderDetectFailure, type PrecheckResponse, type RecentState, type ThemePreference } from './handoff-ui.js';
 import { version as appVersion } from '../package.json';
 import './App.css';
 
@@ -17,7 +17,7 @@ type Summary = { turnCount: number; userTurnCount: number; assistantTurnCount: n
 type Source = { cwd: string; provider: string | null; sessionId?: string; compressed?: boolean; usage?: { inputTokens: number; outputTokens: number } | null; summary?: Summary | null; warnings?: string[] };
 type Detect = { status: 'idle' | 'loading' } | { status: 'ok'; source: Source } | { status: 'error'; error: string };
 type Blocked = { code: string; sessionId?: string; holders?: { pid: number; command: string }[]; hint?: string };
-type Precheck = { status: 'idle' | 'checking' | 'ok' | 'blocked' | 'error'; writable?: boolean; note?: string; notes?: string[]; warnings?: string[]; blocked?: Blocked; error?: string };
+type Precheck = { status: 'idle' | 'checking' | 'ok' | 'blocked' | 'error'; writable?: boolean; note?: string; notes?: string[]; warnings?: string[]; blocked?: Blocked; error?: string; compressedNote?: string };
 type Transfer = { provider: string; sessionId: string; cwd?: string; notes: string[]; warnings?: string[]; delivery?: 'copied' | 'launched'; error?: string };
 // 失败卡片：blocked 存在表示结构化写入拒绝；没有 blocked 时是转换失败，只展示 error/warnings，不承诺零写入
 type TransferFailure = { provider: string; sourceId: string; error: string; warnings: string[]; blocked?: Blocked };
@@ -169,7 +169,7 @@ export default function App() {
           if (version !== precheckRequest.current) return;
           if (!data.ok) { setPrecheck({ status: 'error', error: data.error || '预检失败' }); return; }
           const blocked = parsePrecheckBlocked(data);
-          setPrecheck({ status: data.writable === false ? 'blocked' : 'ok', writable: data.writable !== false, note: data.notes?.[0], notes: data.notes ?? [], warnings: data.warnings ?? [], blocked, error: data.error });
+          setPrecheck({ status: data.writable === false ? 'blocked' : 'ok', writable: data.writable !== false, note: data.notes?.[0], notes: data.notes ?? [], warnings: data.warnings ?? [], blocked, error: data.error, compressedNote: precheckCompressedNote(data) ?? undefined });
         })
         .catch((error) => { if (version === precheckRequest.current) setPrecheck({ status: 'error', error: message(error) }); });
     }, 400);
@@ -300,6 +300,7 @@ export default function App() {
               {providerFailures.map((failure) => (<p className="warning-message" key={`pf-${failure.id}`}><Info size={15} />{`${failure.label} 检测失败：${failure.error}；这不等于没装 CLI，先修好它再重新检测`}</p>))}
           {precheck.status !== 'idle' && <p className={`precheck${precheck.status === 'blocked' ? ' blocked' : ''}`} role="status">{precheck.status === 'checking' ? <><LoaderCircle className="spin" size={13} />正在预检目标会话…</> : precheck.status === 'error' ? <><Info size={13} />预检不可用：{precheck.error}（不影响转入）</> : precheck.status === 'blocked' ? <><Info size={13} />暂不可写入：{precheck.note}{precheck.blocked?.hint ? ` · ${precheck.blocked.hint}` : precheck.error ? ` · ${precheck.error}` : ''}{!!precheck.blocked?.holders?.length && ` · 占用者 ${precheck.blocked.holders.map((holder) => `PID ${holder.pid} ${holder.command}`).join('、')}`}</> : <><Check size={13} />可写入：{precheck.note}</>}</p>}
           {!!precheck.warnings?.length && <p className="muted precheck-notes">{precheck.warnings.join('；')}</p>}
+          {precheck.compressedNote && <p className="muted precheck-notes">{precheck.compressedNote}</p>}
         <div className="handoff-tool"><div className="handoff-tool-heading"><span className="route-label"><span className="status-dot" />{route === 'official-codex' ? '官方桌面导入' : route === 'resume' ? '原会话恢复' : '本地格式转换'}</span><span className="client-label">{route === 'official-codex' ? <Monitor size={14} /> : <Terminal size={14} />}{route === 'official-codex' ? 'Codex Desktop' : terminalLabels[mode]}</span></div>
           {route === 'official-codex' ? <div className="official-import"><p className="route-description">先匹配已存在的桌面项目，再确认导入。工具记录可能转为文本；打开客户端不代表模型继续已验证。</p>
             {codexImport.status === 'idle' && <button className="primary-button" disabled={!ready || busy !== null} onClick={prepare}>预览导入计划<ArrowRight size={16} /></button>}

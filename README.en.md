@@ -69,7 +69,7 @@ The images below were generated from synthetic sessions in an isolated environme
 </tr>
 </table>
 
-In the desktop Recent Sessions sidebar, compressed sessions are labeled “压缩副本” (compressed copy) with a “压缩于…” (compressed at…) time. When the source session is a compressed copy, the source panel explains that turn counts and usage come from the decompressed stream and that Watch does not write to it. This time is the copy file modification time, not the last conversation time.
+In the desktop Recent Sessions sidebar, compressed sessions are labeled “压缩副本” (compressed copy) with a “压缩于…” (compressed at…) time. When the source session is a compressed copy, the source panel explains that turn counts and usage come from the decompressed stream and that Watch does not write to it; when the writable precheck targets a compressed copy, it says that this zero-increment run needs no write. This time is the copy file modification time, not the last conversation time.
 
 ## Install
 
