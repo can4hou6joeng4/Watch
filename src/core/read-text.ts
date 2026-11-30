@@ -245,6 +245,34 @@ export function isCompressedSessionPath(filePath: string): boolean {
 }
 
 /**
+ * 链记录 / 参数指向的 `.jsonl.zst` 已不在、同名 `.jsonl` 已重新展开时，给出可读的明文路径。
+ *
+ * 这是压缩生命周期的另一半：`sessionFilePresence()` 处理「原路径不在、同名 `.zst` 还在」，
+ * 这里处理「`.zst` 不在、同名明文又回来了」——Codex 在原生里继续该会话就会重新展开，
+ * adopt 写下的压缩链记录却不会跟着回写。只 `lstat` 两次（原 `.zst` 必须确实缺失，
+ * 仍存在时保持原样只读），不解压、不打开、不写盘；明文必须是普通文件，符号链接不算。
+ *
+ * 调用方拿到路径后应把 ref 改到它，并在下一次写链记录时一并改指；只读命令至少不能
+ * 再把这种记录讲成「文件已不存在」。
+ */
+export async function expandedCompressedSibling(filePath: string): Promise<string | undefined> {
+  if (!isCompressedSessionPath(filePath)) return undefined;
+  try {
+    await lstat(filePath);
+    return undefined;
+  } catch (error) {
+    if (!isMissingPathError(error)) return undefined;
+  }
+  const expandedPath = filePath.slice(0, -'.zst'.length);
+  try {
+    const info = await lstat(expandedPath);
+    return info.isFile() ? expandedPath : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * 原路径缺失时只读探一次同名 `.jsonl.zst`。
  *
  * Codex 会把闲置 rollout 压成 `<原名>.jsonl.zst` 并删除普通副本（上游固定提交

@@ -11,7 +11,7 @@ import { escapeControlChars } from './display.js';
 import { describeBadLinesScanFailure, describeZeroTurnReason, lineageFromHistory, scanUnparsableJsonLines, unparsableLinesField, zeroTurnResumeClaim, type BadLinesScan, type LineageGraph, type UnparsableLines } from './jsonl.js';
 import { usageBadLinesDetail, usageContentBadLinesDetail, usageContentFileProblem, usageSidecarProblem } from './usage-integrity.js';
 import { cwdAliasHint, splitElsewhereByDirectory } from './cwd.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, emptySessionFileReasonFromStat, isEmptySessionFileReason, isCompressedSessionPath, isMissingPathError, probeSessionReadable, sessionFilePresence, type CompressedCopyNote } from './read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, emptySessionFileReasonFromStat, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, isMissingPathError, probeSessionReadable, sessionFilePresence, type CompressedCopyNote } from './read-text.js';
 import { noSessionHint, unknownProviderMessage } from '../providers/registry.js';
 import { collectUnattributable, unattributableNoPickMessage, unattributablePickWarning } from './session-coverage.js';
 import { sessionIdCommandProblem } from './shell-quote.js';
@@ -906,10 +906,17 @@ export async function createChainSession(
     // `new` 在链尾已是同一家时并未写盘，但文件不可用与「健康、可直接 resume」是两种结论；
     // 前四档沿用 blocked 通道，让 --json 的 blocked / code / sessionId 与 switch 同口径。
     const tipId = tail.toRef.sessionId;
+    // 链记录可能写于压缩副本还在时：原生重新展开后 `.zst` 不在、同名明文回来了。
+    // 这一分支只读核对，按明文判可用；下一次真正写链记录时才会改指。
+    const expandedTipPath = await expandedCompressedSibling(tail.toRef.filePath);
+    const tipRef = expandedTipPath ? { ...tail.toRef, filePath: expandedTipPath } : tail.toRef;
+    const expandedNote = expandedTipPath
+      ? `；链记录原本指向压缩副本 ${escapeControlChars(tail.toRef.filePath)}，原生已重新展开为同名明文（${escapeControlChars(expandedTipPath)}），本次按明文核对`
+      : '';
     const tipBlocked = (code: string, message: string, hint: string): never => {
       throw new HandoffBlockedError(code, message, hint, tipId);
     };
-    const tipPresence = await sessionFilePresence(tail.toRef.filePath);
+    const tipPresence = await sessionFilePresence(tipRef.filePath);
     const compressedTip = compressedCopy(tipPresence);
     if (compressedTip) {
       // 0 字节副本不能沿用「重新开一次会话再重试」：链尾仍指向这条副本，重试会再次撞上同一处；
@@ -936,7 +943,7 @@ export async function createChainSession(
     if (broken) {
       tipBlocked(
         tipPresence.state === 'missing' ? 'target_missing' : 'target_unreadable',
-        `链尾已是 ${providerId}，但链尾会话 ${escapeControlChars(tipId)} ${broken}：${escapeControlChars(tail.toRef.filePath)}；` +
+        `链尾已是 ${providerId}，但链尾会话 ${escapeControlChars(tipId)} ${broken}：${escapeControlChars(tipRef.filePath)}；` +
           `本次无法交接也无法 resume——可先恢复该文件，或用 watch chain new <新名字> 另起一条链`,
         tipPresence.state === 'missing'
           ? `本次未写入任何内容。可从备份恢复原文件，用 watch adopt ${providerId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链。`
@@ -946,7 +953,7 @@ export async function createChainSession(
     // `stat` 成功不等于读得出来：`chmod 000` 的文件 `stat` 照常返回，上面三档全过，
     // 于是这里告诉用户「直接 resume 即可」，而 resume 一打开就失败。同一状态下
     // `sessions` 会说「open / switch 读这条会话时同样会失败」、`open` 会说「找到了，但读不出来」。
-    const readProblem = await probeSessionReadable(tail.toRef.filePath);
+    const readProblem = await probeSessionReadable(tipRef.filePath);
     if (readProblem) {
       // 0 字节不是权限问题：内容已经没了，让人去「修好这个文件」只会白查一遍权限
       const emptyTip = isEmptySessionFileReason(readProblem);
@@ -978,12 +985,12 @@ export async function createChainSession(
     let tipEmptyScan: BadLinesScan | null = null;
     if (tipAdapter) {
       try {
-        const tipTurns = await tipAdapter.parse(tail.toRef);
+        const tipTurns = await tipAdapter.parse(tipRef);
         tipEmpty = tipTurns.length === 0;
         if (tipEmpty) {
           // 与 status / chain list / doctor 同档：parse 跳过坏行，0 轮也可能是文件截断；
           // parse 后文件消失也必须报「扫描未完成」，不能当合法空会话。
-          tipEmptyScan = await scanUnparsableJsonLines(tail.toRef.filePath, { allowMissing: false });
+          tipEmptyScan = await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false });
         }
         tipUnfinished = describeResumeTargetUnfinished(
           tipTurns,
@@ -994,7 +1001,7 @@ export async function createChainSession(
       } catch (error) {
         // 前面几档刚确认过文件存在且打得开，这里的真实原因在 error 里；解析前一刻被压缩的
         // 竞态下，正确的下一步是让原生重新展开，而「先确认这个会话文件可读」会引去查权限。
-        const copy = compressedCopy(await sessionFilePresence(tail.toRef.filePath));
+        const copy = compressedCopy(await sessionFilePresence(tipRef.filePath));
         tipUnfinished = [
           `但读不出它的内容，无法确认它是否停在做了一半的一轮上：` +
             `${copy?.note ?? describeReadFailureOrSelf(error)}；` +
@@ -1009,7 +1016,7 @@ export async function createChainSession(
     const resume = resumeProblem
       ? `无法生成恢复命令：${resumeProblem}`
       : tipAdapter
-        ? tipAdapter.resumeCommand(tail.toRef)
+        ? tipAdapter.resumeCommand(tipRef)
         : `resume 会话 ${escapeControlChars(tail.toRef.sessionId)}`;
     const display = tipAdapter?.displayName ?? providerId;
     throw new Error(
@@ -1034,7 +1041,8 @@ export async function createChainSession(
         (tipUnfinished.length ? `。注意：${tipUnfinished.join('；')}` : '') +
         // 这条分支从不写会话文件也不写链记录；tipEmpty 分支已在正文说过「本次没有新建会话」，
         // 非空分支原来只说「直接 resume 即可」，用户看不出这次 new 有没有留下东西。
-        (tipEmpty ? '' : '；本次未写入任何内容'),
+        (tipEmpty ? '' : '；本次未写入任何内容') +
+        expandedNote,
     );
   }
   const paired = pairedRef(history, providerId);
@@ -1235,12 +1243,22 @@ export async function chainUsage(
   // 链上绑定了也没法统计的 provider（适配器未实现 sessionUsage；当前六家都有）：
   // 直接 continue 会让「按会话」里少一行，用户看成分家没有用量
   const unsupported: string[] = [];
+  // 链记录的压缩副本已被原生重新展开：用量按明文统计，但记录本身还是旧路径。
+  // 这不是降级，进 notes；`warnings` 只留给读不出来的会话。
+  const expandedNotes: string[] = [];
   for (const adapter of adapters) {
-    const ref = pairedRef(history, adapter.id);
-    if (!ref) continue;
+    const boundRef = pairedRef(history, adapter.id);
+    if (!boundRef) continue;
     if (!adapter.sessionUsage) {
       unsupported.push(adapter.id);
       continue;
+    }
+    const expandedPath = await expandedCompressedSibling(boundRef.filePath);
+    const ref = expandedPath ? { ...boundRef, filePath: expandedPath } : boundRef;
+    if (expandedPath) {
+      expandedNotes.push(
+        `链上 ${adapter.id} 会话 ${escapeControlChars(boundRef.sessionId)} 的记录原本指向压缩副本 ${escapeControlChars(boundRef.filePath)}，原生已重新展开为同名明文（${escapeControlChars(expandedPath)}）；本次按明文统计用量，下一次 switch 会把链记录改指到明文`,
+      );
     }
     let usage: TokenUsage | null = null;
     try {
@@ -1420,7 +1438,7 @@ export async function chainUsage(
     }
   }
   // 结果说明只回答「为什么这份报告是空的」，与 warnings 的降级原因分开放
-  const notes: string[] = [];
+  const notes: string[] = [...expandedNotes];
   if (!byProvider.length) {
     if (unsupported.length) {
       notes.push(`链上有绑定（${unsupported.join('、')}），但这些适配器不提供用量数据`);
@@ -1476,6 +1494,14 @@ export type ProviderTip = {
    * 会被结构化拒绝。与 `unreadable` 分开：文件完好、能按解压流只读，不是故障。
    */
   compressed?: true;
+  /**
+   * 链记录原本指向 `.jsonl.zst`，但压缩副本已被原生重新展开为同名明文。
+   *
+   * 这时 `ref.filePath` 已是明文路径、`compressed` 不再带出——记录形态仍是压缩副本
+   * （`history[].compressed` 为真），当前文件却是可写的明文。读取侧按明文核对，
+   * 下一次 switch 写链记录时会改指；与「文件丢了」相反，这不是降级。
+   */
+  expanded?: true;
 };
 
 /**
@@ -1813,34 +1839,41 @@ export async function chainStatus(
   let chainTipBadLines: BadLinesScan | undefined;
   if (history.length) {
     const last = history.at(-1)!;
+    // 链记录可能是在压缩副本还在时写下的：原生继续该会话后 `.zst` 被同名明文替换，
+    // 记录却不会回写。只读命令按明文核对，下一次 switch 写链记录时再改指。
+    const expandedTipPath = await expandedCompressedSibling(last.toRef.filePath);
+    const tipRef = expandedTipPath ? { ...last.toRef, filePath: expandedTipPath } : last.toRef;
     chainTip = {
       provider: last.toProvider,
-      ref: last.toRef,
+      ref: tipRef,
       updatedAt: last.createdAt,
       onChain: true,
       // 链记录直接指向 `.jsonl.zst`（adopt 接入压缩会话、或 switch 改指过）时把事实带进
       // `status --json`：文本模式靠 `[压缩副本]` 标记，脚本不该只能从 `.zst` 后缀自己猜。
       // 文件缺失 / 读不出来另有 `unreadable` 与警告分档，这个字段只说记录的路径形态。
-      ...(isCompressedSessionPath(last.toRef.filePath) ? { compressed: true as const } : {}),
+      ...(isCompressedSessionPath(tipRef.filePath) ? { compressed: true as const } : {}),
+      // 记录里的压缩副本已被原生重新展开：当前文件是明文、可写，与上一种形态相反。
+      // 不是降级，不进 warnings；文本模式另给一句提示，历史行仍按记录形态标 `[压缩副本]`。
+      ...(expandedTipPath ? { expanded: true as const } : {}),
     };
     // 链尾指向的会话文件被删/被移走时，status 不能假装一切正常：下次 switch 会在这里失败
     // 只有 ENOENT / ENOTDIR 才能说「已不存在」；EACCES 等读不出来照实说「状态无法确认」，
     // 否则权限问题会被讲成会话丢了，把人引去白换一次绑定
-    const tipPresence = await sessionFilePresence(last.toRef.filePath);
+    const tipPresence = await sessionFilePresence(tipRef.filePath);
     if (tipPresence.state === 'missing') {
       chainTipUnusable = true;
       const copy = compressedCopy(tipPresence);
       warnings.push(
         copy
           ? `链尾会话文件${copy.note}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；下次切换会失败——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(last.toProvider)}`
-          : `链尾会话文件已不存在：${escapeControlChars(last.toRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}，文件不存在）；下次切换会失败，${rebindHint(last.toProvider)}`,
+          : `链尾会话文件已不存在：${escapeControlChars(tipRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}，文件不存在）；下次切换会失败，${rebindHint(last.toProvider)}`,
       );
     } else if (tipPresence.state === 'present' && !tipPresence.isFile) {
       // 路径还在、只是不是普通文件：说成「文件已不存在」自相矛盾，还会把人引去 adopt；
       // 与 chain list / doctor 的「该路径现在不是普通文件」保持同一说法
       chainTipUnusable = true;
       warnings.push(
-        `链尾会话文件的路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(last.toRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；下次切换会失败，先恢复该路径，再决定是否需要 ${rebindHint(last.toProvider)}`,
+        `链尾会话文件的路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(tipRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；下次切换会失败，先恢复该路径，再决定是否需要 ${rebindHint(last.toProvider)}`,
       );
     } else if (tipPresence.state === 'unknown') {
       chainTipUnusable = true;
@@ -1851,7 +1884,7 @@ export async function chainStatus(
       // `stat` 成功不等于读得出来：`chmod 000` 的链尾文件 stat 照常返回，于是
       // `chainTipUnusable` 报 false、warnings 为空，而 resume / 下一次 switch 一读内容就失败。
       // 同一状态下 `sessions` / `open` 都会披露，status 作为总览入口不能替它宣称「可用」。
-      const readProblem = await probeSessionReadable(last.toRef.filePath);
+      const readProblem = await probeSessionReadable(tipRef.filePath);
       if (readProblem) {
         chainTipUnusable = true;
         const tipEmptyFile = isEmptySessionFileReason(readProblem);
@@ -1877,7 +1910,7 @@ export async function chainStatus(
         const tipAdapter = adapters.find((a) => a.id === last.toProvider);
         if (tipAdapter) {
           try {
-            const turns = await tipAdapter.parse(last.toRef);
+            const turns = await tipAdapter.parse(tipRef);
             chainTipTurns = turns.length;
             if (turns.length === 0) {
               chainTipEmpty = true;
@@ -1885,7 +1918,7 @@ export async function chainStatus(
               // 与合法空会话同形。先说清有没有坏行，避免把「文件坏了」讲成
               // 「刚建出来还没聊过 / 内容被清空」。
               const subject = `链尾会话 ${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}`;
-              const badScan = await scanUnparsableJsonLines(last.toRef.filePath, { allowMissing: false });
+              const badScan = await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false });
               // 与 warnings 同一次扫描：坏行数和扫描失败原因都按 `unparsableLinesField` 的
               // 同一口径输出，干净文件不给出字段（0 轮不等于文件损坏）
               chainTipBadLines = unparsableLinesField(null, badScan).unparsableLines?.target;
@@ -2013,36 +2046,45 @@ export async function handoff(
   const tips = await collectTips(cwd, adapters, warnings, unreadableTips, unreadableReasons);
   const mtimeTip = pickLatestTip(tips);
   if (!mtimeTip) {
-    const chainTipRef = history.at(-1)?.toRef ?? null;
-    if (chainTipRef) {
+    const recordedChainTipRef = history.at(-1)?.toRef ?? null;
+    // 链记录里的压缩副本可能已被原生重新展开：零结果分支按明文判断「是不是文件没了」，
+    // 否则会把一条实际存在的链尾讲成已删除并引去重新绑定。
+    const expandedChainTipPath = recordedChainTipRef
+      ? await expandedCompressedSibling(recordedChainTipRef.filePath)
+      : undefined;
+    const resolvedChainTipRef =
+      recordedChainTipRef && expandedChainTipPath
+        ? { ...recordedChainTipRef, filePath: expandedChainTipPath }
+        : recordedChainTipRef;
+    if (resolvedChainTipRef) {
       // 同样只把 ENOENT / ENOTDIR 当「文件已不存在」：读不出来时要说清是权限还是路径，
       // 不能让人以为会话丢了、急着重新 adopt
-      const tipPresence = await sessionFilePresence(chainTipRef.filePath);
+      const tipPresence = await sessionFilePresence(resolvedChainTipRef.filePath);
       if (tipPresence.state === 'missing') {
         const copy = compressedCopy(tipPresence);
         throw new HandoffSourceReadError(
           copy
-            ? `未发现原生会话；而链尾记录的 ${chainTipRef.provider} 会话 ${escapeControlChars(chainTipRef.sessionId)} 的文件${copy.note}：` +
-                `${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(chainTipRef.provider)}`
-            : `未发现原生会话；而链尾记录的 ${chainTipRef.provider} 会话 ${escapeControlChars(chainTipRef.sessionId)} 文件已不存在（${escapeControlChars(chainTipRef.filePath)}）：` +
-                `${rebindHint(chainTipRef.provider)}，或在原生 CLI 里新开一个会话`,
-          chainTipRef,
+            ? `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 的文件${copy.note}：` +
+                `${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(resolvedChainTipRef.provider)}`
+            : `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 文件已不存在（${escapeControlChars(resolvedChainTipRef.filePath)}）：` +
+                `${rebindHint(resolvedChainTipRef.provider)}，或在原生 CLI 里新开一个会话`,
+          resolvedChainTipRef,
           'missing',
           copy,
         );
       }
       if (tipPresence.state === 'unknown') {
         throw new Error(
-          `未发现原生会话；链尾记录的 ${chainTipRef.provider} 会话 ${escapeControlChars(chainTipRef.sessionId)} 状态无法确认：${escapeControlChars(chainTipRef.filePath)}；${tipPresence.reason}` +
-            `——可能是权限或路径问题，先确认它是否还在，再决定是否 watch switch ${chainTipRef.provider} 重新绑定`,
+          `未发现原生会话；链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 状态无法确认：${escapeControlChars(resolvedChainTipRef.filePath)}；${tipPresence.reason}` +
+            `——可能是权限或路径问题，先确认它是否还在，再决定是否 watch switch ${resolvedChainTipRef.provider} 重新绑定`,
         );
       }
       // 路径被同名目录 / 设备文件占住：两个分支都不进就会落到下面通用的
       // 「请先在…里开聊」，把「路径不可用」讲成「目录里没东西」
       if (tipPresence.state === 'present' && !tipPresence.isFile) {
         throw new Error(
-          `未发现原生会话；而链尾记录的 ${chainTipRef.provider} 会话 ${escapeControlChars(chainTipRef.sessionId)} 的路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(chainTipRef.filePath)}` +
-            `——先恢复该路径，再决定是否 watch switch ${chainTipRef.provider} 重新绑定，或在原生 CLI 里新开一个会话`,
+          `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 的路径现在不是普通文件（被同名目录或设备文件占住了）：${escapeControlChars(resolvedChainTipRef.filePath)}` +
+            `——先恢复该路径，再决定是否 watch switch ${resolvedChainTipRef.provider} 重新绑定，或在原生 CLI 里新开一个会话`,
         );
       }
     }
@@ -2152,8 +2194,19 @@ export async function handoff(
     }
     if (boundOther) {
       sourceTip = { provider: boundOther.provider, ref: boundOther, updatedAt: 0, onChain: true };
-      const boundTarget = opts?.forceNew ? null : pairedRef(history, targetId);
+      let boundTarget = opts?.forceNew ? null : pairedRef(history, targetId);
       if (boundTarget) {
+        // 链上配对的目标也可能是「压缩副本已被原生重新展开」的旧记录：继续按 .zst 读会
+        // 失败并退成新建，把一条实际可用的配对会话丢掉。按明文读，链记录由下一次写入改指。
+        const expandedTargetPath = await expandedCompressedSibling(boundTarget.filePath);
+        if (expandedTargetPath) {
+          const recordedTargetPath = boundTarget.filePath;
+          boundTarget = { ...boundTarget, filePath: expandedTargetPath };
+          warnings.push(
+            `链上目标会话 ${escapeControlChars(boundTarget.sessionId)}（${target.displayName}）的记录原本指向压缩副本 ${escapeControlChars(recordedTargetPath)}，` +
+              `它已不在、同名明文会话已重新展开（${escapeControlChars(expandedTargetPath)}）：本次按明文沿用，链记录会在写入时改指到明文`,
+          );
+        }
         try {
           // 指纹必须早于 parse：两者之间被外部追加时，快照会含新内容而 destTurns 是旧的，
           // 按旧内容算出的增量会重复追加，写前比对却看不出差异（与 open --from 同一规则）
@@ -2215,7 +2268,18 @@ export async function handoff(
       // 优先使用链上绑定的会话，避免同目录存在多个目标
       // provider 会话时打开到非链尾会话（用户看到的就会是“没有历史”）。
       const boundTarget = pairedRef(history, targetId);
-      const resumeRef = boundTarget ?? mtimeTip.ref;
+      let resumeRef = boundTarget ?? mtimeTip.ref;
+      // 绑定记录里的压缩副本可能已被原生重新展开：按明文核对，避免把可用的 resume
+      // 讲成「文件已不存在」。只读分支不写链记录，下一次 switch 写入时才会改指。
+      const expandedResumePath = await expandedCompressedSibling(resumeRef.filePath);
+      if (expandedResumePath) {
+        const recordedResumePath = resumeRef.filePath;
+        resumeRef = { ...resumeRef, filePath: expandedResumePath };
+        warnings.push(
+          `链尾记录的目标会话 ${escapeControlChars(resumeRef.sessionId)}（${targetId}）原本指向压缩副本 ${escapeControlChars(recordedResumePath)}，` +
+            `它已不在、同名明文会话已重新展开（${escapeControlChars(expandedResumePath)}）：本次按明文核对，resume 与后续写入都可用`,
+        );
+      }
       // 这条分支从不写会话文件或链记录，拒绝生成命令是对的；但适配器守卫的短句会取代
       // 「链尾已是目标 / 文件能不能读 / 是不是空会话」这些已经查到的事实，所以就地降级成完整结论
       //（与 `watch new <同家>` 的只读分支同一口径，第 605 轮）。
@@ -2359,6 +2423,18 @@ export async function handoff(
 
   const source = resolve(sourceTip.provider);
   if (!source) throw new Error(`链尾 provider 未注册: ${escapeControlChars(sourceTip.provider)}`);
+
+  // 链记录写于压缩副本还在时，原生继续该会话后 `.zst` 会被同名明文替换；记录不会自己回写。
+  // 这里不跟着按明文读，switch 会拒绝一条实际可用的来源并把人引去「让原生展开」。
+  const expandedSourcePath = await expandedCompressedSibling(sourceTip.ref.filePath);
+  if (expandedSourcePath) {
+    const recordedSourcePath = sourceTip.ref.filePath;
+    sourceTip = { ...sourceTip, ref: { ...sourceTip.ref, filePath: expandedSourcePath } };
+    warnings.push(
+      `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）的链记录原本指向压缩副本 ${escapeControlChars(recordedSourcePath)}，` +
+        `它已不在、同名明文会话已重新展开（${escapeControlChars(expandedSourcePath)}）：本次按明文读取，链记录里的来源会改指到明文`,
+    );
+  }
 
   // 来源侧没有守卫（目标侧才是 TOCTOU 保护的对象）：快照取在 parse 之前，
   // 写完之后再比一次，期间被追加的那一段要披露，不能被讲成「整条会话都交接了」

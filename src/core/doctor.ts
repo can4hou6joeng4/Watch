@@ -11,7 +11,7 @@ import { readWatchVersion } from './watch-version.js';
 import { describeCwdProblem, inspectCwd, splitElsewhereByDirectory, type CwdInspection } from './cwd.js';
 import { clipCodePoints, escapeControlChars } from './display.js';
 import { describeBadLinesScanFailure, scanUnparsableJsonLines, unparsableLinesField, zeroTurnResumeClaim, type BadLinesScan } from './jsonl.js';
-import { compressedCopy, compressedRetryAdvice, describeSessionReadFailureReason, isEmptySessionFileReason, isCompressedSessionPath, isFileSystemErrorCode, probeSessionReadable, sessionFilePresence } from './read-text.js';
+import { compressedCopy, compressedRetryAdvice, describeSessionReadFailureReason, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, isFileSystemErrorCode, probeSessionReadable, sessionFilePresence } from './read-text.js';
 import { collectUnattributable, unattributableWarning } from './session-coverage.js';
 import { CLAUDE_DEFAULT_CLEANUP_DAYS, hasHigherPrecedenceClaudeRetentionSetting, probeClaudeProjectRetention, probeClaudeRetention, resolveEffectiveClaudeRetention, type ClaudeProjectRetentionProbe, type ClaudeRetentionProbe } from '../providers/claude/retention.js';
 
@@ -82,6 +82,24 @@ export type CompressedTip = {
   chainName: string;
   provider: string;
   sessionId: string;
+  filePath: string;
+};
+
+/**
+ * 链记录里写的是 `.jsonl.zst`，但压缩副本已被原生重新展开为同名明文。
+ *
+ * 与 `compressedTips` 相反：当前文件是明文、可写，不是故障也不是写入边界；但记录仍是旧路径，
+ * 下一次 `switch` 写链记录时才会改指。`status` 的 `chainTip.expanded` 与 `chain list` 的
+ * `tip.expanded` 说同一件事，doctor 的摘要与 `--json` 不能沉默，也不该因此让 `--strict` 变红。
+ */
+export type ExpandedTip = {
+  chainId: string;
+  chainName: string;
+  provider: string;
+  sessionId: string;
+  /** 链记录里的原路径（`.jsonl.zst`，已确认不在） */
+  recordFilePath: string;
+  /** 当前按明文读取的路径 */
   filePath: string;
 };
 
@@ -225,6 +243,8 @@ export type DoctorReport = {
         emptyTips: EmptyTip[];
         /** 链尾记录直接指向完好压缩副本：只读可用，写入前需原生展开（不进 warnings） */
         compressedTips: CompressedTip[];
+        /** 链记录里的压缩副本已被原生重新展开为明文：按明文可用，记录待下一次 switch 改指（不进 warnings） */
+        expandedTips: ExpandedTip[];
       }
     | { available: false; error: string };
   /**
@@ -648,6 +668,9 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
       const emptyTips: EmptyTip[] = [];
       // 链记录直指完好压缩副本：只读可用、不是故障，但要说出写入边界（与 status / chain list 同字段口径）
       const compressedTips: CompressedTip[] = [];
+      // 链记录里的压缩副本已被原生重新展开：当前按明文可用，记录仍是旧路径。
+      // 与 compressedTips 相反，不涉及写入守卫；同样不是故障，不进 warnings。
+      const expandedTips: ExpandedTip[] = [];
       // 内容对账里 parse 成功过的链：链尾轮数已经在那边判断过，补漏循环不再读一次
       const reconciledTips = new Set<string>();
       const adapterById = new Map(adapters.map((a) => [a.id, a]));
@@ -665,6 +688,22 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
           continue;
         }
         if (!tip) continue;
+        // 链记录可能写于压缩副本还在时：原生重新展开后 `.zst` 不在、同名明文回来了。
+        // 按明文做后续所有探测（它会进 compressedTips / brokenTips / emptyTips 才是误报），
+        // 但把记录路径与当前路径分开登记，摘要里说清「记录待改指」。
+        const recordedTipPath = tip.filePath;
+        const expandedTipPath = await expandedCompressedSibling(recordedTipPath);
+        if (expandedTipPath) {
+          tip = { ...tip, filePath: expandedTipPath };
+          expandedTips.push({
+            chainId: chain.id,
+            chainName: chain.name,
+            provider: tip.provider,
+            sessionId: tip.sessionId,
+            recordFilePath: recordedTipPath,
+            filePath: expandedTipPath,
+          });
+        }
         const tipPresence = await pathPresence(tip.filePath);
         // 文件在、读得出来、路径本身是 `.zst`：这条链尾只读可用，写入前需原生展开。
         // 放在 presence 分档之前登记，缺失 / 读不出来仍只进 brokenTips，两个字段不重叠。
@@ -756,9 +795,15 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
         } catch {
           continue; // 上面已按链警告过读取失败
         }
-        const from = last?.fromRef;
-        const to = last?.toRef;
+        let from = last?.fromRef;
+        let to = last?.toRef;
         if (!from || !to) continue; // 链起点没有来源，无从对账
+        // 历史记录里的压缩副本同样可能已被原生重新展开：按明文对账，否则会把实际可读的
+        // 来源 / 链尾静默当成「缺失」跳过（既不披露也没做检查）。
+        const expandedToPath = await expandedCompressedSibling(to.filePath);
+        if (expandedToPath) to = { ...to, filePath: expandedToPath };
+        const expandedFromPath = await expandedCompressedSibling(from.filePath);
+        if (expandedFromPath) from = { ...from, filePath: expandedFromPath };
         const fromAdapter = adapterById.get(from.provider);
         const toAdapter = adapterById.get(to.provider);
         if (!fromAdapter?.parse || !toAdapter?.parse) continue;
@@ -913,6 +958,8 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
             continue; // 上面已按链警告过切换记录读取失败
           }
           if (!tip) continue;
+          const expandedTipPath = await expandedCompressedSibling(tip.filePath);
+          if (expandedTipPath) tip = { ...tip, filePath: expandedTipPath };
           const tipAdapter = adapterById.get(tip.provider);
           if (!tipAdapter?.parse) continue;
           const presence = await pathPresence(tip.filePath);
@@ -1007,6 +1054,7 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
         driftedPairs,
         emptyTips,
         compressedTips,
+        expandedTips,
       };
     } catch (error) {
       const reason = describeStoreErrorReason(error);
