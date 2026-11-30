@@ -2323,7 +2323,7 @@ export async function handoff(
 
   // 来源侧没有守卫（目标侧才是 TOCTOU 保护的对象）：快照取在 parse 之前，
   // 写完之后再比一次，期间被追加的那一段要披露，不能被讲成「整条会话都交接了」
-  const srcSnapshot = await snapshotSourceState(sourceTip.ref.filePath);
+  let srcSnapshot = await snapshotSourceState(sourceTip.ref.filePath);
   let turns: UnifiedTurn[];
   try {
     turns = await source.parse(sourceTip.ref);
@@ -2338,27 +2338,62 @@ export async function handoff(
     const gone = code === 'ENOENT' || code === 'ENOTDIR';
     // 原路径缺失时先分清「被删」与「只剩同名 .zst 压缩副本」：后者文件还在、
     // 让原生继续一次就会展开，rebind 反而会丢掉这条会话的历史
-    const copy = gone ? compressedCopy(await sessionFilePresence(sourceTip.ref.filePath)) : null;
-    const reason = copy
-      ? `文件${copy.note}；链记录仍指向它——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(sourceTip.provider)}`
-      : gone
-      ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 已不存在，而链记录仍指向它：${rebindHint(sourceTip.provider)}，或用 watch sessions 查看该目录还有哪些可接力的会话`
-      : code === 'EACCES' || code === 'EPERM'
-        ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 无权读取（权限问题，不是被删除）：先修权限或换一个有权限的路径，再重试`
-        : `文件 ${escapeControlChars(sourceTip.ref.filePath)} 读不出来：如果只是格式坏掉可先确认文件内容；确认文件确实没了再 watch switch ${sourceTip.provider} 重新绑定`;
-    const knownFsError = gone || code === 'EACCES' || code === 'EPERM';
-    const detail = knownFsError ? '' : `${describeReadFailureOrSelf(error)}；`;
-    const state = gone ? 'missing' : knownFsError ? 'denied' : 'unreadable';
-    throw new HandoffSourceReadError(
-      `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）读取失败：${detail}${reason}`,
-      sourceTip.ref,
-      state,
-      copy,
-    );
+    const presence = gone ? await sessionFilePresence(sourceTip.ref.filePath) : null;
+    const copy = presence ? compressedCopy(presence) : null;
+    // 链记录里的 `.jsonl` 可能是在 Codex 压缩闲置线程之前写下的：原文件不在，压缩副本却还能按解压流
+    // 只读解析（`open <id>` / `open --from` 走的正是这条路）。这里不跟着改读，`switch` 就会拒绝一条
+    // 别处能正常读取的来源，并把人引去「先在原生里继续一次」——那恰好是用户想离开的客户端。
+    // 只认 `findById` 明确返回的压缩副本，且必须正是这条路径的同名兄弟：不按扩展名猜 provider 能力，
+    // 反查失败 / 副本读不出来时仍按原来的错误与下一步说。
+    let recovered: UnifiedTurn[] | null = null;
+    if (copy?.kind === 'intact' && source.findById) {
+      try {
+        const found = await source.findById(sourceTip.ref.sessionId);
+        if (
+          found &&
+          isCompressedSessionPath(found.ref.filePath) &&
+          found.ref.filePath === `${sourceTip.ref.filePath}.zst`
+        ) {
+          srcSnapshot = await snapshotSourceState(found.ref.filePath);
+          recovered = await source.parse(found.ref);
+          sourceTip = { ...sourceTip, ref: found.ref };
+          warnings.push(
+            `来源会话 ${escapeControlChars(found.ref.sessionId)}（${source.displayName}）的文件只剩压缩副本（${escapeControlChars(found.ref.filePath)}）：` +
+              `本次按解压流只读读取，来源文件不会被写入；链记录会指向这个压缩副本`,
+          );
+        }
+      } catch {
+        // 反查或解压失败：下面按原始错误说；不能把「副本读不出来」讲成已按压缩副本读取
+      }
+    }
+    if (!recovered) {
+      const reason = copy
+        ? `文件${copy.note}；链记录仍指向它——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(sourceTip.provider)}`
+        : gone
+          ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 已不存在，而链记录仍指向它：${rebindHint(sourceTip.provider)}，或用 watch sessions 查看该目录还有哪些可接力的会话`
+          : code === 'EACCES' || code === 'EPERM'
+            ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 无权读取（权限问题，不是被删除）：先修权限或换一个有权限的路径，再重试`
+            : `文件 ${escapeControlChars(sourceTip.ref.filePath)} 读不出来：如果只是格式坏掉可先确认文件内容；确认文件确实没了再 watch switch ${sourceTip.provider} 重新绑定`;
+      const knownFsError = gone || code === 'EACCES' || code === 'EPERM';
+      const detail = knownFsError ? '' : `${describeReadFailureOrSelf(error)}；`;
+      const state = gone ? 'missing' : knownFsError ? 'denied' : 'unreadable';
+      throw new HandoffSourceReadError(
+        `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）读取失败：${detail}${reason}`,
+        sourceTip.ref,
+        state,
+        copy,
+      );
+    }
+    turns = recovered;
   }
   // 各家 parse 对坏行一律跳过：跳过的内容既不在 turns 里，也不会被 round-trip 查出（两边都按解析结果比），
-  // 不主动扫一遍就会把「少了几轮」当成完整交接
-  const sourceBadScan = await scanUnparsableJsonLines(sourceTip.ref.filePath, { allowMissing: false });
+  // 不主动扫一遍就会把「少了几轮」当成完整交接。
+  // `.jsonl.zst` 不能按明文逐行扫：核心扫描器只处理 `.jsonl`，会安静返回 0，把「没数过」当成
+  // 「没有坏行」。适配器声明了 `scanBadLines` 的（Codex 走流式解压）就用它，其余路径仍走原扫描。
+  const sourceBadScan =
+    isCompressedSessionPath(sourceTip.ref.filePath) && source.scanBadLines
+      ? await source.scanBadLines(sourceTip.ref)
+      : await scanUnparsableJsonLines(sourceTip.ref.filePath, { allowMissing: false });
   if (sourceBadScan.count > 0) {
     warnings.push(
       `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）有 ${sourceBadScan.count} 行无法解析（截断或损坏），已跳过；交接内容可能不完整，可在原生 CLI 里打开确认`,
