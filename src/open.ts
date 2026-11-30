@@ -2166,7 +2166,7 @@ function describePlan(target: ProviderAdapter, plan: OpenPlan): string {
       // 只剩压缩副本时不能沿用下面的「执行会失败」：完好的 `.zst` 在原生端继续该会话
       // 会重新展开为 `.jsonl`，这条 resume 命令反而可能是修法；0 字节副本则拿不回内容。
       if (plan.resumeCompressed === 'intact') {
-        return '来源即目标；原会话文件已被压缩为 .jsonl.zst（本版不读压缩格式）——副本完好时，' +
+        return '来源即目标；原会话文件已被压缩为 .jsonl.zst（Watch 也可按会话 id 只读解析这份副本）——副本完好时，' +
           '下面这条 resume 命令在原生端会把它重新展开，执行后 Watch 就能读到';
       }
       if (plan.resumeCompressed === 'empty') {

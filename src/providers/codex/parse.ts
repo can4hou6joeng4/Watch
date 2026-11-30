@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { ToolResultPairing } from '../../core/tool-pairing.js';
-import { iterateFileLines } from '../../core/read-text.js';
 import { clipCodePointsToWidth } from '../../core/display.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
+import { iterateRolloutLines } from './compressed.js';
 import {
   ENCRYPTED_THINKING,
   ensureAssistant,
@@ -52,7 +52,7 @@ import {
 export async function parseCodexSession(ref: SessionRef): Promise<UnifiedTurn[]> {
   // 逐行流式读取：rollout 会累积整条会话的全部事件，整份 `readFile` 在超过 V8 字符串上限
   // （约 512 MB）时抛 `Invalid string length`，而流式读取没有这个限制
-  return (await parseCodexLines(iterateFileLines(ref.filePath))).turns;
+  return (await parseCodexLines(iterateRolloutLines(ref.filePath))).turns;
 }
 
 /**
@@ -981,7 +981,7 @@ export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | nu
   let total = 0;
   let items = 0;
   let readable = 0;
-  for await (const line of iterateFileLines(ref.filePath)) {
+  for await (const line of iterateRolloutLines(ref.filePath)) {
     const r = parseJsonObject(line.trim());
     if (!r) continue;
     if (r.type === 'compacted') {

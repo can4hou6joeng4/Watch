@@ -1,13 +1,13 @@
-import { iterateFileLines } from '../../core/read-text.js';
 import type { SessionRef, TokenUsage } from '../../core/types.js';
 import { describeSessionReadFailure } from '../../core/read-text.js';
+import { iterateRolloutLines } from './compressed.js';
 
 export async function codexSessionUsage(ref: SessionRef): Promise<TokenUsage | null> {
   let last: TokenUsage | null = null;
   try {
     // 逐行流式读取：整份 `readFile` 在超过 V8 字符串上限（约 512 MB）时抛 `Invalid string length`，
     // 那会把「读不出来」和「这家没有用量」混成一档（这里统一翻成读取失败，交给调用方披露）
-    for await (const line of iterateFileLines(ref.filePath)) {
+    for await (const line of iterateRolloutLines(ref.filePath)) {
       if (!line.trim()) continue;
       let parsed: unknown;
       try {

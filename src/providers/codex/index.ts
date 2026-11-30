@@ -12,6 +12,12 @@ import { digestFile } from '../../core/atomic.js';
 import type { FileDigest } from '../../core/atomic.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
+import {
+  CodexCompressedReadError,
+  compressedRolloutSupport,
+  isCompressedRolloutPath,
+  readFirstCompressedLine,
+} from './compressed.js';
 import type { ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
 import { PreflightBlockedError, SessionLookupFailureError } from '../adapter.js';
 import { acquireThreadWriterLock, probeThreadWriterHolders, threadWriterLockPath, writerLockPathForRef, WriterLockDirError, type WriterLockGuard } from './writer-lock.js';
@@ -149,6 +155,8 @@ function sessionIdFromRolloutPath(filePath: string): string | null {
  * readline 的 `'error'` 是异步事件，外层的 try/catch 接不住：没有监听器时 Node 以未捕获异常
  * 直接崩掉整个 CLI（`'close'` 也不保证触发，光等它会把命令挂死）。所以必须自己监听并结算。 */
 async function readFirstLine(filePath: string): Promise<string> {
+  // 压缩副本必须流式解压到首个换行；不能把 zstd 字节当文本行读。
+  if (isCompressedRolloutPath(filePath)) return readFirstCompressedLine(filePath);
   const stream = createReadStream(filePath);
   const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
   try {
@@ -191,7 +199,7 @@ async function rolloutCwdDetail(
   } catch (error) {
     return {
       cwd: null,
-      error: describePathReadFailureReason(error),
+      error: error instanceof CodexCompressedReadError ? error.message : describePathReadFailureReason(error),
       code: (error as NodeJS.ErrnoException).code ?? 'EIO',
     };
   }
@@ -399,9 +407,16 @@ export async function codexUnattributableRollouts(
   // 混合计数时 advice 要分开说：压缩副本「文件是完好的」，而坏首行那部分可能真的被截断了——
   // 一句「文件本身是完好的」会把后者讲成健康文件，还会丢掉「从备份恢复」的下一步。
   const compressedCount = compressed.length;
+  const compressedSupport = compressedRolloutSupport();
+  const compressedReadSummary = compressedSupport.available
+    ? '列表命令不会扫描压缩副本；已知会话 id 时可直接用 watch open <id> 只读解析'
+    : `本版 Watch 只读取未压缩的 .jsonl（${compressedSupport.reason}）`;
   const compressedAdvice = [
     compressedIntact.length
-      ? '完好的压缩副本 Watch 没有读取也没有改动，文件还在；在 Codex 里继续该会话会重新展开为 .jsonl（Watch 随后即可列出），不要直接删除或改名'
+      ? '列表阶段 Watch 没有读取也没有改动这份副本，文件还在；在 Codex 里继续该会话会重新展开为 .jsonl（Watch 随后即可列出），不要直接删除或改名' +
+        (compressedSupport.available
+          ? '；已知会话 id 时也可以直接用 watch open <id> 只读解析这份压缩副本'
+          : `；${compressedSupport.reason}，所以只能先让原生重新展开`)
       : '',
     compressedEmpty.length
       ? `其中 ${compressedEmpty.length} 个同名 .jsonl.zst 是 0 字节（内容已丢失，重新展开也拿不回内容）；Watch 没有读取也没有改动它们，只能从备份恢复或重新开一次会话`
@@ -415,12 +430,12 @@ export async function codexUnattributableRollouts(
   ];
   const compressedCause = compressedEmpty.length && !compressedIntact.length
     ? `这些文件只剩压缩副本：${compressedSummary}`
-    : `${compressedSummary}，本版 Watch 只读取未压缩的 .jsonl`;
+    : `${compressedSummary}，${compressedReadSummary}`;
   const legacyCause = count > 0
-    ? `${summary}缺失或损坏，另有 ${compressedCount} 个已被 Codex 压缩为 .jsonl.zst${compressedEmpty.length ? `（其中 ${compressedEmpty.length} 个副本是 0 字节、内容已丢失）` : ''}，本版 Watch 只读取未压缩的 .jsonl`
+    ? `${summary}缺失或损坏，另有 ${compressedCount} 个已被 Codex 压缩为 .jsonl.zst${compressedEmpty.length ? `（其中 ${compressedEmpty.length} 个副本是 0 字节、内容已丢失）` : ''}，${compressedReadSummary}`
     : compressedEmpty.length
-      ? `这些文件只剩压缩副本：${compressedSummary}。本版 Watch 只读取未压缩的 .jsonl`
-      : '这些文件已被 Codex 压缩为 .jsonl.zst，本版 Watch 只读取未压缩的 .jsonl';
+      ? `这些文件只剩压缩副本：${compressedSummary}。${compressedReadSummary}`
+      : `这些文件已被 Codex 压缩为 .jsonl.zst，${compressedReadSummary}`;
   const cause = emptyRollouts.length
     ? [uncompressedSummary, compressedEmpty.length || compressedIntact.length ? compressedCause : '']
         .filter(Boolean)
@@ -456,22 +471,42 @@ export async function findCodexSessionById(
     const compressedMatch = compressed.find((f) => f.endsWith(`-${sessionId}.jsonl.zst`));
     if (compressedMatch) {
       // 0 字节副本是「文件在、内容已丢」：不能再说「继续该会话会重新展开」——展开也拿不回内容
-      let empty = false;
+      let info: Awaited<ReturnType<typeof lstat>> | null = null;
       try {
-        const info = await lstat(compressedMatch);
-        empty = info.isFile() && info.size === 0;
+        info = await lstat(compressedMatch);
       } catch {
         // 读不到大小仍按「本版不读压缩格式」披露，不凭空断言内容已丢失
       }
-      throw new SessionLookupFailureError(
-        'found-unreadable',
-        empty
-          ? `找到会话 ${escapeControlChars(sessionId)} 的同名压缩副本 ${escapeControlChars(compressedMatch)}，但它是 0 字节（内容已丢失，重新展开也拿不回内容）：` +
-              'Watch 没有读取也没有改动这个文件；只能从备份恢复或重新开一次会话'
-          : `找到会话 ${escapeControlChars(sessionId)} 的压缩副本 ${escapeControlChars(compressedMatch)}，但本版 Watch 只读取未压缩的 .jsonl：` +
-              'Watch 没有读取也没有改动这个文件；在 Codex 里继续该会话会把它重新展开为 .jsonl，不要直接删除或改名',
-        empty || undefined,
-      );
+      if (info?.isFile() && info.size === 0) {
+        throw new SessionLookupFailureError(
+          'found-unreadable',
+          `找到会话 ${escapeControlChars(sessionId)} 的同名压缩副本 ${escapeControlChars(compressedMatch)}，但它是 0 字节（内容已丢失，重新展开也拿不回内容）：` +
+            'Watch 没有读取也没有改动这个文件；只能从备份恢复或重新开一次会话',
+          true,
+        );
+      }
+      const support = compressedRolloutSupport();
+      if (!support.available) {
+        throw new SessionLookupFailureError(
+          'found-unreadable',
+          `找到会话 ${escapeControlChars(sessionId)} 的压缩副本 ${escapeControlChars(compressedMatch)}，但${support.reason}：` +
+            'Watch 没有读取也没有改动这个文件；在 Codex 里继续该会话会把它重新展开为 .jsonl，不要直接删除或改名',
+        );
+      }
+      // 解压首行成功才证明副本可读；失败时按「找到但读不出」披露，绝不静默滑成「会话不存在」。
+      const { cwd, error, emptyFile } = await rolloutCwdDetail(compressedMatch);
+      if (!cwd) {
+        throw new SessionLookupFailureError(
+          'found-unreadable',
+          `找到会话 ${escapeControlChars(sessionId)} 的压缩副本 ${escapeControlChars(compressedMatch)}，但解压后读不出它的工作目录：${error ?? '原因未知'}；` +
+            'Watch 没有改动这个文件',
+          emptyFile,
+        );
+      }
+      return {
+        ref: { provider: 'codex', sessionId, filePath: compressedMatch, cwd },
+        updatedAt: info?.mtimeMs ?? 0,
+      };
     }
     // 有目录读不出来时不能下「没有这个会话」的结论：抛出原因，由 resolveById 记进 diagnostics，
     // 用户才会去查权限 / 路径，而不是怀疑 id 写错或 Codex 没装

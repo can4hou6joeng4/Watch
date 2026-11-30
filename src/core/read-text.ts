@@ -287,9 +287,9 @@ export function compressedCopy(presence: SessionFilePresence): CompressedCopyNot
   return {
     kind: 'intact',
     note:
-      `已被压缩为 ${escapeControlChars(presence.compressed)}（本版不读压缩格式，原 .jsonl 不在；` +
-      `若是 Codex 的本地线程压缩且副本完好，在 Codex 里继续该会话会重新展开为 .jsonl，之后 Watch 即可读到；` +
-      `不要直接删除或改名）`,
+      `已被压缩为 ${escapeControlChars(presence.compressed)}（原 .jsonl 不在；` +
+      `若是 Codex 的本地线程压缩且副本完好，已知会话 id 时可用 watch open <id> 让 Watch 只读解析，` +
+      `也可以在 Codex 里继续该会话让它重新展开为 .jsonl；不要直接删除或改名）`,
     advice: '先让它重新展开',
   };
 }
