@@ -278,6 +278,20 @@ export type RecentView = {
 };
 
 /**
+ * 近期会话条目自身的读取失败原因（`recent --json` 的 `previewError`）。
+ *
+ * 列表级 `warnings` 会点名条目，但最多列 3 条（其余「等」），映射命中又可能排在原生扫描
+ * 之外；侧栏卡片此前只认 `emptyFile`，权限 / I/O 失败的条目与健康会话同形。0 字节条目
+ * 已有「空文件 / 内容已丢失」刻度，不再重复标成「预览读不出来」。
+ */
+export function recentItemError(entry: unknown): string | null {
+  if (!entry || typeof entry !== 'object') return null;
+  const record = entry as { previewError?: unknown; emptyFile?: unknown };
+  if (record.emptyFile === true) return null;
+  return typeof record.previewError === 'string' && record.previewError.trim() ? record.previewError.trim() : null;
+}
+
+/**
  * 侧边栏「近期会话」的数据（`list_recent_sessions` = `watch recent --json`）。
  *
  * CLI 侧会为「单家会话列表读不出来」「映射表读失败」「撞到列表上限 50 条」各写一条
