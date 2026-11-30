@@ -1682,6 +1682,16 @@ export function pickLatestTip(tips: ProviderTip[]): ProviderTip | null {
 }
 
 /** 各 provider 最新会话（标记链上绑定）+ 链尾 + store 历史链 */
+/**
+ * `status` 的切换记录：存储记录外加目标路径形态。
+ *
+ * `compressed: true` 表示这条记录的 `toRef.filePath` 本身是 `.jsonl.zst`（`adopt` 接入
+ * 压缩会话或 `switch` 改指过）。它只描述**记录的路径形态**，不 stat 当前文件：之后的
+ * 原生展开不会回写旧记录，所以脚本与文本标记不能把它当成「文件此刻仍是副本」的保证；
+ * 当前链尾的实际可用性仍以 `chainTip` / `tips[]` 与 warnings 为准。
+ */
+export type StatusHistoryRecord = SwitchRecord & { compressed?: true };
+
 export async function chainStatus(
   cwd: string,
   adapters: ProviderAdapter[],
@@ -1725,7 +1735,7 @@ export async function chainStatus(
    * 「请先在任一受支持的 Agent 里开聊」这类结论性建议。
    */
   unreadable: string[];
-  history: SwitchRecord[];
+  history: StatusHistoryRecord[];
   /** 链历史读失败：`history` 为空不代表链真的没有记录，文本与 JSON 都不得把它讲成空链 */
   historyFailed: boolean;
   /**
@@ -1741,7 +1751,7 @@ export async function chainStatus(
   const warnings: string[] = [];
   const unreadable: string[] = [];
   const allTips = await collectTips(cwd, adapters, warnings, unreadable);
-  let history: SwitchRecord[] = [];
+  let history: StatusHistoryRecord[] = [];
   let historyFailed = false;
   let chain: Chain | null = null;
   let chains: Chain[] = [];
@@ -1759,7 +1769,14 @@ export async function chainStatus(
         const notCurrent = notCurrentChainWarning(chain, store.findActiveChain(cwd));
         if (notCurrent) warnings.push(notCurrent);
       }
-      history = chain ? store.listSwitchEvents(chain.id) : [];
+      // 记录的目标路径本身是压缩副本时带出事实（只按后缀判断，不 stat）：文本模式每一行
+      // 都要能标 `[压缩副本]`，脚本也不必自己解析 `.zst` 后缀。旧记录不会被原生展开回写，
+      // 所以它描述记录当时的路径形态，当前链尾的可用性仍看 `chainTip` 与 warnings。
+      history = chain
+        ? store.listSwitchEvents(chain.id).map((record) =>
+            isCompressedSessionPath(record.toRef.filePath) ? { ...record, compressed: true as const } : record,
+          )
+        : [];
     } catch (error) {
       if (error instanceof Error && /找不到链/.test(error.message)) throw error;
       history = [];

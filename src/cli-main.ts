@@ -863,11 +863,12 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
   if (history.length) {
     console.log('');
     console.log('切换链:');
-    for (const [i, h] of history.entries()) {
+    for (const h of history) {
       const from = h.fromProvider ?? '?';
-      // 链记录直接指向压缩副本时（adopt / switch 改指过），最后一行的链尾要标出来：
-      // 这一行是文本模式里链尾唯一的落点，不标的话 `.zst` 只藏在下一行的路径里。
-      const compressedMark = i === history.length - 1 && chainTip?.compressed ? '  [压缩副本]' : '';
+      // 链记录直接指向压缩副本时（adopt / switch 改指过）逐行标出来：以前只标最后一行，
+      // 更早的压缩记录在文本里与普通目标同形。`compressed` 来自 `chainStatus()` 的路径判断，
+      // 不 stat 当前文件；行尾标记只说明这条记录的路径形态。
+      const compressedMark = h.compressed ? '  [压缩副本]' : '';
       console.log(`  ${from} → ${h.toProvider}  (${escapeControlChars(h.toRef.sessionId)})  @ ${fmtTime(h.createdAt)}${compressedMark}`);
     }
     if (chainTip?.compressed) {
@@ -875,6 +876,14 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
       // 压缩提示同走 stderr，`status` 的正文列表保持可逐行解析；下一步与 adopt 的告警一致
       console.error(
         '提示: 链尾记录指向 .jsonl.zst 压缩副本：按 id 只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入——先在原生里继续一次，让它重新展开为 .jsonl',
+      );
+    }
+    const olderCompressed = history.slice(0, -1).filter((h) => h.compressed).length;
+    if (olderCompressed) {
+      // 链尾之外的历史行：切回它们同样受压缩写入守卫约束，但当前链尾不受影响，
+      // 不复用上面那句「链尾」提示，避免把用户的下一步引错
+      console.error(
+        `提示: 切换链里另有 ${olderCompressed} 条记录的目标路径是 .jsonl.zst 压缩副本：按解压流只读解析可用；切回它们并需要增量时 Watch 不会写入——先在原生里继续一次，让对应会话重新展开为 .jsonl`,
       );
     }
     // 只报计数与来源：节点 / 边的原值在 --json 的 lineage 里，文本模式不再铺一张图。

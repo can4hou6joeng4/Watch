@@ -189,6 +189,16 @@ export function historyCompressedNote(data: {
   return '链尾记录指向 .jsonl.zst 压缩副本：只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入，先在原生里继续一次让它重新展开';
 }
 
+/**
+ * 接力记录行的压缩标记（`status --json` 的 `history[].compressed`）。
+ *
+ * 表示该条切换记录的目标路径本身是 `.jsonl.zst`；原生重新展开不会回写旧记录，
+ * 所以它描述记录形态，不代表文件此刻仍是副本。只认严格 `true`，坏形状不标。
+ */
+export function historyEntryCompressed(entry: unknown): boolean {
+  return typeof entry === 'object' && entry !== null && (entry as { compressed?: unknown }).compressed === true;
+}
+
 export type LineageSummary = { nodes: number; edges: number };
 
 /**
