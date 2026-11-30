@@ -292,6 +292,24 @@ export function recentItemError(entry: unknown): string | null {
 }
 
 /**
+ * 近期会话卡片的悬停标题。
+ *
+ * 卡片小字只说「预览读不出来」，而列表级警告最多点名 3 条；把具体原因（权限 / I/O / 路径）
+ * 挂进 `title`，其余条目也能直接看到为什么读不出来。0 字节条目已有「空文件」刻度，
+ * 不再追加读取失败原因。
+ */
+export function recentItemTitle(entry: unknown): string {
+  if (!entry || typeof entry !== 'object') return '';
+  const record = entry as { preview?: unknown; cwd?: unknown };
+  const base = typeof record.preview === 'string' && record.preview.trim()
+    ? record.preview
+    : typeof record.cwd === 'string' ? record.cwd : '';
+  const error = recentItemError(entry);
+  if (!error) return base;
+  return base ? `${base} · 预览读不出来：${error}` : `预览读不出来：${error}`;
+}
+
+/**
  * 侧边栏「近期会话」的数据（`list_recent_sessions` = `watch recent --json`）。
  *
  * CLI 侧会为「单家会话列表读不出来」「映射表读失败」「撞到列表上限 50 条」各写一条
