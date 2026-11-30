@@ -1835,10 +1835,15 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
           `${hasCompressed ? '（含压缩副本；mtime 是压缩发生的时间，预览解压到首条用户消息即停）' : ''}:`,
       );
       for (const s of g.sessions) {
-        // 0 字节会话的内容已经没了：行内标记与 `--json` 的 `emptyFile`、列表级警告同源，
-        // 否则终端用户只能从警告里的 id 清单（最多列 3 条）反查是哪一行
-        const emptyMark = s.previewError && isEmptySessionFileReason(s.previewError) ? '  [空文件]' : '';
-        console.log(`  ${escapeControlChars(s.ref.sessionId)}  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}${emptyMark}`);
+        // 预览读不出来的两种形状都要标在行上：0 字节内容已丢失，其它是权限 / I/O 失败。
+        // 行内标记与 `--json` 的 `emptyFile`、列表级警告同源；警告里的 id 清单最多列 3 条，
+        // 终端用户不能只靠它反查是哪一行
+        const readMark = !s.previewError
+          ? ''
+          : isEmptySessionFileReason(s.previewError)
+            ? '  [空文件]'
+            : '  [预览读不出来]';
+        console.log(`  ${escapeControlChars(s.ref.sessionId)}  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}${readMark}`);
         if (s.preview) console.log(`    ${escapeControlChars(s.preview)}`);
       }
     }
@@ -2061,8 +2066,10 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
   }
   for (const s of final) {
     // 「最近」的价值就在时间与摘要：JSON 一直带 updatedAt / preview，文本模式不能只留 id。
-    // 0 字节会话的 `emptyFile` 同理：JSON 有逐条字段，文本行不能只靠列表级警告里的 id 清单定位
-    console.log(`  [${s.provider}] ${escapeControlChars(s.sessionId)} (${escapeControlChars(s.cwd)})  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}${s.emptyFile ? '  [空文件]' : ''}`);
+    // 0 字节与其它读取失败都要能逐行定位：JSON 有 `emptyFile` / `previewError` 逐条字段，
+    // 文本不能只靠列表级警告里的 id 清单（最多列 3 条）
+    const readMark = s.emptyFile ? '  [空文件]' : s.previewError ? '  [预览读不出来]' : '';
+    console.log(`  [${s.provider}] ${escapeControlChars(s.sessionId)} (${escapeControlChars(s.cwd)})  mtime=${fmtTime(s.updatedAt)}${s.compressed ? '  [压缩副本]' : ''}${readMark}`);
     if (s.preview) console.log(`    ${escapeControlChars(s.preview)}`);
   }
 }
