@@ -9,6 +9,7 @@ import { scanUnparsableJsonLines } from './jsonl.js';
 import {
   describePathReadFailureReason,
   describeSessionReadFailureReason,
+  expandedCompressedSibling,
   isEmptySessionFileReason,
   isFileSystemErrorCode,
 } from './read-text.js';
@@ -264,6 +265,11 @@ export async function reindexCwd(
           firstKeepError ||= `${escapeControlChars(indexed.filePath)}（${describePathReadFailureReason(error)}）`;
           continue;
         }
+        // 游标可能仍记着压缩副本：原生继续该会话后 `.zst` 被删、同名明文写回（第 639 轮）。
+        // 会话并没有被删除，删索引会让它在本轮没被枚举到时（典型是排在 Codex 50 条上限之外）
+        // 从搜索里静默消失；保留旧行，等它再次进入列表时按明文路径重建游标
+        // （filePath 对不上会触发重新解析，内容也会随之更新）。
+        if (await expandedCompressedSibling(indexed.filePath)) continue;
         gone = true;
       }
       if (gone) store.removeIndexedSession(cwd, adapter.id, indexed.sessionId);
