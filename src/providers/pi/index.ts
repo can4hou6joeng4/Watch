@@ -13,8 +13,8 @@ import {
   describeEmptySessionFile,
   describePathReadFailureReason,
   describeSessionReadFailure,
-  emptySessionFileReasonFromStat,
   isMissingPathError,
+  probeSessionReadable,
   readTextHeadDetail,
 } from '../../core/read-text.js';
 import type { TextHeadDetail } from '../../core/read-text.js';
@@ -99,9 +99,11 @@ async function listPiSessionDirectory(
         if (path.resolve(detail.cwd) !== path.resolve(cwd)) continue;
       }
       const sessionId = sessionIdFromName(entry);
-      // 项目分组列表无需读内容；0 字节仍要披露为丢失，不能被算作健康会话。
-      // 共享自定义目录已在上方读头部确认归属，空文件会先报无法确认 cwd。
-      const previewError = emptySessionFileReasonFromStat(st, filePath);
+      // 项目分组列表无需读内容；0 字节与「文件在、但读不出来」仍要披露，不能被算作健康会话。
+      // `stat` 成功不代表读得出来（`chmod 000` 照常返回），所以判据用与 open / switch 共用的
+      // `probeSessionReadable()`（open + fstat，不读内容）；共享自定义目录已在上方读头部确认归属，
+      // 那里的读失败会先报无法确认 cwd。
+      const previewError = (await probeSessionReadable(filePath)) ?? undefined;
       items.push({
         ref: { provider: 'pi', sessionId, filePath, cwd },
         updatedAt: st.mtimeMs,
