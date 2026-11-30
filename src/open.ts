@@ -22,6 +22,7 @@ import {
   describeReadFailureOrSelf,
   describeSessionReadFailure,
   describeSessionReadFailureReason,
+  expandedCompressedSibling,
   isEmptySessionFileReason,
   isCompressedSessionPath,
   isFileSystemErrorCode,
@@ -1655,7 +1656,20 @@ async function planOpenInProvider(
   // 读不出来就 fail closed（命令级 catch 会经 describeStoreErrorReason 翻成中文 + ok:false），
   // 不能退到内容匹配/新建——那可能在链上已有配对时多出一个重复会话。
   // `tests/cli-partial-schema-crash.test.ts` 固定了这条契约（坏库下 open --to 必须失败）。
-  const chainPaired = mapping ? findChainPaired(mapping, sourceProvider, sourceId, providerId, cwd) : null;
+  let chainPaired = mapping ? findChainPaired(mapping, sourceProvider, sourceId, providerId, cwd) : null;
+  // 链上配对记录里的压缩副本可能已被原生重新展开：继续按 `.zst` 读会失败并退回内容匹配 /
+  // 新建，把一条实际可用的配对会话丢掉。按明文沿用；open 不写链记录，记录本身仍是旧路径。
+  if (chainPaired) {
+    const expandedPairedPath = await expandedCompressedSibling(chainPaired.filePath);
+    if (expandedPairedPath) {
+      const recordedPairedPath = chainPaired.filePath;
+      chainPaired = { ...chainPaired, filePath: expandedPairedPath };
+      diagnostics?.push(
+        `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 的记录原本指向压缩副本 ${escapeControlChars(recordedPairedPath)}，` +
+          `它已不在、同名明文会话已重新展开（${escapeControlChars(expandedPairedPath)}）：本次按明文沿用；open 不写链记录，记录仍指向旧路径`,
+      );
+    }
+  }
   // 与下面每一句「本次不沿用」同一处赋值：落到内容匹配 / 新建时随 plan 一起公开
   let chainPairSkipped: ChainPairSkipped | null = null;
   if (chainPaired) {

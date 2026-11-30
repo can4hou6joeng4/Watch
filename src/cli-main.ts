@@ -39,7 +39,7 @@ import { BOOLEAN_FLAGS, CHAIN_POSITIONAL, COMMAND_LIST, CWD_UNUSED_COMMANDS, FLA
 import { commandControlWarnings } from './core/terminal-command.js';
 import { trimUserKey } from './core/cli-input.js';
 import { describeResumeTargetUnfinished, emptySessionsField } from './core/rich.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
 import { describeWriteFailureReason } from './core/atomic.js';
 import { collectUnattributable, emptiedJson, emptiedSearchNote, emptiedSessionsWarning, unattributableCountLabel, unattributableEmptyNote, unattributableJson, unattributableNoPickMessage, unattributablePickWarning, unattributableSearchNote, unattributableWarning } from './core/session-coverage.js';
 import type { EmptiedSession } from './core/session-coverage.js';
@@ -876,6 +876,13 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
       // 压缩提示同走 stderr，`status` 的正文列表保持可逐行解析；下一步与 adopt 的告警一致
       console.error(
         '提示: 链尾记录指向 .jsonl.zst 压缩副本：按 id 只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入——先在原生里继续一次，让它重新展开为 .jsonl',
+      );
+    }
+    if (chainTip?.expanded) {
+      // 与上一条相反：记录里还是 .jsonl.zst，当前文件已被原生重新展开为明文。
+      // 不是降级，但历史行仍标着 `[压缩副本]`，不说清会被当成两件事。
+      console.error(
+        '提示: 链记录里仍写着 .jsonl.zst，但原生已把该会话重新展开为同名明文：本次按明文核对与 resume 可用；下一次 switch 会把链记录改指到明文',
       );
     }
     const olderCompressed = history.slice(0, -1).filter((h) => h.compressed).length;
@@ -2979,13 +2986,16 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
       // 链记录直指完好压缩副本：只读可用、不是故障（不进 warnings，--strict 不因此失败），
       // 但写入边界要在摘要里可见——status / chain list 已标，doctor 不能沉默
       const compressedTips = report.store.compressedTips.length;
+      // 链记录里的压缩副本已被原生重新展开：按明文可用，不是故障，但记录待下一次 switch 改指。
+      // 与 compressedTips 一起放进摘要，doctor 的 `--json` 已给逐条明细，文本摘要不能沉默
+      const expandedTips = report.store.expandedTips.length;
       // 摘要里的「链尾是空的」不能把截断文件算成健康空会话：明细行会说坏行，
       // 但只看摘要的人会以为这些链可以继续聊
       const emptyDamaged = report.store.emptyTips.filter(
         (e) => e.badLines && (e.badLines.count > 0 || e.badLines.error),
       ).length;
       console.log(
-        `本地库: 可用，本目录 ${report.store.chains} 条链（${report.store.activeChains} 条活跃${broken ? `，${broken} 条链尾缺失` : ''}${compressed ? `，${compressed} 条链尾只剩压缩副本` : ''}${compressedEmpty ? `，${compressedEmpty} 条链尾只剩 0 字节压缩副本（内容已丢失）` : ''}${unreadable ? `，${unreadable} 条链尾读不出来` : ''}${unknown ? `，${unknown} 条链尾状态无法确认` : ''}${drifted ? `，${drifted} 条链尾内容落后于来源` : ''}${compressedTips ? `，${compressedTips} 条链尾是压缩副本（只读，写入前需展开）` : ''}${empty ? `，${empty} 条链尾是空的（0 轮${emptyDamaged ? `，其中 ${emptyDamaged} 条文件有坏行或扫描未完成` : ''}）` : ''}）`,
+        `本地库: 可用，本目录 ${report.store.chains} 条链（${report.store.activeChains} 条活跃${broken ? `，${broken} 条链尾缺失` : ''}${compressed ? `，${compressed} 条链尾只剩压缩副本` : ''}${compressedEmpty ? `，${compressedEmpty} 条链尾只剩 0 字节压缩副本（内容已丢失）` : ''}${unreadable ? `，${unreadable} 条链尾读不出来` : ''}${unknown ? `，${unknown} 条链尾状态无法确认` : ''}${drifted ? `，${drifted} 条链尾内容落后于来源` : ''}${compressedTips ? `，${compressedTips} 条链尾是压缩副本（只读，写入前需展开）` : ''}${expandedTips ? `，${expandedTips} 条链记录的压缩副本已重新展开（按明文可用，记录待改指）` : ''}${empty ? `，${empty} 条链尾是空的（0 轮${emptyDamaged ? `，其中 ${emptyDamaged} 条文件有坏行或扫描未完成` : ''}）` : ''}）`,
       );
       // 上一行是结论：本目录没有链。别处有链时必须接着指路，否则会被当成链丢了 / 没建成功。
       // 「同一个目录的另一种写法」不是「别的目录」：两种说法分开，否则用户会以为链不在这个项目里
@@ -3040,6 +3050,13 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
       for (const c of report.store.compressedTips) {
         console.log(
           `  链「${escapeControlChars(c.chainName)}」: ${escapeControlChars(c.provider)}:${escapeControlChars(c.sessionId)} 链尾是压缩副本（${escapeControlChars(c.filePath)}）；只读解析与 resume 可用，resume 后原生会重新展开——切回它并需要增量时 Watch 不会写入，先在原生里继续一次`,
+        );
+      }
+      // 记录与当前文件形态相反：记录里是 `.zst`，当前已是明文。不是故障（不进 warnings），
+      // 但下一次 switch 会改指，排障摘要与 --json 都要能看出这条记录还没回写
+      for (const e of report.store.expandedTips) {
+        console.log(
+          `  链「${escapeControlChars(e.chainName)}」: ${escapeControlChars(e.provider)}:${escapeControlChars(e.sessionId)} 链记录里是压缩副本（${escapeControlChars(e.recordFilePath)}），原生已重新展开为明文（${escapeControlChars(e.filePath)}）；当前按明文读取与 resume 可用，下一次 switch 会把链记录改指到明文`,
         );
       }
     } else {
@@ -3440,6 +3457,8 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           compressedEmpty?: boolean;
           /** 链记录直接指向 `.jsonl.zst` 压缩副本（adopt / switch 改指过）：只读可用，Watch 不写入 */
           compressed?: boolean;
+          /** 记录里的压缩副本已被原生重新展开为同名明文：当前按明文可用，记录待下一次 switch 改指 */
+          expanded?: boolean;
           /** 文件在、但读不出来（`chmod 000` 之类）：`missing` 为假也不代表可用 */
           unreadable?: boolean;
           /** `unreadable` 的其中一档：0 字节，内容已丢失，下一步是备份恢复而不是修权限 */
@@ -3462,10 +3481,15 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           continue;
         }
         if (!last?.toRef) continue;
+        // 链记录里的压缩副本可能已被原生重新展开：按明文核对，否则这里的 `missing`
+        // 会把一条实际可用的链尾标成「文件已不存在」，并误导下一次 switch。
+        const recordedTipPath = last.toRef.filePath;
+        const expandedTipPath = await expandedCompressedSibling(recordedTipPath);
+        const tipRef = expandedTipPath ? { ...last.toRef, filePath: expandedTipPath } : last.toRef;
         // 与 status / doctor 共用同一判定：只有 ENOENT / ENOTDIR 才算「文件已不存在」。
         // 这里以前只认 ENOENT，ENOTDIR（路径中间那一层被同名文件占住）会被讲成「状态无法确认」，
         // 同一条链在 status 里却写着「已不存在」；原因还会把英文 errno 原文塞进 --json 与 stderr
-        const presence = await sessionFilePresence(last.toRef.filePath);
+        const presence = await sessionFilePresence(tipRef.filePath);
         // 只剩 Codex 压缩副本时 `missing` 仍为真（原路径确实不在、下次切换会失败），
         // 但 `error` 要说清它还在、怎么展开，不能沿用「文件已不存在」的下一步；
         // 0 字节副本是另一种状态（文件在、内容已丢），下一步是备份恢复而不是重新展开
@@ -3475,7 +3499,7 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
         // 同理，`stat` 成功也不代表读得出来：`chmod 000` 的链尾在 chain list 里看着一切正常，
         // 而 resume 与下一次 switch 一读内容就失败（status 走同一个探测，口径一致）
         const readProblem =
-          presence.state === 'present' && presence.isFile ? await probeSessionReadable(last.toRef.filePath) : null;
+          presence.state === 'present' && presence.isFile ? await probeSessionReadable(tipRef.filePath) : null;
         const tipError = readProblem
           ? readProblem
           : copy
@@ -3488,10 +3512,10 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
         const emptyFile = Boolean(readProblem && isEmptySessionFileReason(readProblem));
         let turns: number | undefined;
         const tipAdapter =
-          presence.state === 'present' && presence.isFile && !readProblem ? tipAdapters.get(last.toRef.provider) : undefined;
+          presence.state === 'present' && presence.isFile && !readProblem ? tipAdapters.get(tipRef.provider) : undefined;
         if (tipAdapter?.parse) {
           try {
-            turns = (await tipAdapter.parse(last.toRef)).length;
+            turns = (await tipAdapter.parse(tipRef)).length;
           } catch {
             // 与 status 的链尾判定同构：具体原因（库缺表、格式损坏、适配器异常）由
             // doctor 与 open / switch 的报错给出，这里不重复；但链尾行不显示轮数只是
@@ -3499,7 +3523,7 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
             // 对象。「未能核对」这个事实必须说（第 365 轮，与 status 第 364 轮同口径）。
             if (c.status === 'active') {
               warnings.push(
-                `链「${escapeControlChars(c.name)}」的链尾会话 ${last.toRef.provider} ${escapeControlChars(last.toRef.sessionId)} 的内容解析失败，` +
+                `链「${escapeControlChars(c.name)}」的链尾会话 ${tipRef.provider} ${escapeControlChars(tipRef.sessionId)} 的内容解析失败，` +
                   `Watch 未能核对它的轮数与收尾状态；打开或切换到它时会给出具体原因`,
               );
             }
@@ -3507,20 +3531,21 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
         }
         // 0 轮时与那条警告共用一次扫描：--json 也拿到同一份计数 / 扫描错误，不用解析中文
         const tipBadScan = turns === 0
-          ? await scanUnparsableJsonLines(last.toRef.filePath, { allowMissing: false })
+          ? await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false })
           : null;
         const tipBadLines = unparsableLinesField(null, tipBadScan).unparsableLines?.target;
         tips.set(c.id, {
-          provider: last.toRef.provider,
-          sessionId: last.toRef.sessionId,
-          filePath: last.toRef.filePath,
+          provider: tipRef.provider,
+          sessionId: tipRef.sessionId,
+          filePath: tipRef.filePath,
           missing,
           ...(tipError ? { error: tipError } : {}),
           ...(compressedEmpty ? { compressedEmpty: true } : {}),
           // 链记录直接指向 `.jsonl.zst`（adopt 接入压缩会话 / switch 改指过）：与 status 的
           // `chainTip.compressed` 同字段。以前这里只在 `missing` 时才讲压缩，文件在却照样
           // 显示成普通链尾，文本与 --json 都看不出它不可写入（第 628 轮）。
-          ...(isCompressedSessionPath(last.toRef.filePath) ? { compressed: true as const } : {}),
+          ...(isCompressedSessionPath(tipRef.filePath) ? { compressed: true as const } : {}),
+          ...(expandedTipPath ? { expanded: true as const } : {}),
           ...(readProblem ? { unreadable: true } : {}),
           ...(emptyFile ? { emptyFile: true } : {}),
           ...(turns !== undefined ? { turns } : {}),
@@ -3529,28 +3554,28 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
         if (missing && c.status === 'active') {
           warnings.push(
             copy
-              ? `链「${escapeControlChars(c.name)}」的链尾会话文件${copy.note}（${last.toRef.provider}:${escapeControlChars(last.toRef.sessionId)}）：下次切换会失败——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(last.toRef.provider)}`
-              : `链「${escapeControlChars(c.name)}」的链尾会话文件已不存在（${last.toRef.provider}:${escapeControlChars(last.toRef.sessionId)}）：下次切换会失败，${rebindHint(last.toRef.provider)}`,
+              ? `链「${escapeControlChars(c.name)}」的链尾会话文件${copy.note}（${tipRef.provider}:${escapeControlChars(tipRef.sessionId)}）：下次切换会失败——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(tipRef.provider)}`
+              : `链「${escapeControlChars(c.name)}」的链尾会话文件已不存在（${tipRef.provider}:${escapeControlChars(tipRef.sessionId)}）：下次切换会失败，${rebindHint(tipRef.provider)}`,
           );
         } else if (readProblem && c.status === 'active') {
           // 读不出来 ≠ 文件没了：不标 missing，也不能当成「一切正常」而不出声。
           // 0 字节单列一档：内容已丢失，让人去「修好这个文件（权限或内容）」只会白查一遍权限
           warnings.push(
             emptyFile
-              ? `链「${escapeControlChars(c.name)}」的链尾会话文件是空的（${last.toRef.provider}:${escapeControlChars(last.toRef.sessionId)}）：${readProblem}；` +
-                `resume 没有内容可恢复，下次切换也会失败——先从备份恢复该文件（Watch 不会替你重建历史），或 watch adopt ${last.toRef.provider} --session <另一个会话 id> 换绑`
-              : `链「${escapeControlChars(c.name)}」的链尾会话文件读不出来（${last.toRef.provider}:${escapeControlChars(last.toRef.sessionId)}）：${readProblem}；` +
-                `resume 与下次切换会失败——先修好这个文件（权限或内容），或 watch adopt ${last.toRef.provider} --session <另一个会话 id> 换绑`,
+              ? `链「${escapeControlChars(c.name)}」的链尾会话文件是空的（${tipRef.provider}:${escapeControlChars(tipRef.sessionId)}）：${readProblem}；` +
+                `resume 没有内容可恢复，下次切换也会失败——先从备份恢复该文件（Watch 不会替你重建历史），或 watch adopt ${tipRef.provider} --session <另一个会话 id> 换绑`
+              : `链「${escapeControlChars(c.name)}」的链尾会话文件读不出来（${tipRef.provider}:${escapeControlChars(tipRef.sessionId)}）：${readProblem}；` +
+                `resume 与下次切换会失败——先修好这个文件（权限或内容），或 watch adopt ${tipRef.provider} --session <另一个会话 id> 换绑`,
           );
         } else if (tipError && c.status === 'active') {
           // 读不出来 ≠ 文件没了：不标 missing，也不能当成「一切正常」而不出声
           warnings.push(
-            `链「${escapeControlChars(c.name)}」的链尾会话文件无法确认是否还在（${last.toRef.provider}:${escapeControlChars(last.toRef.sessionId)}）：${tipError}`,
+            `链「${escapeControlChars(c.name)}」的链尾会话文件无法确认是否还在（${tipRef.provider}:${escapeControlChars(tipRef.sessionId)}）：${tipError}`,
           );
         } else if (turns === 0 && c.status === 'active') {
           // 与 status 的 chainTipEmpty 同档：parse 跳过坏行，0 轮也可能来自截断 / 损坏，
           // 先把「坏行」与「合法空会话」分开，再决定要不要让人去原生客户端继续聊。
-          const subject = `链「${escapeControlChars(c.name)}」的链尾会话 ${last.toRef.provider} ${escapeControlChars(last.toRef.sessionId)}`;
+          const subject = `链「${escapeControlChars(c.name)}」的链尾会话 ${tipRef.provider} ${escapeControlChars(tipRef.sessionId)}`;
           const badScan = tipBadScan!;
           const badFailure = describeBadLinesScanFailure(
             badScan,
@@ -3600,6 +3625,13 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           '提示: 标 [压缩副本] 的链尾指向 .jsonl.zst：只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入——先在原生里继续一次，让它重新展开为 .jsonl',
         );
       }
+      // 与上一条相反：记录里是压缩副本，当前文件已是明文。不是故障，但下一次 switch 会改指，
+      // 不说就会被当成「记录也已经是明文」或「还受压缩写入守卫约束」
+      if ([...tips.values()].some((t) => t.expanded)) {
+        console.error(
+          '提示: 标 [记录已展开] 的链尾，链记录里仍是 .jsonl.zst，但原生已重新展开为同名明文：当前按明文读取与 resume 可用；下一次 switch 会把链记录改指到明文',
+        );
+      }
       if (!chains.length) {
         console.log('（无链）');
         if (splitElsewhere.same.length) console.log(chainsSameDirectoryHint(splitElsewhere.same));
@@ -3637,7 +3669,7 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
                       : tip.turns !== undefined
                         ? `（${tip.turns} 轮）`
                         : ''
-            }${tip.compressed && !tip.missing ? ' [压缩副本]' : ''}`
+            }${tip.compressed && !tip.missing ? ' [压缩副本]' : ''}${tip.expanded ? ' [记录已展开]' : ''}`
           : '';
         console.log(`  ${escapeControlChars(c.name)}${mark}${here}  ${escapeControlChars(c.id)}  lastUsed=${fmtTime(c.lastUsedAt)}${tipText}`);
       }
@@ -4050,6 +4082,9 @@ async function cmdUsage(cwd: string, json: boolean, chain?: string): Promise<voi
       console.log('（无可统计的用量；原因见上方警告）');
       return;
     }
+    // 非空报告的 notes 目前只有「链记录的压缩副本已重新展开」这类结果说明：以前只在空报告
+    // 分支打印，正常报告里它被吞掉，用户看不到记录与当前文件形态的差异（--json 一直有）。
+    for (const note of result.notes ?? []) console.log(`  注：${note}`);
     // 合计只是「已知用量之和」：读取失败与「原生没有 usage 字段」都不在其中，两种都要说出来
     const missing: string[] = [];
     if (result.totalExcluded) missing.push(`${result.totalExcluded} 个读取失败的会话`);
