@@ -170,6 +170,25 @@ export function historyView(
   return { entries, warnings, error };
 }
 
+/**
+ * 「接力记录」页的链尾压缩副本说明（`status --json` 的 `chainTip.compressed`）。
+ *
+ * 第 628 轮起 `status` / `chain list` / `open` / `doctor` 都会标出链记录直指
+ * `.jsonl.zst` 压缩副本；桌面接力记录页只取 `history` / `warnings` / `lineage`，
+ * 这条只读边界在这里缺失——切回压缩链尾并需要增量时 Watch 不会写入。失败或
+ * 历史读不出来（error 档）不提示；只认严格 `true`，明文链尾不冒说明。
+ */
+export function historyCompressedNote(data: {
+  ok?: unknown; chainTip?: unknown; historyAvailable?: unknown; historyFailed?: unknown;
+} | null | undefined): string | null {
+  if (data == null || typeof data !== 'object') return null;
+  if (data.ok === false || data.historyAvailable === false || data.historyFailed === true) return null;
+  const tip = data.chainTip;
+  if (tip == null || typeof tip !== 'object') return null;
+  if ((tip as { compressed?: unknown }).compressed !== true) return null;
+  return '链尾记录指向 .jsonl.zst 压缩副本：只读解析与 resume 可用；切回它并需要增量时 Watch 不会写入，先在原生里继续一次让它重新展开';
+}
+
 export type LineageSummary = { nodes: number; edges: number };
 
 /**
