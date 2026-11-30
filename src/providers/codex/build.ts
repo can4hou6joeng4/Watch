@@ -11,6 +11,7 @@ import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { verifyWrittenTurns } from '../../core/verify.js';
 import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
 import { codexUserTurnContent } from './media.js';
+import { isCompressedRolloutPath } from './compressed.js';
 import { describePathReadFailureReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
 import { isLegacyEventMsgRollout, parseCodexSession, parseToolInput } from './parse.js';
 import { codexSessionUsage } from './usage.js';
@@ -636,6 +637,15 @@ export async function importTurnsToCodex(
 ): Promise<SessionRef> {
   if (!path.isAbsolute(cwd)) {
     throw new Error(`cwd 必须是绝对路径: ${escapeControlChars(cwd)}`);
+  }
+  // 目标本身是 Codex 压缩副本时必须在任何读写之前拒绝（第 619 轮）。
+  // 追加会把明文写在 zstd 帧之后：解压流读到帧尾就停，那些行既不进会话，写后校验也
+  // 发现不了——临时副本名不再以 `.zst` 结尾，parse 按明文解析，恰好看到追加的行而通过。
+  // replace 同样不能做：会把整个压缩副本替换成同名普通文本，原生再也解不开。
+  if (into?.filePath && isCompressedRolloutPath(into.filePath)) {
+    throw new Error(
+      `目标 Codex 会话文件是压缩副本（.jsonl.zst），不能追加或重写：Watch 只按解压流读取它，明文写入会被解压流忽略，整份重写还会把副本替换成普通文本；本次未写入任何内容——先在 Codex 里继续该会话让它重新展开为 .jsonl 再重试，或改选其它目标会话`,
+    );
   }
   const now = new Date();
   const provider = await readModelProvider(codexDir());

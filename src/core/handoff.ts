@@ -11,7 +11,7 @@ import { escapeControlChars } from './display.js';
 import { describeBadLinesScanFailure, describeZeroTurnReason, lineageFromHistory, scanUnparsableJsonLines, unparsableLinesField, zeroTurnResumeClaim, type BadLinesScan, type LineageGraph, type UnparsableLines } from './jsonl.js';
 import { usageBadLinesDetail, usageContentBadLinesDetail, usageContentFileProblem, usageSidecarProblem } from './usage-integrity.js';
 import { cwdAliasHint, splitElsewhereByDirectory } from './cwd.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, emptySessionFileReasonFromStat, isEmptySessionFileReason, isMissingPathError, probeSessionReadable, sessionFilePresence, type CompressedCopyNote } from './read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, emptySessionFileReasonFromStat, isEmptySessionFileReason, isCompressedSessionPath, isMissingPathError, probeSessionReadable, sessionFilePresence, type CompressedCopyNote } from './read-text.js';
 import { noSessionHint, unknownProviderMessage } from '../providers/registry.js';
 import { collectUnattributable, unattributableNoPickMessage, unattributablePickWarning } from './session-coverage.js';
 import { sessionIdCommandProblem } from './shell-quote.js';
@@ -2622,13 +2622,22 @@ export async function handoff(
         // 恰好是空操作，这条契约（「空来源不改动目标」）由既有回归锁住；换用 mergeTurns 后
         // 载荷变成目标自己的轮次，重写会换掉目标文件的 uuid——没有收益，只有数据搅动。
         if (turns.length > 0) {
-          // 重写载荷不能是来源轮次：零增量只说明「来源是目标的子序列」，目标可能承接之后
-          // 又在原生 CLI 里继续聊过（目标独有的轮次根本不参与 diffTurns 比较）。用来源整份
-          // 覆盖会把它们静默删掉，而结果只有 `turnCount: 0`。mergeTurns 保留目标独有轮次、
-          // 并在来源过程事件更全时取来源那份——与非零增量的 replace 分支是同一份载荷。
-          await guardedWrite(dedupeCallEvents(mergeTurns(turns, destTurns)), { replace: true });
-          rewroteTarget = true;
-          addFinding(findings, 'handoff.rewrite_only', 'synthesized', 1);
+          // 目标文件本身就是压缩副本：整份重写会用普通文本替换 zstd 帧、同名保留 `.zst`，
+          // 原生再也解不开。零增量说明目标已包含来源内容，本来也没有重写的必要，跳过并说明。
+          if (isCompressedSessionPath(into.filePath)) {
+            warnings.push(
+              `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）的文件是压缩副本（.jsonl.zst）：` +
+                `本次没有新内容需要写入，已跳过整份重写；resume 仍指向该会话，要让它重新展开为 .jsonl 需先在原生里继续一次`,
+            );
+          } else {
+            // 重写载荷不能是来源轮次：零增量只说明「来源是目标的子序列」，目标可能承接之后
+            // 又在原生 CLI 里继续聊过（目标独有的轮次根本不参与 diffTurns 比较）。用来源整份
+            // 覆盖会把它们静默删掉，而结果只有 `turnCount: 0`。mergeTurns 保留目标独有轮次、
+            // 并在来源过程事件更全时取来源那份——与非零增量的 replace 分支是同一份载荷。
+            await guardedWrite(dedupeCallEvents(mergeTurns(turns, destTurns)), { replace: true });
+            rewroteTarget = true;
+            addFinding(findings, 'handoff.rewrite_only', 'synthesized', 1);
+          }
         }
       } catch (error) {
         if (error instanceof HandoffBlockedError) throw error;
