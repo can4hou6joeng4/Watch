@@ -172,6 +172,41 @@ export async function probeSharedContainerSession(
   }
 }
 
+/** `resolveMovedSessionRef()` 的结果：链记录里的路径不见了时，按 id 反查它现在在哪。 */
+export type MovedSessionRef =
+  | { state: 'moved'; ref: SessionRef }
+  | { state: 'same-path' }
+  | { state: 'absent' }
+  | { state: 'unknown'; reason: string };
+
+/**
+ * 链记录 / 链尾记住的会话文件路径不见了时，按会话 id 反查它是不是只是被原生改名或移动。
+ *
+ * 典型来源：Codex `thread/revert` 保留 thread id、把 rollout 改成双 id 文件名
+ * （`rollout-<ts>-<thread_id>_<rollout_id>.jsonl`，第 670 轮），以及压缩副本被原生重新展开。
+ * 这些情况下「文件已不存在」是假结论——会话还在，只是链记录里的旧路径失效了；照旧文案会把
+ * 用户引去「修好这个文件」或重建历史，而真正的下一步是 `watch adopt <provider> --session <同一个 id>`
+ * 改指链记录。这里只读：不写链记录、不碰会话文件。
+ *
+ * 共享容器（OpenCode 的 opencode.db）不适用：它的 `ref.filePath` 是整份容器而不是单条会话文件，
+ * 返回 `same-path` 交给 `probeSharedContainerSession()` 的既有分档。
+ * `unknown` 必须由调用方披露——反查失败不能当成「会话没了」（与 `probeSharedContainerSession()` 同一条约定）。
+ */
+export async function resolveMovedSessionRef(
+  adapter: ProviderAdapter | undefined,
+  ref: Pick<SessionRef, 'sessionId' | 'filePath'>,
+): Promise<MovedSessionRef> {
+  if (!adapter || adapter.sharedSessionFile || !adapter.findById) return { state: 'same-path' };
+  try {
+    const found = await adapter.findById(ref.sessionId);
+    if (!found) return { state: 'absent' };
+    if (pathResolve(found.ref.filePath) === pathResolve(ref.filePath)) return { state: 'same-path' };
+    return { state: 'moved', ref: found.ref };
+  } catch (error) {
+    return { state: 'unknown', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * `--chain <活跃但非当前链>` 时的说明（`status` / `usage` / `sessions --chain` 共用）。
  *
@@ -984,14 +1019,37 @@ export async function createChainSession(
     // 链记录可能写于压缩副本还在时：原生重新展开后 `.zst` 不在、同名明文回来了。
     // 这一分支只读核对，按明文判可用；下一次真正写链记录时才会改指。
     const expandedTipPath = await expandedCompressedSibling(tail.toRef.filePath);
-    const tipRef = expandedTipPath ? { ...tail.toRef, filePath: expandedTipPath } : tail.toRef;
+    let tipRef = expandedTipPath ? { ...tail.toRef, filePath: expandedTipPath } : tail.toRef;
     const expandedNote = expandedTipPath
       ? `；链记录原本指向压缩副本 ${escapeControlChars(tail.toRef.filePath)}，原生已重新展开为同名明文（${escapeControlChars(expandedTipPath)}），本次按明文核对`
       : '';
     const tipBlocked = (code: string, message: string, hint: string): never => {
       throw new HandoffBlockedError(code, message, hint, tipId);
     };
-    const tipPresence = await sessionFilePresence(tipRef.filePath);
+    // 链记录里的路径可能被原生改名 / 移动（Codex `thread/revert` 的双 id rollout）：
+    // 先按 id 反查；找到新路径就按新路径核对（resume 仍可用），链记录本身还指着旧路径，
+    // 提示用 adopt 同一个 id 改指。反查失败只披露，不冒充「会话没了」。
+    let movedNote = '';
+    let tipPresence = await sessionFilePresence(tipRef.filePath);
+    if (tipPresence.state === 'missing' && !compressedCopy(tipPresence)) {
+      const moved = await resolveMovedSessionRef(resolve(providerId), tipRef);
+      if (moved.state === 'moved') {
+        if (isArchivedSessionPath(moved.ref.filePath)) {
+          // 归档会话只读、原生 resume 不恢复它：不能因为「按 id 找到了」就告诉用户直接 resume
+          tipBlocked(
+            'target_missing',
+            `链尾已是 ${providerId}，但链尾会话 ${escapeControlChars(tipId)} 已被原生移入归档目录：现在位于 ${escapeControlChars(moved.ref.filePath)}` +
+              `（链记录仍指向 ${escapeControlChars(tipRef.filePath)}）；归档会话不能在原生里 resume——先在 Codex 里取消归档（恢复），或 watch chain new <新名字> 另起一条链`,
+            '本次未写入任何内容。会话文件已归档，Watch 只按只读来源读取；要 resume 先在 Codex 里取消归档。',
+          );
+        }
+        movedNote = `；链记录原本指向 ${escapeControlChars(tipRef.filePath)}，同一会话文件被原生改名或移动，现在位于 ${escapeControlChars(moved.ref.filePath)}，本次按新路径核对——链记录还没改指，先运行 watch adopt ${providerId} --session ${escapeControlChars(tipId)} 改指链记录`;
+        tipRef = moved.ref;
+        tipPresence = await sessionFilePresence(tipRef.filePath);
+      } else if (moved.state === 'unknown') {
+        movedNote = `；另：按 id 反查这条会话失败，无法确认它是否只是被原生改名或移动：${escapeControlChars(moved.reason)}`;
+      }
+    }
     const compressedTip = compressedCopy(tipPresence);
     if (compressedTip) {
       // 0 字节副本不能沿用「重新开一次会话再重试」：链尾仍指向这条副本，重试会再次撞上同一处；
@@ -1019,7 +1077,7 @@ export async function createChainSession(
       tipBlocked(
         tipPresence.state === 'missing' ? 'target_missing' : 'target_unreadable',
         `链尾已是 ${providerId}，但链尾会话 ${escapeControlChars(tipId)} ${broken}：${escapeControlChars(tipRef.filePath)}；` +
-          `本次无法交接也无法 resume——可先恢复该文件，或用 watch chain new <新名字> 另起一条链`,
+          `本次无法交接也无法 resume——可先恢复该文件，或用 watch chain new <新名字> 另起一条链${movedNote}`,
         tipPresence.state === 'missing'
           ? `本次未写入任何内容。可从备份恢复原文件，用 watch adopt ${providerId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链。`
           : '本次未写入任何内容；先恢复该路径（权限或同名目录占位），或 watch chain new <新名字> 另起一条链。',
@@ -1137,7 +1195,8 @@ export async function createChainSession(
         // 这条分支从不写会话文件也不写链记录；tipEmpty 分支已在正文说过「本次没有新建会话」，
         // 非空分支原来只说「直接 resume 即可」，用户看不出这次 new 有没有留下东西。
         (tipEmpty ? '' : '；本次未写入任何内容') +
-        expandedNote,
+        expandedNote +
+        movedNote,
     );
   }
   const paired = pairedRef(history, providerId);
@@ -1857,6 +1916,13 @@ export async function chainStatus(
    */
   chainTipUnusable: boolean;
   /**
+   * 链尾文件在记录里的路径上不存在、但按会话 id 反查到了同一会话的新路径（原生改名 /
+   * 移动，如 Codex `thread/revert` 的双 id rollout）。链记录还没改指，`chainTipUnusable`
+   * 仍为 true——下一步是 `watch adopt <provider> --session <同一个 id>` 把记录改到新路径，
+   * 不是「修好这个文件」。反查失败时不出现这个字段（warnings 里另有「无法确认」披露）。
+   */
+  chainTipMoved?: { recordedFilePath: string; resolvedFilePath: string };
+  /**
    * 链尾会话文件可读、parse 成功却解析出 0 轮（合法空会话 / 内容被清空只剩占位头）。
    * 文本模式在 `← 链尾` 那一行旁边标出来；与 `chainTipUnusable` 分开：文件本身没问题，
    * 只是没有可继续的对话。
@@ -1963,6 +2029,7 @@ export async function chainStatus(
   // 链尾只以当前链的 switch_events 最后一条为准；不再 fallback 到目录全局最新会话
   let chainTip: ProviderTip | null = null;
   let chainTipUnusable = false;
+  let chainTipMoved: { recordedFilePath: string; resolvedFilePath: string } | undefined;
   // 链尾文件可读、parse 成功却解析出 0 轮：`watch new codex` / `watch new grok` 建出的
   // 合法空会话与「内容被清空、只剩占位头」都是这个形状。上面四档只判「文件在不在 / 是不是
   // 普通文件 / 读不读得出来」，0 轮的一条照样被标成 `← 链尾` 推荐给用户，照抄 resume 打开
@@ -2003,11 +2070,37 @@ export async function chainStatus(
     if (tipPresence.state === 'missing') {
       chainTipUnusable = true;
       const copy = compressedCopy(tipPresence);
-      warnings.push(
-        copy
-          ? `链尾会话文件${copy.note}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；下次切换会失败——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(last.toProvider)}`
-          : `链尾会话文件已不存在：${escapeControlChars(tipRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}，文件不存在）；下次切换会失败，${rebindHint(last.toProvider)}`,
-      );
+      // 路径不见了不等于会话没了：Codex `thread/revert` 会把 rollout 改名成双 id 文件名，
+      // 压缩副本也会被原生重新展开。先按 id 反查一次，找到新路径就把「同一会话还在」说清，
+      // 并把下一步从「修好这个文件 / 重新绑定」改成「adopt 同一个 id 改指链记录」。
+      const moved = copy
+        ? null
+        : await resolveMovedSessionRef(
+            adapters.find((a) => a.id === last.toProvider),
+            last.toRef,
+          );
+      if (moved?.state === 'moved') {
+        chainTipMoved = { recordedFilePath: tipRef.filePath, resolvedFilePath: moved.ref.filePath };
+        warnings.push(
+          isArchivedSessionPath(moved.ref.filePath)
+            ? `链尾会话文件已被原生移入归档目录（不是删除）：链记录指向 ${escapeControlChars(tipRef.filePath)}，同一会话（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）现在位于 ${escapeControlChars(moved.ref.filePath)}；` +
+                `Watch 只按只读来源读取，原生 resume 不会恢复归档会话——先在 Codex 里取消归档（恢复），或运行 watch adopt ${last.toProvider} --session ${escapeControlChars(last.toRef.sessionId)} 把链记录改指归档路径（仅供只读交接）`
+            : `链尾会话文件被原生改名或移动了：链记录指向 ${escapeControlChars(tipRef.filePath)}，同一会话（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）现在位于 ${escapeControlChars(moved.ref.filePath)}；` +
+                `链记录还没改指，下次切换会失败——运行 watch adopt ${last.toProvider} --session ${escapeControlChars(last.toRef.sessionId)} 改指链记录（会话文件不用恢复）`,
+        );
+      } else {
+        warnings.push(
+          copy
+            ? `链尾会话文件${copy.note}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；下次切换会失败——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(last.toProvider)}`
+            : `链尾会话文件已不存在：${escapeControlChars(tipRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}，文件不存在）；下次切换会失败，${rebindHint(last.toProvider)}`,
+        );
+        if (moved?.state === 'unknown') {
+          // 反查本身失败（权限 / 扫描故障）时不能断言「会话没了」，也不能猜它改了名
+          warnings.push(
+            `另：按 id 反查链尾会话 ${escapeControlChars(last.toRef.sessionId)} 失败，无法确认它是否只是被原生改名或移动：${escapeControlChars(moved.reason)}`,
+          );
+        }
+      }
     } else if (tipPresence.state === 'present' && !tipPresence.isFile) {
       // 路径还在、只是不是普通文件：说成「文件已不存在」自相矛盾，还会把人引去 adopt；
       // 与 chain list / doctor 的「该路径现在不是普通文件」保持同一说法
@@ -2143,7 +2236,7 @@ export async function chainStatus(
       ...(emptyFile ? { emptyFile: true } : {}),
     });
   }
-  return { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipSessionMissing, chainTipTurns, ...(chainTipBadLines ? { chainTipBadLines } : {}), unreadable, history, historyFailed, ...(lineage ? { lineage } : {}), chain, chains, warnings };
+  return { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipSessionMissing, chainTipTurns, ...(chainTipMoved ? { chainTipMoved } : {}), ...(chainTipBadLines ? { chainTipBadLines } : {}), unreadable, history, historyFailed, ...(lineage ? { lineage } : {}), chain, chains, warnings };
 }
 
 /** 把链尾会话转换到 targetId，落 switch_events（store 可选）；opts.forceNew 强制新建目标会话（不追加既有配对） */
@@ -2202,7 +2295,7 @@ export async function handoff(
   const unreadableTips: string[] = [];
   const unreadableReasons: { provider: string; reason: string }[] = [];
   const tips = await collectTips(cwd, adapters, warnings, unreadableTips, unreadableReasons);
-  const mtimeTip = pickLatestTip(tips);
+  let mtimeTip = pickLatestTip(tips);
   if (!mtimeTip) {
     const recordedChainTipRef = history.at(-1)?.toRef ?? null;
     // 链记录里的压缩副本可能已被原生重新展开：零结果分支按明文判断「是不是文件没了」，
@@ -2220,16 +2313,31 @@ export async function handoff(
       const tipPresence = await sessionFilePresence(resolvedChainTipRef.filePath);
       if (tipPresence.state === 'missing') {
         const copy = compressedCopy(tipPresence);
-        throw new HandoffSourceReadError(
-          copy
-            ? `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 的文件${copy.note}：` +
-                `${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(resolvedChainTipRef.provider)}`
-            : `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 文件已不存在（${escapeControlChars(resolvedChainTipRef.filePath)}）：` +
-                `${rebindHint(resolvedChainTipRef.provider)}，或在原生 CLI 里新开一个会话`,
-          resolvedChainTipRef,
-          'missing',
-          copy,
-        );
+        // 同一会话被原生改名 / 移动（Codex `thread/revert` 的双 id rollout、归档）时，这一轮
+        // 哪一家都没列出它：归档目录整个不参与扫描。不能照着记录里的旧路径说「文件已不存在」，
+        // 按 id 反查到新路径就把它当作本轮链尾继续（归档与否由后续分支分别披露）。
+        const moved = copy
+          ? null
+          : await resolveMovedSessionRef(resolve(resolvedChainTipRef.provider), resolvedChainTipRef);
+        if (moved?.state === 'moved') {
+          // 这里只接住「会话还在」这个事实；归档 / 改名的披露由下游分支各说一次
+          //（来源读取或只读 resume），避免同一个事实在同一份 warnings 里出现两遍
+          mtimeTip = { provider: resolvedChainTipRef.provider, ref: moved.ref, updatedAt: 0, onChain: true };
+        } else {
+          throw new HandoffSourceReadError(
+            copy
+              ? `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 的文件${copy.note}：` +
+                  `${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(resolvedChainTipRef.provider)}`
+              : `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 文件已不存在（${escapeControlChars(resolvedChainTipRef.filePath)}）：` +
+                  `${rebindHint(resolvedChainTipRef.provider)}，或在原生 CLI 里新开一个会话` +
+                  (moved?.state === 'unknown'
+                    ? `；另：按 id 反查该会话失败，无法确认它是否只是被原生改名或移动：${escapeControlChars(moved.reason)}`
+                    : ''),
+            resolvedChainTipRef,
+            'missing',
+            copy,
+          );
+        }
       }
       if (tipPresence.state === 'unknown') {
         throw new Error(
@@ -2266,37 +2374,40 @@ export async function handoff(
         );
       }
     }
-    // 这一轮有几家压根没读成：零结果只说明「没列出来」，不能据此说「这个目录没有会话」，
-    // 更不能给「换个 --cwd 写法」或「先开一次会话」这种下一步（换写法修不好权限 / 库的问题）。
-    // `handoff()` 是 throw 出去的，下面 `warnings` 里那几条「读不出来」的原因用户根本拿不到，
-    // 所以这里把原因内联进错误文案——2026-11-09 实测（修复前，隔离 HOME，claude / codex 两家
-    // 存储 chmod 000）`watch switch codex --json` 的 error 只有「未发现原生会话；…把 --cwd 换成
-    // /private/var/… 重试…请先在任一受支持的 Agent 里开聊」，一个字都没提那两次读取失败。
-    if (unreadableTips.length) {
-      const detail = unreadableReasons.map((u) => `${u.provider}（${escapeControlChars(u.reason)}）`).join('；');
+    // 反查到了新路径时不算零结果：交给下面的来源 / 只读分支处理，这里只对真正的零结果下结论
+    if (!mtimeTip) {
+      // 这一轮有几家压根没读成：零结果只说明「没列出来」，不能据此说「这个目录没有会话」，
+      // 更不能给「换个 --cwd 写法」或「先开一次会话」这种下一步（换写法修不好权限 / 库的问题）。
+      // `handoff()` 是 throw 出去的，下面 `warnings` 里那几条「读不出来」的原因用户根本拿不到，
+      // 所以这里把原因内联进错误文案——2026-11-09 实测（修复前，隔离 HOME，claude / codex 两家
+      // 存储 chmod 000）`watch switch codex --json` 的 error 只有「未发现原生会话；…把 --cwd 换成
+      // /private/var/… 重试…请先在任一受支持的 Agent 里开聊」，一个字都没提那两次读取失败。
+      if (unreadableTips.length) {
+        const detail = unreadableReasons.map((u) => `${u.provider}（${escapeControlChars(u.reason)}）`).join('；');
+        throw new Error(
+          `无法确认这个目录里有没有可交接的会话：${detail}——这不代表这里没有会话，` +
+            `先修好这些会话存储（权限、路径或库状态）再重试；本次未写入任何内容`,
+        );
+      }
+      // 这一档与「读不出来」不同：文件读得出来，只是归属那一行坏了（Codex 的 `session_meta`
+      // 首行 0 字节 / 半截 JSON），`findLatestSession` / `listSessions` 只能跳过它们。
+      // 零结果是「没列出来」，不是「这里没有会话」——照原句给「请先在…开聊」会让人白开一个，
+      // 而磁盘上那条可能正是要交接的。`warnings` 到不了调用方（这里是 throw），原因内联。
+      const hiddenNote = unattributableNoPickMessage(await collectUnattributable(adapters));
+      if (hiddenNote) {
+        throw new Error(`${hiddenNote}；本次未写入任何内容`);
+      }
+      // 按字符串比较确实没有会话时，`--cwd` 仍可能只是同一个目录的另一种写法（软链 / 前缀 / 大小写）：
+      // 只留「请先开聊」会把人引去开新会话，而原来的会话一直躺在另一个写法下面。
+      // 与 status / sessions / recent 同一口径，零结果时才补这句（健康目录不多一遍 realpath）。
+      const alias = await cwdAliasHint(cwd);
+      const hint = noSessionHint(adapters);
+      // 已知还有另一种写法时不能先说「请先开聊」再纠正：那句话是错的下一步，
+      // 摆在最前面就会有人照着做。把它降级成「若确实是新目录」的补充分支。
       throw new Error(
-        `无法确认这个目录里有没有可交接的会话：${detail}——这不代表这里没有会话，` +
-          `先修好这些会话存储（权限、路径或库状态）再重试；本次未写入任何内容`,
+        alias ? `未发现原生会话；${alias}；若确实是新目录，${hint}` : `未发现原生会话，${hint}`,
       );
     }
-    // 这一档与「读不出来」不同：文件读得出来，只是归属那一行坏了（Codex 的 `session_meta`
-    // 首行 0 字节 / 半截 JSON），`findLatestSession` / `listSessions` 只能跳过它们。
-    // 零结果是「没列出来」，不是「这里没有会话」——照原句给「请先在…开聊」会让人白开一个，
-    // 而磁盘上那条可能正是要交接的。`warnings` 到不了调用方（这里是 throw），原因内联。
-    const hiddenNote = unattributableNoPickMessage(await collectUnattributable(adapters));
-    if (hiddenNote) {
-      throw new Error(`${hiddenNote}；本次未写入任何内容`);
-    }
-    // 按字符串比较确实没有会话时，`--cwd` 仍可能只是同一个目录的另一种写法（软链 / 前缀 / 大小写）：
-    // 只留「请先开聊」会把人引去开新会话，而原来的会话一直躺在另一个写法下面。
-    // 与 status / sessions / recent 同一口径，零结果时才补这句（健康目录不多一遍 realpath）。
-    const alias = await cwdAliasHint(cwd);
-    const hint = noSessionHint(adapters);
-    // 已知还有另一种写法时不能先说「请先开聊」再纠正：那句话是错的下一步，
-    // 摆在最前面就会有人照着做。把它降级成「若确实是新目录」的补充分支。
-    throw new Error(
-      alias ? `未发现原生会话；${alias}；若确实是新目录，${hint}` : `未发现原生会话，${hint}`,
-    );
   }
 
   let sourceTip: ProviderTip | null = null;
@@ -2492,6 +2603,43 @@ export async function handoff(
             `它已不在、同名明文会话已重新展开（${escapeControlChars(expandedResumePath)}）：本次按明文核对，resume 与后续写入都可用`,
         );
       }
+      // 同一会话被原生改名 / 移动（Codex `thread/revert` 的双 id rollout）：记录里的旧路径
+      // 读不出来，但按 id 反查能找到新路径。本次按新路径核对下面这条 resume；链记录仍是
+      // 旧路径（这条分支只读，不写链记录），给出 adopt 同一个 id 改指的下一步。
+      let movedResumeNote = '';
+      let resumeArchived = false;
+      const resumePresence = await sessionFilePresence(resumeRef.filePath);
+      if (isArchivedSessionPath(resumeRef.filePath)) {
+        // 链记录已经改指归档路径（status 的建议 / adopt 的下一步）：文件本身就在，但归档会话
+        // 不参与原生会话列表、resume 也不会恢复它，不能当成普通可 resume 会话
+        resumeArchived = true;
+        movedResumeNote =
+          `链记录指向的 ${targetId} 会话 ${escapeControlChars(resumeRef.sessionId)} 位于归档目录（${escapeControlChars(resumeRef.filePath)}）：` +
+          `归档会话不会出现在原生会话列表里，也不能 resume——Watch 只按只读来源读取；先在 Codex 里取消归档（恢复）后再 resume`;
+      } else if (resumePresence.state === 'missing' && !compressedCopy(resumePresence)) {
+        const moved = await resolveMovedSessionRef(resolve(resumeRef.provider), resumeRef);
+        if (moved.state === 'moved') {
+          const recordedResumePath = resumeRef.filePath;
+          if (isArchivedSessionPath(moved.ref.filePath)) {
+            // 归档会话只读、原生 resume 不恢复它：按归档路径核对文件本身，但 resume 命令不能宣称可用
+            resumeArchived = true;
+            resumeRef = moved.ref;
+            movedResumeNote =
+              `链记录指向的 ${targetId} 会话 ${escapeControlChars(moved.ref.sessionId)} 已被原生移入归档目录：` +
+              `现在位于 ${escapeControlChars(moved.ref.filePath)}（链记录仍指向 ${escapeControlChars(recordedResumePath)}）；` +
+              `归档会话不能 resume，Watch 只按只读来源读取——先在 Codex 里取消归档（恢复），或运行 watch adopt ${targetId} --session ${escapeControlChars(moved.ref.sessionId)} 把链记录改指归档路径（仅供只读交接）`;
+          } else {
+            movedResumeNote =
+              `链记录指向的 ${targetId} 会话 ${escapeControlChars(resumeRef.sessionId)} 的文件被原生改名或移动了：` +
+              `旧路径 ${escapeControlChars(recordedResumePath)}，同一会话现在位于 ${escapeControlChars(moved.ref.filePath)}；` +
+              `本次按新路径核对，下面这条 resume 可用——链记录还没改指，运行 watch adopt ${targetId} --session ${escapeControlChars(resumeRef.sessionId)} 改指链记录`;
+            resumeRef = moved.ref;
+          }
+        } else if (moved.state === 'unknown') {
+          movedResumeNote =
+            `另：按 id 反查链尾会话 ${escapeControlChars(resumeRef.sessionId)} 失败，无法确认它是否只是被原生改名或移动：${escapeControlChars(moved.reason)}`;
+        }
+      }
       // 这条分支从不写会话文件或链记录，拒绝生成命令是对的；但适配器守卫的短句会取代
       // 「链尾已是目标 / 文件能不能读 / 是不是空会话」这些已经查到的事实，所以就地降级成完整结论
       //（与 `watch new <同家>` 的只读分支同一口径，第 605 轮）。
@@ -2514,6 +2662,8 @@ export async function handoff(
         ? compressedCopy(await sessionFilePresence(resumeRef.filePath))
         : null;
       const resumeEmptyFile = Boolean(resumeReadProblem && isEmptySessionFileReason(resumeReadProblem));
+      // 归档改指后 resumeRef 已指向磁盘上真实存在的文件：这时读不出来就是文件本身的问题，
+      // 与归档无关，不能再压着不说
       if (resumeReadProblem) {
         warnings.push(
           resumeCompressed
@@ -2530,6 +2680,7 @@ export async function handoff(
                 `，或 watch adopt ${targetId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
         );
       }
+      if (movedResumeNote) warnings.push(movedResumeNote);
       const resumeTargetStatus = await checkResumeTarget(resumeRef, Boolean(resumeReadProblem));
       // 文件探测已披露 0 字节等读取故障。下面的两档只记录探测通过后的解析结果。
       const resumeParseFailed = !resumeReadProblem && resumeTargetStatus === 'failed';
@@ -2585,7 +2736,8 @@ export async function handoff(
         chainTipState,
         // 这条分支从不写链记录：调用方不得据此说「这次写了链记录」（第 310 轮）
         chainRecordState: 'not-attempted',
-        ...(resumeReadProblem || resumeSharedProbe?.state === 'missing' ? { resumeUnreadable: true } : {}),
+        // 归档会话文件读得出来，但原生 resume 不会恢复它：与读不出来同样标记 resume 不可用
+        ...(resumeReadProblem || resumeSharedProbe?.state === 'missing' || resumeArchived ? { resumeUnreadable: true } : {}),
         ...(resumeCompressed ? { resumeCompressed: resumeCompressed.kind } : {}),
         ...(resumeParseFailed ? { resumeParseFailed: true } : {}),
         ...(resumeSharedProbe?.state === 'unknown' ? { resumeUnconfirmed: true as const } : {}),
@@ -2720,6 +2872,35 @@ export async function handoff(
         }
       } catch {
         // 反查或解压失败：下面按原始错误说；不能把「副本读不出来」讲成已按压缩副本读取
+      }
+    }
+    if (!recovered && gone && source.findById) {
+      // 同一会话被原生改名 / 移动（Codex `thread/revert` 的双 id rollout）时，记录里的旧路径
+      // 读不出来，但按 id 反查能找到新路径。只认 `findById` 明确给出的非压缩路径，不猜文件名；
+      // 本次切换写下的 fromRef 会跟着用新路径，链记录不再指着旧文件。
+      try {
+        const found = await source.findById(sourceTip.ref.sessionId);
+        if (
+          found &&
+          !isCompressedSessionPath(found.ref.filePath) &&
+          pathResolve(found.ref.filePath) !== pathResolve(sourceTip.ref.filePath)
+        ) {
+          const recordedPath = sourceTip.ref.filePath;
+          srcSnapshot = await snapshotSourceState(found.ref.filePath);
+          recovered = await source.parse(found.ref);
+          sourceTip = { ...sourceTip, ref: found.ref };
+          warnings.push(
+            isArchivedSessionPath(found.ref.filePath)
+              ? `来源会话 ${escapeControlChars(found.ref.sessionId)}（${source.displayName}）已被原生移入归档目录：` +
+                  `链记录仍指向 ${escapeControlChars(recordedPath)}，同一会话现在位于 ${escapeControlChars(found.ref.filePath)}；` +
+                  `本次按只读来源解析并把增量写入目标会话，不会改动归档文件——要在原生里继续这条来源，先在 Codex 里取消归档（恢复）它`
+              : `来源会话 ${escapeControlChars(found.ref.sessionId)}（${source.displayName}）的文件被原生改名或移动了：` +
+                  `链记录仍指向 ${escapeControlChars(recordedPath)}，同一会话现在位于 ${escapeControlChars(found.ref.filePath)}；` +
+                  `本次按新路径只读读取，链记录会随本次切换改指新路径`,
+          );
+        }
+      } catch {
+        // 反查或解析失败：下面按原始错误说；不能把「没查成」讲成改名
       }
     }
     if (!recovered) {
