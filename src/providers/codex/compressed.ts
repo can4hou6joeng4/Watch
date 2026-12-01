@@ -1,7 +1,5 @@
-import { createReadStream } from 'node:fs';
-import { createInterface } from 'node:readline';
-import { PassThrough, type Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { StringDecoder } from 'node:string_decoder';
+import type { Transform } from 'node:stream';
 import * as zlib from 'node:zlib';
 import { escapeControlChars } from '../../core/display.js';
 import { scanUnparsableLines, type BadLinesScan } from '../../core/jsonl.js';
@@ -11,6 +9,7 @@ import {
   isFileSystemErrorCode,
   iterateFileLines,
 } from '../../core/read-text.js';
+import { decodeZstdFrames, ZstdFrameStructureError } from './zstd-frames.js';
 
 /** Codex 的本地线程压缩格式：与原 rollout 同名，仅多一个 `.zst` 后缀。 */
 export const COMPRESSED_ROLLOUT_SUFFIX = COMPRESSED_SESSION_SUFFIX;
@@ -53,8 +52,9 @@ function wrapDecompressError(filePath: string, error: unknown): Error {
   // 文件被删 / 没权限 / 变成目录仍然是文件系统事实，保留原 errno，交给既有分档；
   // 只有解压器报出的 Z_DATA_ERROR / ERR_ZLIB_* 等才换成可操作的中文说明。
   if (isFileSystemErrorCode(code)) return error as Error;
+  const detail = error instanceof ZstdFrameStructureError ? `；${error.detail}` : '';
   return new CodexCompressedReadError(
-    `无法解压 Codex 压缩会话 ${escapeControlChars(filePath)}：zstd 数据无法读取（文件可能损坏、只写了一半，或不是完整的 .jsonl.zst）`,
+    `无法解压 Codex 压缩会话 ${escapeControlChars(filePath)}：zstd 数据无法读取（文件可能损坏、只写了一半，或不是完整的 .jsonl.zst）${detail}`,
     { cause: error },
   );
 }
@@ -66,27 +66,26 @@ async function* iterateCompressedLines(filePath: string): AsyncGenerator<string>
       `无法读取 Codex 压缩会话 ${escapeControlChars(filePath)}：${compressedRolloutSupport().reason}`,
     );
   }
-  const source = createReadStream(filePath);
-  const decompressor = factory();
-  const output = new PassThrough();
-  const done = pipeline(source, decompressor, output);
-  // 消费方只取首行就会提前结束，pipeline 随之中断；这里先接住，避免未处理的 rejection。
-  done.catch(() => {});
-  const lines = createInterface({ input: output, crlfDelay: Infinity });
+  // 逐帧遍历 + 逐帧解压（第 674 轮）：Node 24.22 之前只解第一帧且不报错，24.20 之前
+  // 帧被截断时还会静默返回半份输出。分行自己用 StringDecoder 处理跨 chunk 的多字节
+  // 字符；readline 对输入流错误的转发依赖监听器，换成生成器后错误会直接抛给调用方。
   try {
-    for await (const line of lines) {
-      yield line.endsWith('\r') ? line.slice(0, -1) : line;
+    const decoder = new StringDecoder('utf8');
+    let buffer = '';
+    for await (const chunk of decodeZstdFrames(filePath, factory)) {
+      buffer += decoder.write(chunk);
+      let index = buffer.indexOf('\n');
+      while (index >= 0) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        yield line.endsWith('\r') ? line.slice(0, -1) : line;
+        index = buffer.indexOf('\n');
+      }
     }
-    // 行迭代正常结束不代表 zstd 流完整：末尾被截断时 readline 可能只丢最后半行，
-    // 解压器自己的校验错误要在这里补上。
-    await done;
+    buffer += decoder.end();
+    if (buffer.length > 0) yield buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
   } catch (error) {
     throw wrapDecompressError(filePath, error);
-  } finally {
-    lines.close();
-    source.destroy();
-    decompressor.destroy();
-    output.destroy();
   }
 }
 
