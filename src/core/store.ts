@@ -754,13 +754,25 @@ export class Store {
    * `CODEX_HOME` 等目录变量后，旧目录里的会话文件与索引记录都还在，列表却一条也列不出来，
    * 读者会把「没扫到」当成「没聊过」。只报索引里记着什么，文件是否还在由调用方查——
    * `search_index` 是可重建缓存，不能拿它冒充原生存储的当前结论。
+   *
+   * 传 `provider` 时只查这一家（`sessions` 在整份列表不空时逐家补句用，第 663 轮）：
+   * 混合使用时只有一家的配置目录换过，全局零结果补句不会触发。
    */
-  findIndexedSessionsUnderCwd(cwd: string, limit = 20): IndexedSessionRecord[] {
-    const rows = this.db
-      .prepare(
-        'SELECT provider, session_id, cwd, file_path FROM search_index WHERE cwd=? ORDER BY mtime_ms DESC LIMIT ?',
-      )
-      .all(this.normCwd(cwd), limit) as {
+  findIndexedSessionsUnderCwd(cwd: string, limit = 20, provider?: string): IndexedSessionRecord[] {
+    const normalized = this.normCwd(cwd);
+    const rows = (
+      provider
+        ? this.db
+            .prepare(
+              'SELECT provider, session_id, cwd, file_path FROM search_index WHERE cwd=? AND provider=? ORDER BY mtime_ms DESC LIMIT ?',
+            )
+            .all(normalized, provider, limit)
+        : this.db
+            .prepare(
+              'SELECT provider, session_id, cwd, file_path FROM search_index WHERE cwd=? ORDER BY mtime_ms DESC LIMIT ?',
+            )
+            .all(normalized, limit)
+    ) as {
       provider: string;
       session_id: string;
       cwd: string;
