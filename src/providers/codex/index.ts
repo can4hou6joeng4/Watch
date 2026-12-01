@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { digestFile } from '../../core/atomic.js';
 import type { FileDigest } from '../../core/atomic.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
-import { describePathReadFailureReason, isMissingPathError } from '../../core/read-text.js';
+import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError } from '../../core/read-text.js';
 import {
   CodexCompressedReadError,
   COMPRESSED_ROLLOUT_SUFFIX,
@@ -21,6 +21,7 @@ import {
   readFirstCompressedLine,
   scanRolloutBadLines,
 } from './compressed.js';
+import { archivedSessionsDir } from './archived.js';
 import type { ListSessionsOptions, ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
 import { PreflightBlockedError, SessionLookupFailureError } from '../adapter.js';
 import { acquireThreadWriterLock, probeThreadWriterHolders, threadWriterLockPath, writerLockPathForRef, WriterLockDirError, type WriterLockGuard } from './writer-lock.js';
@@ -539,7 +540,10 @@ export async function codexUnattributableRollouts(
   };
 }
 
-/** 按原生 session id（rollout 文件名尾部 uuid）全局反查 Codex 会话；sessionsRoot 可注入供单测 */
+/** 按原生 session id（rollout 文件名尾部 uuid）全局反查 Codex 会话；sessionsRoot 可注入供单测。
+ * 活跃目录（`sessions/`）优先；没命中时再查扁平的 `<CODEX_HOME>/archived_sessions/`
+ * （原生 `archive_thread.rs` 用 rename 挪进去；`resolve_current()` 默认排除归档，
+ * 只有 `find_archived_thread_path_by_id_str()` 才解析它）。归档命中同样是只读事实。 */
 export async function findCodexSessionById(
   sessionId: string,
   sessionsRoot?: string,
@@ -591,6 +595,10 @@ export async function findCodexSessionById(
         updatedAt: info?.mtimeMs ?? 0,
       };
     }
+    // 活跃目录没有：再查扁平归档目录（原生 archive_thread.rs 用 rename 挪进去；
+    // sessions 命中优先，与原生 resolve_current() 默认排除归档、仅 find_archived... 解析归档一致）
+    const archivedHit = await findArchivedRolloutById(sessionId, root);
+    if (archivedHit) return archivedHit;
     // 有目录读不出来时不能下「没有这个会话」的结论：抛出原因，由 resolveById 记进 diagnostics，
     // 用户才会去查权限 / 路径，而不是怀疑 id 写错或 Codex 没装
     if (walkErrors.length) {
@@ -613,6 +621,88 @@ export async function findCodexSessionById(
   }
   const fileRef: SessionRef = { provider: 'codex', sessionId, filePath, cwd };
   return { ref: fileRef, updatedAt: (await stat(filePath).catch(() => undefined))?.mtimeMs ?? 0 };
+}
+
+/**
+ * 在扁平的 `<CODEX_HOME>/archived_sessions/` 里按 id 找归档 rollout（明文或 `.jsonl.zst`）。
+ *
+ * 目录不存在（没归档过任何会话）= 干净的 null；目录或目录项读不出来 = `incomplete`，
+ * 不能把「没查成」讲成「没有归档会话」。命中但读不出 cwd / 是 0 字节 = `found-unreadable`，
+ * 不能返回 null 冒充「不存在」。压缩副本的读取依赖 zstd 支持，缺支持时同样按
+ * 「找到了但读不出」披露（与活跃目录的 .zst 分支同一口径）。
+ */
+async function findArchivedRolloutById(
+  sessionId: string,
+  sessionsRoot: string,
+): Promise<{ ref: SessionRef; updatedAt: number } | null> {
+  const dir = archivedSessionsDir(sessionsRoot);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    // 没归档过任何会话时目录不存在，这是最常见的正常情况
+    if (isMissingPathError(error)) return null;
+    throw new SessionLookupFailureError(
+      'incomplete',
+      `在归档目录 ${escapeControlChars(dir)} 里查会话 ${escapeControlChars(sessionId)} 时读不出来（${describePathReadFailureReason(error)}），无法确认它是否已归档`,
+    );
+  }
+  const plain = `-${sessionId}.jsonl`;
+  const compressedName = `-${sessionId}.jsonl.zst`;
+  const plainName = entries.find((entry) => entry.startsWith('rollout-') && entry.endsWith(plain));
+  const compressedNameHit = entries.find((entry) => entry.startsWith('rollout-') && entry.endsWith(compressedName));
+  // 普通副本优先（与原生 should_skip_compressed_sibling 同口径）；名字命中后仍需 lstat
+  // 确认是普通文件——目录 / 符号链接不能当成归档会话读，也不能静默返回 null。
+  const pick: { filePath: string; compressed: boolean } | null = plainName
+    ? { filePath: path.join(dir, plainName), compressed: false }
+    : compressedNameHit
+      ? { filePath: path.join(dir, compressedNameHit), compressed: true }
+      : null;
+  if (!pick) return null;
+  let info: Awaited<ReturnType<typeof lstat>>;
+  try {
+    info = await lstat(pick.filePath);
+  } catch (error) {
+    if (isMissingPathError(error)) return null; // 扫完目录后被删：这里确实没有了
+    throw new SessionLookupFailureError(
+      'found-unreadable',
+      `找到会话 ${escapeControlChars(sessionId)} 的归档 rollout ${escapeControlChars(pick.filePath)}（会话已归档），但读不出它的文件状态（${describePathReadFailureReason(error)}）；Watch 没有改动这个文件`,
+    );
+  }
+  if (!info.isFile()) {
+    throw new SessionLookupFailureError(
+      'found-unreadable',
+      `找到会话 ${escapeControlChars(sessionId)} 的归档 rollout ${escapeControlChars(pick.filePath)}（会话已归档），但它现在不是普通文件（被同名目录或设备文件占住了）；Watch 没有改动这个路径`,
+    );
+  }
+  if (info.size === 0) {
+    throw new SessionLookupFailureError(
+      'found-unreadable',
+      `找到会话 ${escapeControlChars(sessionId)} 的归档 rollout ${escapeControlChars(pick.filePath)}（已归档），但它已是 0 字节（内容已丢失）：Watch 没有读取也没有改动这个文件；只能从备份恢复或重新开一次会话`,
+      true,
+    );
+  }
+  if (pick.compressed) {
+    const support = compressedRolloutSupport();
+    if (!support.available) {
+      throw new SessionLookupFailureError(
+        'found-unreadable',
+        `找到会话 ${escapeControlChars(sessionId)} 的归档压缩副本 ${escapeControlChars(pick.filePath)}（会话已归档），但${support.reason}：Watch 没有读取也没有改动这个文件；升级 Node 后可只读解析它`,
+      );
+    }
+  }
+  const { cwd, error, emptyFile } = await rolloutCwdDetail(pick.filePath);
+  if (!cwd) {
+    throw new SessionLookupFailureError(
+      'found-unreadable',
+      `找到会话 ${escapeControlChars(sessionId)} 的归档 rollout ${escapeControlChars(pick.filePath)}（会话已归档），但读不出它的工作目录：${error ?? '原因未知'}；Watch 没有改动这个文件`,
+      emptyFile,
+    );
+  }
+  return {
+    ref: { provider: 'codex', sessionId, filePath: pick.filePath, cwd },
+    updatedAt: info.mtimeMs,
+  };
 }
 
 async function codexFirstUserText(filePath: string): Promise<{ text: string | null; error?: string }> {
@@ -1023,6 +1113,17 @@ export const codexAdapter: ProviderAdapter = {
     const ref = ctx.ref;
     // 显式的新建会话（有 ctx、无 ref）：没有可冲突的既有文件，放行
     if (!ref) return;
+    // 归档目标不能写：归档线程原生不列、resume 也不恢复，写进去在原生里看不到。
+    // 必须在 darwin 早退之前——其它平台同样放行不了这一档（与配置可读性同一位置）。
+    if (isArchivedSessionPath(ref.filePath)) {
+      throw new PreflightBlockedError({
+        code: 'target_archived',
+        sessionId: ref.sessionId,
+        message:
+          `目标 Codex 会话已归档（${escapeControlChars(ref.filePath)}）：归档会话原生默认不列、resume 也不恢复，Watch 只按只读来源解析它；本次未写入任何内容——先在 Codex 里取消归档（恢复）这条会话，再重试，或改选其它目标会话`,
+        hint: '未写入任何内容；先在 Codex 里取消归档（恢复）这条会话再重试，或改选其它目标会话。',
+      });
+    }
     const lockPath = writerLockPathForRef(ref);
     // stat 失败不等于「没有锁」：只有 ENOENT 才是「没有 writer 登记，无共享文件可冲突」。
     // 路径被同名文件占住（ENOTDIR）/ 没有权限（EACCES）时读不出来 = 无法判定，按有锁处理；

@@ -21,7 +21,7 @@ import { inspectManifestFilesOnDisk } from './core/manifest-disk.js';
 import { collectWorkManifest, isEmptyWorkManifest } from './core/work-manifest.js';
 import { handleFatal } from './core/fatal.js';
 import { getAdapter, listAdapters, listProviders, noSessionHint, unknownProviderMessage } from './providers/registry.js';
-import { checkOpenInProvider, indexedCwdHint, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, peekIndexedCwdHint, resolveById } from './open.js';
+import { checkOpenInProvider, describeArchivedSession, indexedCwdHint, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, peekIndexedCwdHint, resolveById } from './open.js';
 import type { LookupMiss } from './open.js';
 import { PreflightBlockedError, SessionLookupFailureError } from './providers/adapter.js';
 import { sessionIdCommandProblem } from './core/shell-quote.js';
@@ -39,7 +39,7 @@ import { BOOLEAN_FLAGS, CHAIN_POSITIONAL, COMMAND_LIST, CWD_UNUSED_COMMANDS, FLA
 import { commandControlWarnings } from './core/terminal-command.js';
 import { trimUserKey } from './core/cli-input.js';
 import { describeResumeTargetUnfinished, emptySessionsField } from './core/rich.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadDetail, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, describeSessionReadFailureReason, expandedCompressedSibling, isArchivedSessionPath, isEmptySessionFileReason, isCompressedSessionPath, probeSessionReadDetail, probeSessionReadable, sessionFilePresence } from './core/read-text.js';
 import { describeWriteFailureReason } from './core/atomic.js';
 import { collectUnattributable, emptiedJson, emptiedSearchNote, emptiedSessionsWarning, unattributableCountLabel, unattributableEmptyNote, unattributableJson, unattributableNoPickMessage, unattributablePickWarning, unattributableSearchNote, unattributableWarning } from './core/session-coverage.js';
 import type { EmptiedSession } from './core/session-coverage.js';
@@ -1316,6 +1316,14 @@ async function cmdAdopt(
     // 与 switch 对齐：接入之后用户下一步就是打开这个会话，resume 命令不能只给 --json
     const adoptedAdapter = listAdapters().find((a) => a.id === result.adoptedRef.provider);
     const resumeCommand = adoptedAdapter ? adoptedAdapter.resumeCommand(result.adoptedRef) : undefined;
+    // 归档会话（Codex `archived_sessions/`）：adopt 只写链记录、不改会话文件，所以接入本身成立；
+    // 但链记录指向的是原生里默认不列、resume 也不恢复的会话，必须说清（第 669 轮）
+    if (isArchivedSessionPath(result.adoptedRef.filePath)) {
+      result.warnings.push(
+        `会话 ${escapeControlChars(result.adoptedRef.sessionId)}（${adoptedAdapter?.displayName ?? result.adoptedRef.provider}）已归档（${escapeControlChars(result.adoptedRef.filePath)}）：` +
+          `adopt 只写链记录、不改动会话文件，链记录会指向这个归档 rollout；它可以作为来源按只读解析，但切回它时原生 resume 找不到这条会话（归档默认不列、resume 也不恢复）——先在 Codex 里取消归档（恢复），之后才能正常继续`,
+      );
+    }
     // 链上接入的是压缩副本时，读得出来不等于写得回去：adopt 只写链记录、不改动会话文件，
     // 但之后的 switch 若需要增量仍会被写入守卫拒绝。与第 623 轮 switch 的来源侧恢复同一披露口径。
     if (isCompressedSessionPath(result.adoptedRef.filePath)) {
@@ -1601,6 +1609,13 @@ async function cmdOpen(
     if (result.compressed) {
       console.error(
         '提示: 这个会话文件是 .jsonl.zst 压缩副本：Watch 按解压流只读解析（轮次与用量来自副本），不会写入它；resume 后原生会重新展开为 .jsonl',
+      );
+    }
+    // 归档会话只进 `archived` 字段的话，文本模式只剩 cd 与 resume 两行，读者会照着一条原生里
+    // 找不到会话的 resume 命令去执行（归档默认不列、resume 也不恢复）——第 669 轮
+    if (result.archived) {
+      console.error(
+        '提示: 这个会话已归档（Codex 的 archived_sessions 目录）：Watch 只按只读来源解析它；要在原生里继续，先在 Codex 里取消归档（恢复）这条会话',
       );
     }
     console.log(escapeControlChars(result.cd ?? ''));
@@ -2380,6 +2395,9 @@ async function cmdPrompt(
         '要换别的会话就用 watch prompt <session-id> 显式指定——这次挑的是哪条，文档头也写着',
     );
   }
+  // 归档 rollout（Codex `archived_sessions/`）：prompt 只是把内容渲染成文档，不依赖原生 resume；
+  // 但文档会被复制给别人看，读者不能以为这条会话在原生里还能直接继续（第 669 轮）
+  if (isArchivedSessionPath(foundRef.filePath)) warnings.push(describeArchivedSession(foundRef));
 
   // 只读一次来源：解析前后各量一次，用来判断正文代表的是哪一刻（见 describeSourceChangedDuringPrompt）
   const sourceSnapshot = await snapshotSourceState(foundRef.filePath);
@@ -2880,6 +2898,10 @@ async function cmdInspect(
   // `.jsonl.zst` 副本：大小 / mtime 是副本本身，parse / 坏行都走解压流；输出必须标出来，
   // 否则 inspect 的「文件」与大小会被读成展开后会话的体积。
   const compressed = isCompressedSessionPath(foundRef.filePath);
+  // 归档 rollout（Codex `archived_sessions/`）：文件确实在那儿，但原生默认不列、resume 也不恢复——
+  // inspect 不标出来时，「路径 + mtime」会被读成一条在原生里还能继续的会话（第 669 轮）
+  const archived = isArchivedSessionPath(foundRef.filePath);
+  if (archived) warnings.push(describeArchivedSession(foundRef));
   const recordedUpdatedAt = sharedDatabase ? isoFromEpochMs(resolved.found.updatedAt) || null : null;
   if (sharedDatabase && recordedUpdatedAt === null) {
     warnings.push(`会话 ${id} 的 OpenCode 更新时间缺失或无效`);
@@ -2996,6 +3018,7 @@ async function cmdInspect(
           modifiedAt,
           storageScope: sharedDatabase ? 'shared-database' : 'session-file',
           ...(compressed ? { compressed: true } : {}),
+          ...(archived ? { archived: true } : {}),
           ...(sharedDatabase ? { recordedUpdatedAt } : {}),
           recordedCwd: foundRef.cwd || null,
           ...(recordedCwdProbe && recordedCwdProbe.state !== 'ok' ? { recordedCwdState: recordedCwdProbe } : {}),
@@ -3019,9 +3042,12 @@ async function cmdInspect(
   for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);
   const fileLine = sizeBytes === null ? escapeControlChars(foundRef.filePath) : `${escapeControlChars(foundRef.filePath)}（${formatBytes(sizeBytes)}${modifiedAt ? `，修改于 ${modifiedAt}` : ''}）`;
   console.log(`会话: ${id}（${adapter.id}）`);
-  console.log(`${sharedDatabase ? '共享数据库文件' : compressed ? '压缩副本' : '文件'}: ${fileLine}`);
+  console.log(`${sharedDatabase ? '共享数据库文件' : compressed ? '压缩副本' : archived ? '归档文件' : '文件'}: ${fileLine}`);
   if (compressed) {
     console.log('（.jsonl.zst 副本；大小与修改时间是压缩副本本身，不是展开后的会话；轮次与坏行按解压流只读解析）');
+  }
+  if (archived) {
+    console.log('（归档会话：Codex 归档目录里的文件；原生默认不列、resume 也不恢复它，Watch 只按只读来源解析）');
   }
   if (sharedDatabase) console.log(`会话更新时间: ${recordedUpdatedAt ?? '不可用'}`);
   if (foundRef.cwd) console.log(`记录的工作目录: ${escapeControlChars(foundRef.cwd)}`);

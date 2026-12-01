@@ -245,6 +245,22 @@ export function isCompressedSessionPath(filePath: string): boolean {
 }
 
 /**
+ * Codex 的归档目录名（`ARCHIVED_SESSIONS_SUBDIR`）：原生归档线程时把 rollout 从
+ * `sessions/YYYY/MM/DD/` 用 rename 挪进这里，**不保留日期层级**。
+ * 放在核心层是因为写入守卫（适配器 / 命令层）与展示都必须用同一份判据。
+ */
+export const ARCHIVED_SESSIONS_DIR_NAME = 'archived_sessions';
+
+/**
+ * 路径是否落在归档目录里（与上游 `rollout_path_is_archived()` 同口径：任一路径段等于
+ * `archived_sessions`）。只看字符串、不 stat：映射记录里的旧路径与用户输入都可能到这里。
+ * 同时认 `\\` 与 `/` 分隔符。
+ */
+export function isArchivedSessionPath(filePath: string): boolean {
+  return filePath.split(/[\\/]+/).includes(ARCHIVED_SESSIONS_DIR_NAME);
+}
+
+/**
  * 链记录 / 参数指向的 `.jsonl.zst` 已不在、同名 `.jsonl` 已重新展开时，给出可读的明文路径。
  *
  * 这是压缩生命周期的另一半：`sessionFilePresence()` 处理「原路径不在、同名 `.zst` 还在」，

@@ -12,7 +12,7 @@ import { verifyWrittenTurns } from '../../core/verify.js';
 import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
 import { codexUserTurnContent } from './media.js';
 import { isCompressedRolloutPath } from './compressed.js';
-import { describePathReadFailureReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
+import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
 import { isLegacyEventMsgRollout, parseCodexSession, parseToolInput } from './parse.js';
 import { codexSessionUsage } from './usage.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
@@ -638,6 +638,18 @@ export async function importTurnsToCodex(
 ): Promise<SessionRef> {
   if (!path.isAbsolute(cwd)) {
     throw new Error(`cwd 必须是绝对路径: ${escapeControlChars(cwd)}`);
+  }
+  // 目标在归档目录里（`<CODEX_HOME>/archived_sessions/`）时同样必须在任何读写之前拒绝：
+  // 归档线程原生默认不列、`codex resume` 也不恢复它，往那里写字面意义上“成功”（文件可写、
+  // round-trip 也过），但用户在原生里根本看不到、也续不上这条会话——等于假装交接完成。
+  if (into?.filePath && isArchivedSessionPath(into.filePath)) {
+    throw new PreflightBlockedError({
+      code: 'target_archived',
+      sessionId: into.sessionId,
+      message:
+        `目标 Codex 会话已归档（${escapeControlChars(into.filePath)}）：归档会话原生默认不列、resume 也不恢复，Watch 只按只读来源解析它；本次未写入任何内容——先在 Codex 里对这个会话执行“取消归档 / 恢复”，让它回到 sessions 日期目录后再重试，或改选其它目标会话`,
+      hint: '未写入任何内容；先在 Codex 里取消归档（恢复）这条会话，再重试，或改选其它目标会话。',
+    });
   }
   // 目标本身是 Codex 压缩副本时必须在任何读写之前拒绝（第 619 轮）。
   // 追加会把明文写在 zstd 帧之后：解压流读到帧尾就停，那些行既不进会话，写后校验也

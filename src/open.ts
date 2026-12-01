@@ -24,6 +24,7 @@ import {
   describeSessionReadFailure,
   describeSessionReadFailureReason,
   expandedCompressedSibling,
+  isArchivedSessionPath,
   isEmptySessionFileReason,
   isCompressedSessionPath,
   isFileSystemErrorCode,
@@ -77,6 +78,12 @@ export type OpenSessionResult = {
    * 结构化的存储形态：脚本不必靠后缀判断，也不会把副本大小 / mtime 当成展开后的会话。
    */
   compressed?: true;
+  /**
+   * `filePath` 指向 Codex 的归档 rollout（`<CODEX_HOME>/archived_sessions/`，第 669 轮）：
+   * 归档会话原生默认不列、`codex resume` 也不恢复，Watch 只按只读来源解析它。
+   * 与 `compressed` 同类，是结构化的存储形态事实；写入任何目标前都要先取消归档。
+   */
+  archived?: true;
   cd?: string;
   resumeCommand?: string;
   command?: string;
@@ -820,6 +827,22 @@ const buildCd = (cwd: string): string => buildCdFor(cwd, IS_WIN);
 const buildCommand = (cd: string, resumeCommand: string): string => buildCommandFor(cd, resumeCommand, IS_WIN);
 
 /**
+ * 目标 / 来源会话落在 Codex 归档目录时的一句话（第 669 轮）。
+ *
+ * 归档是**只读事实**：原生 `archive_thread.rs` 把 rollout rename 进扁平的
+ * `<CODEX_HOME>/archived_sessions/`，`resolve_current()` 默认排除归档、`codex resume`
+ * 也只认活跃目录。所以 Watch 读得出来、也能把内容转出去，但不能把它当作 resume 目标、
+ * 也不能往里写——那会写进一个原生里看不到也续不上的文件。
+ */
+export function describeArchivedSession(ref: SessionRef): string {
+  return (
+    `会话 ${escapeControlChars(ref.sessionId)} 已归档（${escapeControlChars(ref.filePath)}）：` +
+    '归档会话在 Codex 里默认不列、resume 也不恢复它；Watch 按只读来源解析它的内容，不会写入这个文件——' +
+    '要在原生里继续这条会话，先在 Codex 里取消归档（恢复）；若要把它转到别家，用 watch open <id> --to <provider> 新建目标会话'
+  );
+}
+
+/**
  * 恢复目标无法拼进命令时，`open` 三条路径（打开 / 转入 / 预检）共用的拒绝文案。
  *
  * 这些位置都还没有写会话文件或链记录（`--from` 的并入、`open --to` 的写入都在守卫之后），
@@ -944,6 +967,25 @@ export async function openSession(
   }
 
   if (from) {
+    // 目标会话已归档（Codex `archived_sessions/`）：归档会话原生不列、resume 也不恢复它，
+    // 往里写入在原生里看不到。与压缩副本同一位置（解析来源之前）拒绝，适配器层还有同一道守卫。
+    if (isArchivedSessionPath(target.found.ref.filePath)) {
+      return {
+        ok: false,
+        error:
+          `目标会话 ${escapeControlChars(targetId)}（${target.adapter.displayName}）已归档（${escapeControlChars(target.found.ref.filePath)}）：` +
+          `归档会话在原生里默认不列、resume 也不恢复它，Watch 不能把 --from 的内容写进去；本次未写入任何内容——` +
+          `先在 ${target.adapter.displayName} 里取消归档（恢复）这个会话再重试，或改用 watch open <来源会话 id> --to ${target.adapter.id} 另建目标会话`,
+        blocked: {
+          code: 'target_archived',
+          sessionId: target.found.ref.sessionId,
+          hint:
+            `未写入任何内容；先在 ${target.adapter.displayName} 里取消归档（恢复）这个会话再重试，` +
+            `或改用 watch open <来源会话 id> --to ${target.adapter.id} 另建目标会话。`,
+        },
+        ...(warnings.length || lookup.length ? { warnings: [...warnings, ...lookup] } : {}),
+      };
+    }
     // 目标会话文件本身就是压缩副本（不是「原 .jsonl 不在、只剩 .zst」那一档）：只能只读解析。
     // 在解析来源之前拒绝，别让一次注定失败的写入先读一遍来源、最后才说目标不能写；
     // 适配器层还有一道同样的守卫（switch / 复用目标等其它写入路径共用）。
@@ -1462,12 +1504,15 @@ export async function openSession(
   const cd = buildCd(target.found.ref.cwd);
   const resumeCommand = target.adapter.resumeCommand(target.found.ref);
   warnings.push(...commandControlWarnings(cd, resumeCommand));
+  const archived = isArchivedSessionPath(target.found.ref.filePath);
+  if (archived) warnings.push(describeArchivedSession(target.found.ref));
   return {
     ok: true,
     provider: target.adapter.id,
     cwd: target.found.ref.cwd,
     sessionId: target.found.ref.sessionId,
     filePath: target.found.ref.filePath,
+    ...(archived ? { archived: true as const } : {}),
     ...(isCompressedSessionPath(target.found.ref.filePath) ? { compressed: true as const } : {}),
     cd,
     resumeCommand,
@@ -2272,12 +2317,17 @@ export async function openInProvider(
     const resumeCommand = target.resumeCommand(sourceRef);
     const cd = buildCd(cwd);
     diagnostics.push(...commandControlWarnings(cd, resumeCommand));
+    // 归档来源也是只读事实：这条快路径给的 resume 命令在原生里找不到归档会话（归档不列、
+    // resume 不恢复），不说的话用户会照着一条必然失败的命令去执行。
+    const resumeArchived = isArchivedSessionPath(sourceRef.filePath);
+    if (resumeArchived) diagnostics.push(describeArchivedSession(sourceRef));
     return {
       ok: true,
       provider: providerId,
       cwd,
       sessionId: sourceRef.sessionId,
       filePath: sourceRef.filePath,
+      ...(resumeArchived ? { archived: true as const } : {}),
       ...(isCompressedSessionPath(sourceRef.filePath) ? { compressed: true as const } : {}),
       cd,
       resumeCommand,
@@ -2561,6 +2611,23 @@ export async function checkOpenInProvider(
     };
   }
   if (plan.turns.length === 0) return base; // 无需写入（直接打开既有会话）
+  // 目标落在归档目录（Codex `archived_sessions/`）且有内容要写：执行时适配器与 --from 都会
+  // 在读写前拒绝（`target_archived`），预检不能先说可写。零增量不需要写入，所以放在
+  // turns === 0 之后；「先取消归档再重试」那条路仍可走。
+  if (plannedRef && isArchivedSessionPath(plannedRef.filePath)) {
+    return {
+      ...base,
+      writable: false,
+      blocked: {
+        code: 'target_archived',
+        sessionId: plannedRef.sessionId,
+        hint: '先在原生里取消归档（恢复）该会话再重试，或改选其它目标会话；本次未写入任何内容。',
+      },
+      error:
+        `目标会话 ${escapeControlChars(plannedRef.sessionId)}（${target.displayName}）已归档（${escapeControlChars(plannedRef.filePath)}）：` +
+        `归档会话在原生里默认不列、resume 也不恢复它，Watch 不能写入`,
+    };
+  }
   // 目标文件本身是压缩副本（.jsonl.zst）且有内容要写：执行时适配器会在读写前拒绝（第 619 轮），
   // 预检不能先说可写。零增量不需要写入，所以放在 turns === 0 之后；「先展开再重试」那条路仍可走。
   if (plannedRef && isCompressedSessionPath(plannedRef.filePath)) {

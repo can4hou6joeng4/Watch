@@ -12,7 +12,7 @@ import { escapeControlChars } from './display.js';
 import { describeBadLinesScanFailure, describeZeroTurnReason, lineageFromHistory, scanUnparsableJsonLines, unparsableLinesField, zeroTurnResumeClaim, type BadLinesScan, type LineageGraph, type UnparsableLines } from './jsonl.js';
 import { usageBadLinesDetail, usageContentBadLinesDetail, usageContentFileProblem, usageSidecarProblem } from './usage-integrity.js';
 import { cwdAliasHint, splitElsewhereByDirectory } from './cwd.js';
-import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, emptySessionFileReasonFromStat, expandedCompressedSibling, isEmptySessionFileReason, isCompressedSessionPath, isMissingPathError, probeSessionReadable, sessionFilePresence, type CompressedCopyNote } from './read-text.js';
+import { compressedCopy, compressedRetryAdvice, describePathReadFailureReason, describeReadFailureOrSelf, emptySessionFileReasonFromStat, expandedCompressedSibling, isArchivedSessionPath, isEmptySessionFileReason, isCompressedSessionPath, isMissingPathError, probeSessionReadable, sessionFilePresence, type CompressedCopyNote } from './read-text.js';
 import { noSessionHint, unknownProviderMessage } from '../providers/registry.js';
 import { collectUnattributable, unattributableNoPickMessage, unattributablePickWarning } from './session-coverage.js';
 import { sessionIdCommandProblem } from './shell-quote.js';
@@ -2652,6 +2652,14 @@ export async function handoff(
   // 来源侧没有守卫（目标侧才是 TOCTOU 保护的对象）：快照取在 parse 之前，
   // 写完之后再比一次，期间被追加的那一段要披露，不能被讲成「整条会话都交接了」
   let srcSnapshot = await snapshotSourceState(sourceTip.ref.filePath);
+  // 链记录指向归档 rollout（Codex `archived_sessions/`）：内容可以读、可以转出去，但这句必须说清，
+  // 否则用户会把“链尾还能交接”误认为“原生里还能继续它”（归档默认不列、resume 也不恢复），第 669 轮
+  if (isArchivedSessionPath(sourceTip.ref.filePath)) {
+    warnings.push(
+      `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）已归档（${escapeControlChars(sourceTip.ref.filePath)}）：` +
+        `本次按只读来源解析并把增量写入目标会话，不会改动归档文件；要在原生里继续这条来源，先在 Codex 里取消归档（恢复）它`,
+    );
+  }
   let turns: UnifiedTurn[];
   try {
     turns = await source.parse(sourceTip.ref);
