@@ -1,5 +1,6 @@
 import { stat } from 'node:fs/promises';
-import type { Store } from './store.js';
+import { resolve as pathResolve } from 'node:path';
+import type { SearchHit, Store } from './store.js';
 import { describeStoreErrorReason } from './store.js';
 import type { UnifiedTurn } from './types.js';
 import type { ProviderAdapter } from '../providers/adapter.js';
@@ -320,4 +321,89 @@ export async function reindexCwd(
     }
   }
   return n;
+}
+
+/** 索引里「来自另一个共享库」的命中：记录路径是旧库，当前库按 id 反查不到。 */
+export type OtherContainerHit = {
+  provider: string;
+  displayName: string;
+  sessionId: string;
+  recordedPath: string;
+  currentPath: string;
+};
+
+/** 命中标记的键：同一会话可能有多条片段命中，必须逐条认得出是同一个会话。 */
+export function otherContainerHitKey(provider: string, sessionId: string): string {
+  return `${provider}\u0000${sessionId}`;
+}
+
+/**
+ * 标出索引里来自**另一个共享库**的命中（第 656 轮）。
+ *
+ * `reindexCwd()` 从第 654 轮起对共享容器分两档：属于当前容器的行按 `findById` 反查，
+ * null 才清；不属于当前容器的行（两次 search 之间换过 `WATCH_OPENCODE_DB` / 数据目录）
+ * 按库文件存在性保留——旧库还在、内容仍可读，删掉会让命中静默变少。但这些行现在
+ * **打不开**：`watch open` / `watch prompt` 只在当前容器里按 id 反查，命中片段看起来
+ * 完全可用，用户会以为 id 抄错或会话被删。r655 已让打开类入口说「不是当前使用的库」，
+ * 搜索这里是最后一个沉默的入口。
+ *
+ * 判定：记录路径与当前库路径相同 → 当前库，不标；不同 → 先按 id 反查当前库，找到说明
+ * 只是路径字符串变了（改名 / 软链），不标；返回 null 才标。反查抛错（库被锁 / 坏掉）时
+ * 无法确认，不标也不删——与 r654 / r655 同一口径，不能把「没查成」讲成「在另一个库」。
+ */
+export async function classifyOtherContainerHits(
+  hits: SearchHit[],
+  adapters: ProviderAdapter[],
+): Promise<{ marked: Map<string, OtherContainerHit>; warnings: string[] }> {
+  const marked = new Map<string, OtherContainerHit>();
+  const warnings: string[] = [];
+  const byProvider = new Map<string, SearchHit[]>();
+  for (const h of hits) {
+    const list = byProvider.get(h.provider);
+    if (list) list.push(h);
+    else byProvider.set(h.provider, [h]);
+  }
+  for (const adapter of adapters) {
+    if (!adapter.sharedSessionFile || !adapter.findById || !adapter.sharedContainerPath) continue;
+    const providerHits = byProvider.get(adapter.id);
+    if (!providerHits?.length) continue;
+    let currentPath: string;
+    try {
+      currentPath = adapter.sharedContainerPath();
+    } catch {
+      // 当前库路径都解析不出来时无法判断谁在另一个库：不标，别把没查成讲成另一个库
+      continue;
+    }
+    const seen = new Set<string>();
+    const paths = new Map<string, number>();
+    for (const h of providerHits) {
+      if (seen.has(h.sessionId)) continue;
+      seen.add(h.sessionId);
+      if (pathResolve(h.filePath) === pathResolve(currentPath)) continue;
+      try {
+        if (await adapter.findById(h.sessionId)) continue; // 路径变了但会话在当前库里（改名 / 软链）
+      } catch {
+        continue; // 反查没查成：无法确认
+      }
+      marked.set(otherContainerHitKey(h.provider, h.sessionId), {
+        provider: adapter.id,
+        displayName: adapter.displayName,
+        sessionId: h.sessionId,
+        recordedPath: h.filePath,
+        currentPath,
+      });
+      paths.set(h.filePath, (paths.get(h.filePath) ?? 0) + 1);
+    }
+    if (!paths.size) continue;
+    const sorted = [...paths.entries()].sort((a, b) => b[1] - a[1]);
+    const samples = sorted.slice(0, 2).map(([p]) => escapeControlChars(p));
+    const more = sorted.length > 2 ? `，另有 ${sorted.length - 2} 个库` : '';
+    const count = sorted.reduce((n, [, c]) => n + c, 0);
+    warnings.push(
+      `搜索命中里有 ${count} 条会话来自另一个 ${adapter.displayName} 库（记录的是 ${samples.join('、')}${more}，当前使用的是 ${escapeControlChars(currentPath)}）：` +
+        `这些会话在当前库里按 id 反查不到，watch open / watch prompt 打不开它们——要读这些命中，先把 ${adapter.displayName} 的库指回记录的那个路径` +
+        `${adapter.id === 'opencode' ? '（WATCH_OPENCODE_DB，或恢复原来的数据目录）' : ''}再重试`,
+    );
+  }
+  return { marked, warnings };
 }

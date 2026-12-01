@@ -7,7 +7,7 @@ import type { Chain, SearchElsewhere } from './core/store.js';
 import { aliasChainGroupWarning, chainNamesOf, chainsElsewhereOf, newChainName, splitChainsElsewhere } from './core/chain-alias.js';
 import { describeFindings } from './core/findings.js';
 import { adoptedParseFailureWarning, adoptedSessionReadProblemWarning, adoptIntoChain, blockedHint, chainStatus, chainUsage, collectTips, createChainSession, currentChainShiftNote, describeCreatedSessionWithoutCommand, describeSourceChangedDuringPrompt, emptyChainBindHint, handoff, HandoffBlockedError, HandoffEmptySourceError, HandoffSourceReadError, notCurrentChainWarning, pickLatestTip, probeSharedContainerSession, rebindHint, snapshotSourceState, sourceChangeSince, sourceDriftFields, storeUnavailableWarning } from './core/handoff.js';
-import { reindexCwd, type SearchCoverage } from './core/search.js';
+import { classifyOtherContainerHits, otherContainerHitKey, reindexCwd, type SearchCoverage } from './core/search.js';
 import type { SessionRef } from './core/types.js';
 import type { TokenUsage } from './core/types.js';
 import {
@@ -4391,6 +4391,11 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
     // 索引里可能有 `--include-compressed` 建进来的 `.jsonl.zst` 副本（之后的默认搜索也会命中）：
     // 命中必须标出来，否则用户会以为片段来自普通 `.jsonl`，去文件里找不到这段话。
     const compressedHits = hits.filter((h) => isCompressedSessionPath(h.filePath));
+    // 换过 WATCH_OPENCODE_DB / 数据目录后，旧库的索引行会被保留（第 654 轮）：它们照样命中，
+    // 但当前库按 id 反查不到，open / prompt 打不开（第 655 轮）。命中片段看起来完全可用，
+    // 不标出来用户会以为 id 抄错。逐条标记，并在 warnings 里点名两个库与恢复办法。
+    const otherContainer = await classifyOtherContainerHits(hits, listAdapters());
+    for (const warning of otherContainer.warnings) warnings.push(warning);
     // 零命中时先把「本目录之外的命中」查出来：它决定下一步给什么，也决定要不要再问 cwdAliasHint。
     // 同一个目录的另一种写法（软链、/var 与 /private/var 这类前缀）在索引里是另一个 cwd 字符串，
     // `searchElsewhere()` 会把它一起返回——那不能说成「其它目录」，而索引行自己的 cwd 就是可直接照抄的
@@ -4476,10 +4481,18 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
         cwd,
         // 零命中 + ok:true 分不清「这个目录没有匹配」与「--cwd 不可用」：与 status / sessions / recent / usage 同字段
         ...cwdStateField(cwdProbe),
-        // 命中可能是压缩副本（之后不带 --include-compressed 也会命中）：结构化字段与文本标记同源
-        hits: compressedHits.length
-          ? hits.map((h) => (isCompressedSessionPath(h.filePath) ? { ...h, compressed: true as const } : h))
-          : hits,
+        // 命中可能是压缩副本（之后不带 --include-compressed 也会命中）：结构化字段与文本标记同源；
+        // 来自另一个共享库的命中同样带标记（r656），脚本不用解析中文
+        hits:
+          compressedHits.length || otherContainer.marked.size
+            ? hits.map((h) => ({
+                ...h,
+                ...(isCompressedSessionPath(h.filePath) ? { compressed: true as const } : {}),
+                ...(otherContainer.marked.has(otherContainerHitKey(h.provider, h.sessionId))
+                  ? { otherContainer: true as const }
+                  : {}),
+              }))
+            : hits,
         ...(Object.keys(coverageJson).length ? { coverage: coverageJson } : {}),
         ...(truncated ? { truncated: true } : {}),
         ...(perSessionCapped ? { perSessionCapped: true } : {}),
@@ -4520,7 +4533,11 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
       return;
     }
     for (const h of hits) {
-      console.log(`${h.provider}  ${escapeControlChars(h.sessionId)}${isCompressedSessionPath(h.filePath) ? '  [压缩副本]' : ''}`);
+      const other = otherContainer.marked.get(otherContainerHitKey(h.provider, h.sessionId));
+      console.log(
+        `${h.provider}  ${escapeControlChars(h.sessionId)}${isCompressedSessionPath(h.filePath) ? '  [压缩副本]' : ''}` +
+          `${other ? `  [另一个 ${escapeControlChars(other.displayName)} 库]` : ''}`,
+      );
       console.log(`  ${escapeControlChars(h.snippet.replace(/\s+/g, ' '))}`);
     }
     if (compressedHits.length) {
