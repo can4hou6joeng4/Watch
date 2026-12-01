@@ -212,9 +212,22 @@ export function historyExpandedNote(data: {
  *
  * 表示该条切换记录的目标路径本身是 `.jsonl.zst`；原生重新展开不会回写旧记录，
  * 所以它描述记录形态，不代表文件此刻仍是副本。只认严格 `true`，坏形状不标。
+ * 第 668 轮起同一条记录也可带 `expanded: true`（副本已被原生重新展开），两者不互斥：
+ * `compressed` 说「记录当时写的是什么」，`expanded` 说「现在实际是什么」；行内两者并列显示，
+ * 不把其中一个当成另一个的否定。
  */
 export function historyEntryCompressed(entry: unknown): boolean {
   return typeof entry === 'object' && entry !== null && (entry as { compressed?: unknown }).compressed === true;
+}
+
+/**
+ * 接力记录行的「已展开」标记（`status --json` 的 `history[].expanded`）。
+ *
+ * 记录里写的 `.jsonl.zst` 已不在、同名明文已回来：这条记录对应的会话现在按明文可读可写，
+ * 下一次 switch 会把记录改指过去。只认严格 `true`；`expandedPath` 不参与判定（旧 CLI 只给布尔）。
+ */
+export function historyEntryExpanded(entry: unknown): boolean {
+  return typeof entry === 'object' && entry !== null && (entry as { expanded?: unknown }).expanded === true;
 }
 
 export type LineageSummary = { nodes: number; edges: number };
