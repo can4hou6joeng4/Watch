@@ -267,7 +267,83 @@ export function parseCodexConfig(raw: string): { provider: string; config: TomlT
   return { provider: provider ?? DEFAULT_PROVIDER, config };
 }
 
-/** 按 session id 定位 rollout 文件（sessions/YYYY/MM/DD/rollout-*-<id>.jsonl），找不到返回 null。
+/** rollout 文件名解析结果（对齐上游 `RolloutFileName::parse`）。
+ * 普通文件只有一个 id，threadId 与 rolloutId 相同；`thread/revert` 之后文件名变成
+ * `rollout-<ts>-<thread_id>_<rollout_id>.jsonl`，**第一个 UUID 是稳定的 thread id**
+ * （原生 resume 与 SQLite `threads.id` 都用它），第二个才是这次 revert 的 rollout id。 */
+export interface RolloutFileNameParts {
+  threadId: string;
+  rolloutId: string;
+  /** 文件名里的 `YYYY-MM-DDThh-mm-ss`（UTC），原生按它给同 thread 的多份 rollout 排序 */
+  timestamp: string;
+}
+
+const ROLLOUT_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/;
+
+const rolloutUuidSegment = (segment: string): boolean =>
+  segment.length === 36 && (segment.match(/-/g) ?? []).length === 4;
+
+/** 解析 rollout 文件名；`.jsonl` 与 `.jsonl.zst` 同一规则。无法解析（不是 rollout 命名、
+ * 时间戳段异常、id 段不是 36 位 UUID 形状）返回 null。 */
+export function parseRolloutFileName(filePath: string): RolloutFileNameParts | null {
+  const base = path.basename(filePath);
+  const stem = base.endsWith('.jsonl.zst')
+    ? base.slice(0, -'.jsonl.zst'.length)
+    : base.endsWith('.jsonl')
+      ? base.slice(0, -'.jsonl'.length)
+      : null;
+  if (stem === null || !stem.startsWith('rollout-')) return null;
+  const rest = stem.slice('rollout-'.length);
+  // 19 位时间戳 + '-' + 至少一个 36 位 UUID
+  if (rest.length < 56) return null;
+  const timestamp = rest.slice(0, 19);
+  if (rest[19] !== '-' || !ROLLOUT_TIMESTAMP.test(timestamp)) return null;
+  const segments = rest.slice(20).split('_');
+  if (segments.length > 2) return null;
+  const [threadId, rolloutId = threadId] = segments;
+  if (!rolloutUuidSegment(threadId) || !rolloutUuidSegment(rolloutId)) return null;
+  return { threadId, rolloutId, timestamp };
+}
+
+/** 原生 `find_thread_path_by_id_from_filenames` 的取舍顺序：先比文件名时间戳，再比 rollout id。 */
+function laterRollout(a: RolloutFileNameParts, b: RolloutFileNameParts): boolean {
+  if (a.timestamp !== b.timestamp) return a.timestamp > b.timestamp;
+  return a.rolloutId.toLowerCase() > b.rolloutId.toLowerCase();
+}
+
+/** 从候选路径里挑出属于 threadId、原生 resume 会选中的那一份（最新的 rollout）。 */
+export function newestRolloutForThread(paths: Iterable<string>, threadId: string): string | null {
+  let bestPath: string | null = null;
+  let best: RolloutFileNameParts | null = null;
+  for (const p of paths) {
+    const parts = parseRolloutFileName(p);
+    if (!parts || parts.threadId !== threadId) continue;
+    if (best === null || laterRollout(parts, best)) {
+      best = parts;
+      bestPath = p;
+    }
+  }
+  return bestPath;
+}
+
+/** 列表侧去重：同一 thread 可能因 revert 留下多份 rollout，只保留原生 resume 会选中的那一份，
+ * 否则同一个会话会在 `sessions` / `recent` 里出现多次、各自带着不同的截断历史。 */
+export function preferredRolloutByThread(paths: Iterable<string>): Map<string, string> {
+  const best = new Map<string, { path: string; parts: RolloutFileNameParts }>();
+  for (const p of paths) {
+    const parts = parseRolloutFileName(p);
+    if (!parts) continue;
+    const current = best.get(parts.threadId);
+    if (!current || laterRollout(parts, current.parts)) {
+      best.set(parts.threadId, { path: p, parts });
+    }
+  }
+  return new Map([...best].map(([threadId, entry]) => [threadId, entry.path]));
+}
+
+/** 按 session id（thread id）定位 rollout 文件，找不到返回 null。
+ * 命中按原生规则解析文件名，所以 `thread/revert` 之后的双 id 文件名也能找到；
+ * 同一 thread 有多份时取最新的一份。
  * `errors` 传出去后，调用方能区分「确实没有这个会话」与「有位置读不出来、无法确认」。
  * `compressed` 传出去后，调用方能区分「确实没有」与「只有 `.jsonl.zst` 压缩副本」：
  * 后者是 Codex 压缩过的真实会话，Watch 本版读不出内容，不能讲成「不存在」。 */
@@ -277,24 +353,27 @@ export async function findRolloutBySessionId(
   errors?: string[],
   compressed?: string[],
 ): Promise<string | null> {
-  const suffix = `-${sessionId}.jsonl`;
   const files = await newestJsonlPaths(sessionsDir, Number.MAX_SAFE_INTEGER, errors, compressed);
-  return files.find((f) => f.endsWith(suffix)) ?? null;
+  return newestRolloutForThread(files, sessionId);
 }
 
-/** 验证文件名能被 codex 的 parse_timestamp_uuid_from_filename 解析（对齐 validate_rollout_filename） */
+/** 验证文件名能被 codex 的 parse_timestamp_uuid_from_filename 解析（对齐 validate_rollout_filename）。
+ * 单 id 与 `thread/revert` 的双 id 形状都合法；少一段 / 多一段 / id 段不是 UUID 形状仍拒绝。 */
 export function validateRolloutFilename(filePath: string): void {
-  const stem = path.basename(filePath, '.jsonl');
+  const base = path.basename(filePath);
+  const stem = base.endsWith('.jsonl.zst')
+    ? base.slice(0, -'.jsonl.zst'.length)
+    : base.endsWith('.jsonl')
+      ? base.slice(0, -'.jsonl'.length)
+      : base;
   const rest = stem.startsWith('rollout-') ? stem.slice('rollout-'.length) : null;
-  if (rest === null || rest.length < 37) {
+  if (rest === null || rest.length < 56) {
     throw new Error(`rollout 文件名缺少前缀或过短: ${escapeControlChars(stem)}`);
   }
-  const uuidPart = rest.slice(rest.length - 37);
-  if (!uuidPart.startsWith('-')) {
-    throw new Error(`rollout 文件名 UUID 段格式异常: ${escapeControlChars(stem)}`);
+  if (rest[19] !== '-' || !ROLLOUT_TIMESTAMP.test(rest.slice(0, 19))) {
+    throw new Error(`rollout 文件名时间戳段格式异常: ${escapeControlChars(stem)}`);
   }
-  const uuid = uuidPart.slice(1);
-  if (uuid.length !== 36 || (uuid.match(/-/g) ?? []).length !== 4) {
+  if (parseRolloutFileName(filePath) === null) {
     throw new Error(`rollout 文件名 UUID 段不合法: ${escapeControlChars(stem)}`);
   }
 }

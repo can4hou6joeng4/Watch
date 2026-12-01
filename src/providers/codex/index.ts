@@ -14,7 +14,6 @@ import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError } from '../../core/read-text.js';
 import {
   CodexCompressedReadError,
-  COMPRESSED_ROLLOUT_SUFFIX,
   compressedRolloutSupport,
   isCompressedRolloutPath,
   iterateRolloutLines,
@@ -35,9 +34,11 @@ import {
   codexDir,
   findRolloutBySessionId,
   importTurnsToCodex,
+  newestRolloutForThread,
   parseCodexConfig,
+  parseRolloutFileName,
+  preferredRolloutByThread,
   readModelProvider,
-  validateRolloutFilename,
 } from './build.js';
 import { codexLineToProcessEvents } from './events.js';
 
@@ -146,18 +147,10 @@ async function collectRecentRolloutFiles(
 }
 
 function sessionIdFromRolloutPath(filePath: string): string | null {
-  // `.jsonl.zst` 与 `.jsonl` 同一条命名规则，只是多一层后缀：先剥掉 .zst 再交给
-  // 写路径共用的校验器，避免把压缩副本的 id 截成「uuid 前半 + .jsonl.zst」。
-  const plain = isCompressedRolloutPath(filePath)
-    ? filePath.slice(0, -COMPRESSED_ROLLOUT_SUFFIX.length + '.jsonl'.length)
-    : filePath;
-  try {
-    validateRolloutFilename(plain);
-  } catch {
-    return null;
-  }
-  const stem = path.basename(plain, '.jsonl');
-  return stem.slice(-36);
+  // `thread/revert` 之后文件名是 `rollout-<ts>-<thread_id>_<rollout_id>.jsonl`：
+  // 原生 resume 与 SQLite `threads.id` 用的都是第一个 UUID（thread id），不是最后一个。
+  // 解析规则与写路径共用 `parseRolloutFileName`（对齐上游 `RolloutFileName::parse`）。
+  return parseRolloutFileName(filePath)?.threadId ?? null;
 }
 
 /** 读 filePath 首个换行前的整行；首行可能超过 4KB（base_instructions 等长字段），不能截断固定字节。
@@ -233,10 +226,14 @@ export async function findLatestCodexRollout(
   const unreadCwd: string[] = [];
   const files = await collectRecentRolloutFiles(root, walkErrors);
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // 同一 thread 因 revert 可能留下多份 rollout（双 id 文件名）：只按原生 resume 会选中的
+  // 那一份参与判断，否则新旧副本会被当成两个会话，各自带着被截断的历史。
+  const preferred = preferredRolloutByThread(files.map((f) => f.filePath));
   let found: { ref: SessionRef; updatedAt: number } | null = null;
   for (const f of files) {
     const sessionId = sessionIdFromRolloutPath(f.filePath);
     if (!sessionId) continue;
+    if (preferred.get(sessionId) !== f.filePath) continue;
     const { cwd: metaCwd, error: cwdError, code } = await rolloutCwdDetail(f.filePath);
     if (!metaCwd) {
       // 读不出来（EACCES 等）时它可能是本 cwd 的会话，不能当成「不属于这里」直接跳过；
@@ -314,10 +311,13 @@ export async function listCodexRollouts(
     }
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // revert 过的 thread 会同时留下多份 rollout：会话 id 相同，只列原生 resume 会选中的最新一份。
+  const preferred = preferredRolloutByThread(files.map((f) => f.filePath));
   const items: { ref: SessionRef; updatedAt: number; compressed?: true }[] = [];
   for (const f of files) {
     const sessionId = sessionIdFromRolloutPath(f.filePath);
     if (!sessionId) continue;
+    if (preferred.get(sessionId) !== f.filePath) continue;
     const compressed = isCompressedRolloutPath(f.filePath);
     const { cwd: metaCwd, error: cwdError, code, emptyFile } = await rolloutCwdDetail(f.filePath);
     if (!metaCwd) {
@@ -555,7 +555,9 @@ export async function findCodexSessionById(
   if (!filePath) {
     // 只有压缩副本时这个会话真实存在（名字里的 id 完全匹配），只是本版读不出内容：
     // 讲成「没有」会把用户引去核对 id 或以为 Codex 没装
-    const compressedMatch = compressed.find((f) => f.endsWith(`-${sessionId}.jsonl.zst`));
+    // 双 id 文件名同样按解析出的 thread id 匹配（`thread/revert` 后只剩压缩副本时也要找得到）；
+    // 同一 thread 有多份时取最新的一份，与明文反查同一顺序。
+    const compressedMatch = newestRolloutForThread(compressed, sessionId);
     if (compressedMatch) {
       // 0 字节副本是「文件在、内容已丢」：不能再说「继续该会话会重新展开」——展开也拿不回内容
       let info: Awaited<ReturnType<typeof lstat>> | null = null;
@@ -647,12 +649,12 @@ async function findArchivedRolloutById(
       `在归档目录 ${escapeControlChars(dir)} 里查会话 ${escapeControlChars(sessionId)} 时读不出来（${describePathReadFailureReason(error)}），无法确认它是否已归档`,
     );
   }
-  const plain = `-${sessionId}.jsonl`;
-  const compressedName = `-${sessionId}.jsonl.zst`;
-  const plainName = entries.find((entry) => entry.startsWith('rollout-') && entry.endsWith(plain));
-  const compressedNameHit = entries.find((entry) => entry.startsWith('rollout-') && entry.endsWith(compressedName));
+  // 归档目录是扁平的：`thread/revert` 的双 id 文件名同样按解析出的 thread id 匹配，
+  // 同一 thread 有多份 rollout 时按原生顺序（文件名时间戳、rollout id）取最新。
   // 普通副本优先（与原生 should_skip_compressed_sibling 同口径）；名字命中后仍需 lstat
   // 确认是普通文件——目录 / 符号链接不能当成归档会话读，也不能静默返回 null。
+  const plainName = newestRolloutForThread(entries.filter((entry) => entry.endsWith('.jsonl')), sessionId);
+  const compressedNameHit = newestRolloutForThread(entries.filter((entry) => entry.endsWith('.jsonl.zst')), sessionId);
   const pick: { filePath: string; compressed: boolean } | null = plainName
     ? { filePath: path.join(dir, plainName), compressed: false }
     : compressedNameHit
