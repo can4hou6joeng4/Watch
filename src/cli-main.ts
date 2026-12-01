@@ -21,7 +21,7 @@ import { inspectManifestFilesOnDisk } from './core/manifest-disk.js';
 import { collectWorkManifest, isEmptyWorkManifest } from './core/work-manifest.js';
 import { handleFatal } from './core/fatal.js';
 import { getAdapter, listAdapters, listProviders, noSessionHint, unknownProviderMessage } from './providers/registry.js';
-import { checkOpenInProvider, indexedCwdHint, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
+import { checkOpenInProvider, indexedCwdHint, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, peekIndexedCwdHint, resolveById } from './open.js';
 import type { LookupMiss } from './open.js';
 import { PreflightBlockedError, SessionLookupFailureError } from './providers/adapter.js';
 import { sessionIdCommandProblem } from './core/shell-quote.js';
@@ -2263,13 +2263,22 @@ async function autoPickPromptSession(
     // `--cwd`（或当前目录）可能只是同一个目录的另一种写法：只留「先开一次会话」
     // 会把人引去开新会话，而原来的会话一直躺在另一个写法下面
     const alias = await cwdAliasHint(cwd, undefined, unreadable);
+    // 第 665 轮：换过配置目录时「没找到」多半是没扫到这里。prompt 承诺只读，
+    // 用 peek 查索引、不建库；有线索时不再给「先新开一次会话」这种会让人白开一条的兜底建议
+    const indexed = await peekIndexedCwdHint(
+      process.env.WATCH_DB ?? defaultDbPath(),
+      cwd,
+      provider ? { providerId: provider } : {},
+    );
     const scope = provider ? `（provider=${provider}）` : '';
     return {
       message:
         prefix +
         `没有在 ${escapeControlChars(cwd)} 找到可读取的原生会话${scope}` +
         (alias ? `；${alias}` : '') +
-        '；若确实是新目录，请先在该目录下开一次会话，或用 watch prompt <session-id> 显式指定',
+        (indexed
+          ? `；${indexed}；也可用 watch prompt <session-id> 显式指定会话 id`
+          : '；若确实是新目录，请先在该目录下开一次会话，或用 watch prompt <session-id> 显式指定'),
     };
   }
 

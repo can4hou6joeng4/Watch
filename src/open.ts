@@ -3,7 +3,7 @@ import { resolve as pathResolve } from 'node:path';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
 import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeSharedContainerSession, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
 import { contentLossField, contentLossOf, contextDisclosuresField, sourceContextDisclosuresOnly, type ContextDisclosures, type ContextDisclosuresField, emptySessionsField, sourceEmptySessionOnly, type EmptySessions, type EmptySessionsField, sourceUnfinishedField, type SourceUnfinished, type SourceUnfinishedField, targetUnfinishedField, type TargetUnfinished, type TargetUnfinishedField, countAttachmentLoss, countBashControlLoss, countTextEventLoss, countToolFailureLoss, type ContentLoss, type ContentLossField, describeAttachmentLoss, describeBashControlLoss, describeTextEventLoss, describeToolFailureLoss, describeDanglingToolCalls, describeUnansweredTail, describeResumeTargetUnfinished, dedupeCallEvents, findContextDisclosure, countPairedTurnsMissingEvents } from './core/rich.js';
-import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure, type IndexedSessionRecord } from './core/store.js';
+import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure, peekIndexedSessionsUnderCwd, type IndexedSessionRecord } from './core/store.js';
 import { clipCodePoints } from './core/display.js';
 import { IS_WIN, normalizePath, stripDevicePrefix } from './core/platform.js';
 import { trimUserKey } from './core/cli-input.js';
@@ -667,13 +667,7 @@ export async function indexedCwdHint(
   if (!mapping) return null;
   const limit = 20;
   const providerId = options.providerId;
-  const spellings = [cwd];
-  try {
-    const real = await realpath(cwd);
-    if (normalizePath(real) !== normalizePath(cwd)) spellings.push(real);
-  } catch {
-    // 路径本身不可用：cwdProblem() 已经说过；索引补句只按原字符串查
-  }
+  const spellings = await cwdSpellings(cwd);
   const seenCwd = new Set<string>();
   const rows: IndexedSessionRecord[] = [];
   try {
@@ -687,6 +681,19 @@ export async function indexedCwdHint(
     // 索引读不出来不改变「零结果」这个结论，正文已有的库提示足够
     return null;
   }
+  return indexedCwdRecordsHint(rows, limit);
+}
+
+/**
+ * 列表侧补句的渲染部分（第 662 轮；第 665 轮抽出，供只读 peek 复用）。
+ *
+ * 只报索引里记着什么、文件现在还在不在；不把缓存讲成原生存储的当前结论。
+ * 文件已不在 / 只记着压缩副本 / 不认识的 provider 都不计入。
+ */
+export async function indexedCwdRecordsHint(
+  rows: readonly IndexedSessionRecord[],
+  limit = 20,
+): Promise<string | null> {
   const seenSession = new Set<string>();
   const presentByProvider = new Map<string, IndexedSessionRecord>();
   let presentCount = 0;
@@ -719,6 +726,46 @@ export async function indexedCwdHint(
     `本地搜索索引里记着这个目录的 ${presentCount} 条会话（${labels.join('、')}；${capNote}文件仍在，如 ${escapeControlChars(example)}），` +
     `但这次没有列出它们；${envNote}；索引可能已过期，重跑 watch search 可刷新`
   );
+}
+
+/**
+ * 按目录查索引时的两种写法：原字符串与 realpath 结果（去重后）。
+ * 路径本身不可用时只保留原字符串——cwdProblem() 已经说过，这里不重复判断。
+ */
+async function cwdSpellings(cwd: string): Promise<string[]> {
+  const spellings = [cwd];
+  try {
+    const real = await realpath(cwd);
+    if (normalizePath(real) !== normalizePath(cwd)) spellings.push(real);
+  } catch {
+    // 路径本身不可用：cwdProblem() 已经说过；索引补句只按原字符串查
+  }
+  return spellings;
+}
+
+/**
+ * 只读版列表侧补句（第 665 轮）：`watch prompt` 自动挑选失败时调用。
+ *
+ * `prompt` 承诺只读（不建本地库、不跑迁移），所以走 `peekIndexedSessionsUnderCwd()`
+ * 而不是 `Store`。库不存在 / 读不出来 / 不是 Watch 的库时不补句——照旧回答
+ * 「没找到会话」，不把缓存讲成原生存储的当前结论。
+ */
+export async function peekIndexedCwdHint(
+  dbPath: string,
+  cwd: string,
+  options: { providerId?: string } = {},
+): Promise<string | null> {
+  const limit = 20;
+  const providerId = options.providerId;
+  const rows: IndexedSessionRecord[] = [];
+  const seenCwd = new Set<string>();
+  for (const spelling of await cwdSpellings(cwd)) {
+    const key = normalizePath(spelling);
+    if (seenCwd.has(key)) continue;
+    seenCwd.add(key);
+    rows.push(...peekIndexedSessionsUnderCwd(dbPath, spelling, limit, providerId));
+  }
+  return indexedCwdRecordsHint(rows, limit);
 }
 
 /**
