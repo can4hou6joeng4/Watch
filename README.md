@@ -167,7 +167,7 @@ import-codex  prepare|confirm|status|list|project-prepare|project-confirm|projec
 
 - `plan.kind` 表示目标选择方式。`resume` 恢复同一家工具的原会话，`chain` 使用链上配对会话，`reuse` 使用按内容匹配的既有会话，`new` 新建。`plan.turnCount` 是计划写入的轮数。
 - `plan.reuseScanIncomplete` 在计划新建且复用扫描不完整时列出原因。`capped` 表示达到列表上限，`candidates-unreadable` 表示有候选会话读不出来，`list-failed` 表示会话列表读取失败，`unattributable` 表示有会话文件因无法归属目录而被跳过。此时新建可能产生重复会话。
-- `plan.chainPairSkipped` 在跳过链上配对会话时给出该会话的 ID 和原因。`zero-byte` 表示文件 0 字节，`zero-turns` 表示解析出 0 轮，`unreadable` 表示读取失败，`compressed` / `compressed-empty` 表示只剩压缩副本，`diverged` 表示缺少来源一半或更多轮次，`gone` 表示共享容器里已查不到这条会话（共享存储文件还在或已不在）。链记录仍指向原配对会话；除 `gone` 外，之后的 `switch` 仍可能选中它，而 `gone` 的会话会被 `switch` 判为已查不到并改指新会话。
+- `plan.chainPairSkipped` 在跳过链上配对会话时给出该会话的 ID 和原因。`zero-byte` 表示文件 0 字节，`zero-turns` 表示解析出 0 轮，`unreadable` 表示读取失败，`compressed` / `compressed-empty` 表示只剩压缩副本，`diverged` 表示缺少来源一半或更多轮次，`gone` 表示共享容器里已查不到这条会话（共享存储文件还在或已不在），`unconfirmed` 表示无法确认这条会话是否还在共享容器里（反查失败，或链记录绑定的库不是当前使用的库）。链记录仍指向原配对会话；除 `gone` 与 `unconfirmed` 外，之后的 `switch` 仍可能选中它，而这两种会被 `switch` 判为不能沿用并改指新会话。
 
 `inspect` 对 JSONL 会话统计坏行，Codex 的 `.jsonl.zst` 压缩副本按解压流统计，两者同口径。`--json` 中，`badLinesStatus` 为 `complete` 时，`badLines` 是完整扫描的计数。`incomplete` 表示扫描未完成，计数是已确认的下界，原因见 `warnings`。SQLite 等不适用的来源返回 `not-applicable`，`badLines` 为 `null`。文本与 `warnings` 的「解析出 0 轮」结论同样先看坏行：有坏行时说明更可能是文件被截断，扫描未完成时保留失败原因，不再说成「可能只有系统事件 / 元数据」。用量数字同一判据：来源的用量数据源里有无法解析的行时，`--json` 带 `usageBadLines`，文本在数字后括注这只是下界；扫描失败时带 `usageBadLinesScanError`，表示合计可能偏少且无法确认程度。
 
