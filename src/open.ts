@@ -571,6 +571,9 @@ function idTypoHint(mapping: Store | null, raw: string): string | null {
  * 目录里没打开过的会话不会进映射——于是「索引里有、映射里没有」时依然沉默。
  * 逐会话文件没有单一「当前库」可比，所以只陈述「文件还在、这次反查没有命中」，
  * 给出目录变量名让用户换回去，不替索引猜测它属于哪个根，也不把别家没查成讲成没有。
+ *
+ * 第 660 轮起 `prompt` / `inspect` 经只读 peek 复用同一份渲染；第 661 轮起
+ * `adopt --session` 也用它——四条按 id 反查的路径至此同一口径。
  */
 const SESSION_DIR_ENV_NAMES: Record<string, string> = {
   claude: 'CLAUDE_CONFIG_DIR',
@@ -580,7 +583,7 @@ const SESSION_DIR_ENV_NAMES: Record<string, string> = {
   pi: 'PI_CODING_AGENT_DIR / PI_CODING_AGENT_SESSION_DIR',
 };
 
-async function indexedElsewhereHint(mapping: Store | null, sessionId: string): Promise<string | null> {
+export async function indexedElsewhereHint(mapping: Store | null, sessionId: string): Promise<string | null> {
   if (!mapping) return null;
   let rows: IndexedSessionRecord[];
   try {

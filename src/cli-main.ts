@@ -21,7 +21,7 @@ import { inspectManifestFilesOnDisk } from './core/manifest-disk.js';
 import { collectWorkManifest, isEmptyWorkManifest } from './core/work-manifest.js';
 import { handleFatal } from './core/fatal.js';
 import { getAdapter, listAdapters, listProviders, noSessionHint, unknownProviderMessage } from './providers/registry.js';
-import { checkOpenInProvider, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
+import { checkOpenInProvider, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
 import type { LookupMiss } from './open.js';
 import { PreflightBlockedError, SessionLookupFailureError } from './providers/adapter.js';
 import { sessionIdCommandProblem } from './core/shell-quote.js';
@@ -1258,6 +1258,9 @@ async function cmdAdopt(
           const storeNote = store
             ? ''
             : `；${storeUnavailableWarning('没法核对这个 id 是不是链 id（链 id 与会话 id 都是 UUID，chain list 里印在同一行）', lastStoreError ?? undefined)}`;
+          // 与 open / prompt / inspect 同一份搜索索引线索（第 661 轮）：换过配置目录后文件还在
+          // 旧目录、当前存储按 id 查不到，只说「找不到」会把人引去核对那串没抄错的 id
+          const indexed = await indexedElsewhereHint(store, sessionId);
           // `adopt` 是四条按 id 反查的路径里唯一没接共用下一步的那条，也是唯一「多说了一个 id、
           // 提示反而更弱」的那条：不给 `--session` 时 `adoptIntoChain()` 走 `adoptNoSessionMessage()`
           // 有完整指引，给了却掉进这里只剩一句事实。它同样是写路径（会写 switch_events、动链尾），
@@ -1267,7 +1270,7 @@ async function cmdAdopt(
               (capped
                 ? `在当前目录最近 ${all.length} 个会话里找不到: ${escapeControlChars(sessionId)}（${adapter.id} 列表上限 ${cap}，更早的会话不在其中）`
                 : `在当前目录找不到会话: ${escapeControlChars(sessionId)}`) +
-              `；${LOOKUP_NEXT_STEP}。本次未写入任何内容` +
+              `；${LOOKUP_NEXT_STEP}${indexed ? `；${indexed}` : ''}。本次未写入任何内容` +
               lookupNote +
               othersNote +
               storeNote,
