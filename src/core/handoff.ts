@@ -824,6 +824,10 @@ export async function adoptIntoChain(
   // `new` 的报错里给出的换绑办法，那条更早的会话通常以 `fromRef` 出现过。
   const currentBinding = pairedRef(history, providerId);
   const bound = currentBinding?.sessionId === found.ref.sessionId;
+  // 同一个会话 id 也可能换了文件路径：Codex `thread/revert` 会把 rollout 改名成双 id 形状，
+  // 压缩副本被原生重新展开也会换回 `.jsonl`。链记录绑的还是旧路径时不能回「没有需要改动的地方」——
+  // `status` / `switch` 会一直按旧路径说文件已不存在。这里继续走下面的改绑分支，把链记录改指新路径。
+  const movedBinding = bound && currentBinding !== null && currentBinding.filePath !== found.ref.filePath;
   // cmdAdopt 会为实际返回的会话生成恢复命令；拒绝须早于建链、改绑和写切换记录。
   // 自动挑到另一条会话时会保留原绑定，因此校验返回的绑定，不按被放弃的候选误拒绝。
   // 拒绝时不能只抛适配器守卫的短句：这里还没有任何副作用，要说清「没有写入」与换绑路径
@@ -838,7 +842,7 @@ export async function adoptIntoChain(
         `用 watch sessions 查看可接入的会话，再用 watch adopt ${providerId} --session <会话 id> 显式指定`,
     );
   }
-  if (bound) {
+  if (bound && !movedBinding) {
     // 目标状态本来就成立（这家已经绑着这个会话）——这是空操作，不是失败。以前一律抛
     // 「该会话已在链上，无需接入」让 cmdAdopt 以 exit 1 结束：脚本会把空操作当接入失败，
     // 而 `chain rename <同名>` / `chain archive <已归档>` 早就是 `unchanged:true` 的成功返回。
@@ -876,7 +880,7 @@ export async function adoptIntoChain(
   // 别条链的会话（2026-11-08 实测 `chain list` 里两条链从此指向同一个 id），而输出只说
   // 「替换了: <id>」，用户看不出换上去的那条根本没被自己指定过。链只按 cwd 分组，
   // 「最新」与「这条链上的」是两件事。想要换绑就显式给 --session，让选择可见。
-  if (autoPicked && replaced) {
+  if (autoPicked && replaced && !movedBinding) {
     const autoPickedNote =
       `未指定 --session，本次自动挑的是${pickedLabel}的会话 ${escapeControlChars(found.ref.sessionId)}；` +
       `但链上 ${providerId} 这一侧现在绑的是 ${escapeControlChars(replaced.sessionId)}，本次没有改动它（自动挑的会话可能属于另一条链或另一段工作）；` +
@@ -923,10 +927,26 @@ export async function adoptIntoChain(
   // 链上这一家原本没绑会话时仍然接入「最新会话」（这是 adopt 的既定语义），
   // 但必须披露它是自动挑的：--json 里只有 id，文本模式也只有一串 uuid，
   // 用户很容易把「挑中的那条」当成自己指定的那条。
-  const note = autoPicked
+  // 同一个 id 换了路径（原生回退改名 / 压缩副本重新展开）要说清链记录改到了哪里，
+  // 否则输出里只看到同一个 id，用户无法判断这次到底写了什么。
+  const movedNote = movedBinding && currentBinding
+    ? chainRecordState === 'written'
+      ? `会话 ${escapeControlChars(found.ref.sessionId)} 的文件路径已改变（链记录原指向 ${escapeControlChars(currentBinding.filePath)}，本次解析到 ${escapeControlChars(found.ref.filePath)}；可能是 Codex 回退改名或压缩副本重新展开）：链记录已改指新路径`
+      : `会话 ${escapeControlChars(found.ref.sessionId)} 的文件路径已改变（链记录原指向 ${escapeControlChars(currentBinding.filePath)}，本次解析到 ${escapeControlChars(found.ref.filePath)}），但本次没有写入链记录，它仍指向旧路径`
+    : undefined;
+  const autoPickedNote = autoPicked
     ? `未指定 --session，本次挑的是${pickedLabel}的会话 ${escapeControlChars(found.ref.sessionId)}；要接入指定会话请用 watch adopt ${providerId} --session <会话 id>`
     : undefined;
-  return { adoptedRef: found.ref, replacedRef: replaced, warnings, chainRecordState, ...(note ? { note } : {}) };
+  const note = [movedNote, autoPickedNote].filter(Boolean).join('；') || undefined;
+  return {
+    adoptedRef: found.ref,
+    // 路径改指时 replaced 与 adopted 是同一个会话 id：不回显「替换了」，
+    // 具体改了什么由 note 说明，避免看起来像换了另一条会话。
+    replacedRef: movedBinding ? null : replaced,
+    warnings,
+    chainRecordState,
+    ...(note ? { note } : {}),
+  };
 }
 
 /**
