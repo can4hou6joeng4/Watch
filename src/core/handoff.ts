@@ -2300,6 +2300,9 @@ export async function handoff(
   };
 
   let chainBoundToTarget = false;
+  // 链上配对的目标在共享容器里已查不到（第 653 轮）：不沿用，也不让下面的 mtime 兜底
+  // 把内容并进同目录另一条无关会话——链绑定仍指着被删的那条，不能悄悄换一条来承接。
+  let chainPairedTargetGone = false;
   if (history.length > 0) {
     // 链绑定：只认 switch_events 里绑定的会话对，同目录其它会话不串线
     let boundOther: SessionRef | null = null;
@@ -2322,23 +2325,42 @@ export async function handoff(
               `它已不在、同名明文会话已重新展开（${escapeControlChars(expandedTargetPath)}）：本次按明文沿用，链记录会在写入时改指到明文`,
           );
         }
-        try {
-          // 指纹必须早于 parse：两者之间被外部追加时，快照会含新内容而 destTurns 是旧的，
-          // 按旧内容算出的增量会重复追加，写前比对却看不出差异（与 open --from 同一规则）
-          destDigest = (await target.contentFingerprint?.(boundTarget)) ?? null;
-          destTurns = await target.parse(boundTarget);
-          into = boundTarget;
-        } catch (error) {
+        const boundSharedProbe = await probeSharedContainerSession(target, boundTarget);
+        if (boundSharedProbe?.state === 'missing') {
+          // 共享容器的库文件在不能证明这条会话还在：parse 对「库里没有这条会话」同样返回
+          // 0 轮，旧实现把它当可复用的空目标写进去——消息/部件落进一条原生列表里不存在的
+          // 会话（session 行的 UPDATE 影响 0 行），switch 却报成功并给出打不开的 resume。
           into = undefined;
           destDigest = null;
-          // 「解析失败」把 ENOENT（文件被删）、压缩副本（原路径不在、同名 .zst 在）与格式问题
-          // 讲成同一件事：压缩时文件还在，下一步是让原生展开，而不是重建历史
-          const copy = compressedCopy(await sessionFilePresence(boundTarget.filePath));
+          chainPairedTargetGone = true;
+          const boundStorePresence = await sessionFilePresence(boundTarget.filePath);
+          const storeDetail = boundStorePresence.state === 'missing'
+            ? `共享存储文件 ${escapeControlChars(boundTarget.filePath)} 已不存在`
+            : `共享存储文件 ${escapeControlChars(boundTarget.filePath)} 还在，但这条会话不在了`;
           warnings.push(
-            copy
-              ? `目标会话 ${escapeControlChars(boundTarget.sessionId)} ${copy.note}；本次改为新建 ${target.displayName} 会话承接内容`
-              : `目标会话 ${escapeControlChars(boundTarget.sessionId)} 无法沿用（${describeReadFailureOrSelf(error)}），改为新建会话承接内容`,
+            `链上目标会话 ${escapeControlChars(boundTarget.sessionId)}（${target.displayName}）在 ${target.displayName} 的共享存储里已查不到（${storeDetail}，可能已在原生里删除）：` +
+              `本次不沿用这条会话，改为新建 ${target.displayName} 会话承接内容，链记录会随本次切换改指新会话——` +
+              `若它本该还在，先确认是否已在原生里删除，再从备份恢复；需要换绑已有会话就用 watch adopt ${targetId} --session <会话 id>，或用 watch chain new <新名字> 另起一条链`,
           );
+        } else {
+          try {
+            // 指纹必须早于 parse：两者之间被外部追加时，快照会含新内容而 destTurns 是旧的，
+            // 按旧内容算出的增量会重复追加，写前比对却看不出差异（与 open --from 同一规则）
+            destDigest = (await target.contentFingerprint?.(boundTarget)) ?? null;
+            destTurns = await target.parse(boundTarget);
+            into = boundTarget;
+          } catch (error) {
+            into = undefined;
+            destDigest = null;
+            // 「解析失败」把 ENOENT（文件被删）、压缩副本（原路径不在、同名 .zst 在）与格式问题
+            // 讲成同一件事：压缩时文件还在，下一步是让原生展开，而不是重建历史
+            const copy = compressedCopy(await sessionFilePresence(boundTarget.filePath));
+            warnings.push(
+              copy
+                ? `目标会话 ${escapeControlChars(boundTarget.sessionId)} ${copy.note}；本次改为新建 ${target.displayName} 会话承接内容`
+                : `目标会话 ${escapeControlChars(boundTarget.sessionId)} 无法沿用（${describeReadFailureOrSelf(error)}），改为新建会话承接内容`,
+            );
+          }
         }
       }
     } else if (pairedRef(history, targetId)) {
@@ -2503,7 +2525,7 @@ export async function handoff(
         findings,
       };
     }
-    if (into === undefined && mtimeTip.provider === targetId) {
+    if (into === undefined && !chainPairedTargetGone && mtimeTip.provider === targetId) {
       try {
         // 与链绑定分支同一顺序：先指纹再 parse
         destDigest = (await target.contentFingerprint?.(mtimeTip.ref)) ?? null;
