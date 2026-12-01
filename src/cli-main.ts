@@ -877,9 +877,12 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
       const from = h.fromProvider ?? '?';
       // 链记录直接指向压缩副本时（adopt / switch 改指过）逐行标出来：以前只标最后一行，
       // 更早的压缩记录在文本里与普通目标同形。`compressed` 来自 `chainStatus()` 的路径判断，
-      // 不 stat 当前文件；行尾标记只说明这条记录的路径形态。
+      // 行尾标记只说明这条记录的路径形态。
+      // 记录里的 `.zst` 已被原生重新展开时另标 `[记录已展开]`（第 668 轮）：文件现在是明文，
+      // 可读可写，不再是「受压缩写入限制」的记录。
       const compressedMark = h.compressed ? '  [压缩副本]' : '';
-      console.log(`  ${from} → ${h.toProvider}  (${escapeControlChars(h.toRef.sessionId)})  @ ${fmtTime(h.createdAt)}${compressedMark}`);
+      const expandedMark = h.expanded ? '  [记录已展开]' : '';
+      console.log(`  ${from} → ${h.toProvider}  (${escapeControlChars(h.toRef.sessionId)})  @ ${fmtTime(h.createdAt)}${compressedMark}${expandedMark}`);
     }
     if (chainTip?.compressed) {
       // 标记本身说明不了「能不能继续用」：resume 可以，Watch 的写回不行。与 recent 的
@@ -895,12 +898,21 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
         '提示: 链记录里仍写着 .jsonl.zst，但原生已把该会话重新展开为同名明文：本次按明文核对与 resume 可用；下一次 switch 会把链记录改指到明文',
       );
     }
-    const olderCompressed = history.slice(0, -1).filter((h) => h.compressed).length;
+    // 链尾之外的历史行：分两档说，因为下一步相反。
+    // 「仍以 `.zst` 存在」的记录切回它们会受压缩写入守卫拒绝；「已被原生重新展开」的记录
+    // 当前就是明文，可读可写，下一次 switch 会把记录改指过去——对它们说「先在原生里继续一次」
+    // 是在让人去做一件已经发生的事（第 668 轮）。
+    const olderHistory = history.slice(0, -1);
+    const olderCompressed = olderHistory.filter((h) => h.compressed && !h.expanded).length;
+    const olderExpanded = olderHistory.filter((h) => h.expanded).length;
     if (olderCompressed) {
-      // 链尾之外的历史行：切回它们同样受压缩写入守卫约束，但当前链尾不受影响，
-      // 不复用上面那句「链尾」提示，避免把用户的下一步引错
       console.error(
         `提示: 切换链里另有 ${olderCompressed} 条记录的目标路径是 .jsonl.zst 压缩副本：按解压流只读解析可用；切回它们并需要增量时 Watch 不会写入——先在原生里继续一次，让对应会话重新展开为 .jsonl`,
+      );
+    }
+    if (olderExpanded) {
+      console.error(
+        `提示: 切换链里另有 ${olderExpanded} 条记录的压缩副本已被原生重新展开为同名明文：当前按明文可读可写，下一次 switch 会把对应记录改指到明文`,
       );
     }
     // 只报计数与来源：节点 / 边的原值在 --json 的 lineage 里，文本模式不再铺一张图。

@@ -1802,11 +1802,19 @@ export function pickLatestTip(tips: ProviderTip[]): ProviderTip | null {
  * `status` 的切换记录：存储记录外加目标路径形态。
  *
  * `compressed: true` 表示这条记录的 `toRef.filePath` 本身是 `.jsonl.zst`（`adopt` 接入
- * 压缩会话或 `switch` 改指过）。它只描述**记录的路径形态**，不 stat 当前文件：之后的
- * 原生展开不会回写旧记录，所以脚本与文本标记不能把它当成「文件此刻仍是副本」的保证；
- * 当前链尾的实际可用性仍以 `chainTip` / `tips[]` 与 warnings 为准。
+ * 压缩会话或 `switch` 改指过）。它只描述**记录的路径形态**。
+ *
+ * `expanded: true` 是同一路径的另一半事实：记录里的 `.zst` 已不在、同名明文已回来
+ * （Codex 在原生里继续该会话就会重新展开）。两者可以同时为真——记录不会跟着回写，
+ * 所以 `compressed` 说「当时记的是什么」、`expanded` 说「现在实际是什么」。读文案时
+ * 必须先看 `expanded`：它意味着这条记录对应的文件现在可读可写，不该再让人去「先展开」。
+ * `filePath` 仍是记录里的原路径；`expandedPath` 只在 `expanded` 时给出当前明文路径。
  */
-export type StatusHistoryRecord = SwitchRecord & { compressed?: true };
+export type StatusHistoryRecord = SwitchRecord & {
+  compressed?: true;
+  expanded?: true;
+  expandedPath?: string;
+};
 
 export async function chainStatus(
   cwd: string,
@@ -1891,12 +1899,25 @@ export async function chainStatus(
         const notCurrent = notCurrentChainWarning(chain, store.findActiveChain(cwd));
         if (notCurrent) warnings.push(notCurrent);
       }
-      // 记录的目标路径本身是压缩副本时带出事实（只按后缀判断，不 stat）：文本模式每一行
+      // 记录的目标路径本身是压缩副本时带出事实：文本模式每一行
       // 都要能标 `[压缩副本]`，脚本也不必自己解析 `.zst` 后缀。旧记录不会被原生展开回写，
       // 所以它描述记录当时的路径形态，当前链尾的可用性仍看 `chainTip` 与 warnings。
+      // 另一半：原 `.zst` 不在、同名明文已回来时带 `expanded` 与当前明文路径——
+      // 「记录是压缩副本」不等于「现在仍受压缩写入限制」，历史行与汇总提示都要按当前形态说话。
+      // 每条记录只 lstat 到缺失为止（`expandedCompressedSibling()` 先试 `.zst`），
+      // 与链尾判定同一判据，不 stat 明文以外的其余记录。
       history = chain
-        ? store.listSwitchEvents(chain.id).map((record) =>
-            isCompressedSessionPath(record.toRef.filePath) ? { ...record, compressed: true as const } : record,
+        ? await Promise.all(
+            store.listSwitchEvents(chain.id).map(async (record) => {
+              const recordedFile = record.toRef?.filePath;
+              const isCompressed = typeof recordedFile === 'string' && isCompressedSessionPath(recordedFile);
+              const expandedPath = isCompressed ? await expandedCompressedSibling(recordedFile) : undefined;
+              return {
+                ...record,
+                ...(isCompressed ? { compressed: true as const } : {}),
+                ...(expandedPath ? { expanded: true as const, expandedPath } : {}),
+              };
+            }),
           )
         : [];
     } catch (error) {
