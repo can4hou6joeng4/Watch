@@ -2098,6 +2098,17 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
     const indexed = await indexedCwdHint(store, cwd);
     if (indexed) warnings.push(indexed);
   }
+  // 第 664 轮：列表非空时逐家检查——混合目录里只有一家换过配置目录时，整表为零的全局分支
+  // 不会触发，换过目录的那一家仍会从「近期」里静默消失。与 `sessions` 同构：
+  // 读取失败的家已由 `unavailable` 披露，不重复补；整表为零时只保留上面那句全局补句。
+  if (final.length && store) {
+    const contributed = new Set([...merged.values()].map((item) => item.provider));
+    for (const adapter of recentAdapters) {
+      if (!adapter.listSessions || contributed.has(adapter.id) || unavailable.includes(adapter.id)) continue;
+      const indexed = await indexedCwdHint(store, cwd, { providerId: adapter.id });
+      if (indexed) warnings.push(indexed);
+    }
+  }
   // 列表被 --limit（默认 8）截断时要说出来，否则用户会把「最近 8 条」当成全部
   const truncated = results.length > final.length;
   pushEscapedContentWarning(
