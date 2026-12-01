@@ -1812,6 +1812,15 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
     const result = groups
       .filter((g) => g.sessions.length > 0)
       .map((g) => ({ provider: g.provider, sessions: g.sessions, ...(g.capped ? { capped: true as const } : {}) }));
+    // 整份列表不空时逐家看「索引记着、这次一条没列」：混合使用多家的目录里只有一家换过配置目录时，
+    // 全局零结果补句不会触发（第 663 轮）。--chain 过滤下为空是正常语义，不补；读取失败的家也不补。
+    if (result.length) {
+      for (const group of groups) {
+        if (group.sessions.length > 0 || failedProviders.has(group.provider) || chainRow) continue;
+        const indexed = await indexedCwdHint(store, cwd, { providerId: group.provider });
+        if (indexed) warnings.push(indexed);
+      }
+    }
     // 零会话 + `--cwd` 只是同一个目录的另一种写法：正文的「未发现会话」会被当成「真的没聊过」，
     // 而会话可能全记在 realpath 那种写法下（软链 / 大小写），先给可照抄的路径
     if (!result.length) {

@@ -655,10 +655,18 @@ export async function indexedSessionRecordsHint(rows: readonly IndexedSessionRec
  * 拿它当「没扫到」是假结论。
  *
  * 只在调用方**已经确认零结果**时才调：健康目录每次查询都多一轮索引读取与 stat 是白花。
+ *
+ * 第 663 轮起可带 `providerId`：`sessions` 在整份列表不空时逐家调用——混合使用多家的目录里，
+ * 只有一家的配置目录换过时全局零结果补句不会触发，那一家的会话却在列表里静默消失。
  */
-export async function indexedCwdHint(mapping: Store | null, cwd: string): Promise<string | null> {
+export async function indexedCwdHint(
+  mapping: Store | null,
+  cwd: string,
+  options: { providerId?: string } = {},
+): Promise<string | null> {
   if (!mapping) return null;
   const limit = 20;
+  const providerId = options.providerId;
   const spellings = [cwd];
   try {
     const real = await realpath(cwd);
@@ -673,7 +681,7 @@ export async function indexedCwdHint(mapping: Store | null, cwd: string): Promis
       const key = normalizePath(spelling);
       if (seenCwd.has(key)) continue;
       seenCwd.add(key);
-      rows.push(...mapping.findIndexedSessionsUnderCwd(spelling, limit));
+      rows.push(...mapping.findIndexedSessionsUnderCwd(spelling, limit, providerId));
     }
   } catch {
     // 索引读不出来不改变「零结果」这个结论，正文已有的库提示足够
