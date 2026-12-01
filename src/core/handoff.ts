@@ -1,5 +1,6 @@
 import type { ImportTurnsOpts, ProviderAdapter } from '../providers/adapter.js';
 import { stat } from 'node:fs/promises';
+import { resolve as pathResolve } from 'node:path';
 import type { SessionRef, TokenUsage, UnifiedTurn } from './types.js';
 import { chainsElsewhereHint, chainsSameDirectoryHint, describeStoreErrorReason, emptyChainBindHint } from './store.js';
 import type { Chain, ChainsElsewhere, Store, SwitchRecord } from './store.js';
@@ -140,6 +141,27 @@ export async function probeSharedContainerSession(
   ref: SessionRef,
 ): Promise<SharedSessionProbe | null> {
   if (!adapter?.sharedSessionFile) return null;
+  // 链记录可能绑在另一个容器上（换过 WATCH_OPENCODE_DB / 数据目录，第 655 轮）：`findById`
+  // 只查**当前**容器，在该容器里返回「没有」时，会话其实可能好端端躺在记录的那个库里——
+  // 讲成「已删除」会让人从备份恢复一条没丢的会话，还会让 switch / open 把链绑到新会话上。
+  // 记录路径与当前容器不同时不做反查，按「没查成」处理，原因里点名两个库。
+  if (ref.filePath && adapter.sharedContainerPath) {
+    let current: string;
+    try {
+      current = adapter.sharedContainerPath();
+    } catch (error) {
+      return { state: 'unknown', reason: error instanceof Error ? error.message : String(error) };
+    }
+    if (current && pathResolve(current) !== pathResolve(ref.filePath)) {
+      return {
+        state: 'unknown',
+        reason:
+          `链记录绑定的 ${adapter.displayName} 库（${escapeControlChars(pathResolve(ref.filePath))}）不是当前使用的库` +
+          `（${escapeControlChars(pathResolve(current))}）：没有在记录的那个库里反查，无法确认这条会话是否还在——` +
+          `如果刚切换过库或数据目录，先换回原来的库再试；要改用当前库里的会话，需要重新绑定链记录`,
+      };
+    }
+  }
   if (!adapter.findById) {
     return { state: 'unknown', reason: `${adapter.displayName} 适配器没有按 id 反查的能力，无法确认会话是否还在` };
   }
@@ -2300,8 +2322,8 @@ export async function handoff(
   };
 
   let chainBoundToTarget = false;
-  // 链上配对的目标在共享容器里已查不到（第 653 轮）：不沿用，也不让下面的 mtime 兜底
-  // 把内容并进同目录另一条无关会话——链绑定仍指着被删的那条，不能悄悄换一条来承接。
+  // 链上配对的目标在共享容器里已查不到或无法确认（第 653 / 655 轮）：不沿用，也不让下面的
+  // mtime 兜底把内容并进同目录另一条无关会话——链绑定仍指着原来那条，不能悄悄换一条来承接。
   let chainPairedTargetGone = false;
   if (history.length > 0) {
     // 链绑定：只认 switch_events 里绑定的会话对，同目录其它会话不串线
@@ -2341,6 +2363,18 @@ export async function handoff(
             `链上目标会话 ${escapeControlChars(boundTarget.sessionId)}（${target.displayName}）在 ${target.displayName} 的共享存储里已查不到（${storeDetail}，可能已在原生里删除）：` +
               `本次不沿用这条会话，改为新建 ${target.displayName} 会话承接内容，链记录会随本次切换改指新会话——` +
               `若它本该还在，先确认是否已在原生里删除，再从备份恢复；需要换绑已有会话就用 watch adopt ${targetId} --session <会话 id>，或用 watch chain new <新名字> 另起一条链`,
+          );
+        } else if (boundSharedProbe?.state === 'unknown') {
+          // 没查成（库状态 / 权限 / 记录绑在另一个容器）不等于能沿用：写路径用的是**当前**容器，
+          // `into` 指向别的库时 `UPDATE session` 影响 0 行，消息会变成原生里看不到的孤儿
+          // （第 655 轮）。与 missing 同样改为新建，但不说成「已删除」。
+          into = undefined;
+          destDigest = null;
+          chainPairedTargetGone = true;
+          warnings.push(
+            `链上目标会话 ${escapeControlChars(boundTarget.sessionId)}（${target.displayName}）无法确认是否还在共享存储里：${boundSharedProbe.reason}；` +
+              `本次不沿用这条会话，改为新建 ${target.displayName} 会话承接内容，链记录会随本次切换改指新会话——` +
+              `如果它本该还在（比如刚切换过库或数据目录），先换回原来的库再核对；需要换绑已有会话就用 watch adopt ${targetId} --session <会话 id>，或用 watch chain new <新名字> 另起一条链`,
           );
         } else {
           try {

@@ -202,9 +202,10 @@ export type ReuseScanGap = 'list-failed' | 'candidates-unreadable' | 'capped' | 
  * zero-byte = 文件 0 字节（内容已丢失）；zero-turns = 文件有内容却解析出 0 轮；
  * unreadable = 读取 / 解析失败；compressed = 只剩完好的同名压缩副本（让原生重新展开后可再用）；
  * compressed-empty = 只剩 0 字节的压缩副本；diverged = 它缺少来源一半或更多的轮次，不按同一条线沿用；
- * gone = 共享容器里已查不到这条会话（库文件还在或已不在，会话本身不在了）。
+ * gone = 共享容器里已查不到这条会话（库文件还在或已不在，会话本身不在了）；
+ * unconfirmed = 无法确认这条会话是否还在共享容器里（反查失败，或链记录绑定的库不是当前使用的库）。
  */
-export type ChainPairSkipReason = 'zero-byte' | 'zero-turns' | 'unreadable' | 'compressed' | 'compressed-empty' | 'diverged' | 'gone';
+export type ChainPairSkipReason = 'zero-byte' | 'zero-turns' | 'unreadable' | 'compressed' | 'compressed-empty' | 'diverged' | 'gone' | 'unconfirmed';
 export type ChainPairSkipped = { sessionId: string; reason: ChainPairSkipReason };
 
 export type PublicOpenPlan = {
@@ -1684,16 +1685,43 @@ async function planOpenInProvider(
     // 写前指纹先于 parse（与 --from 目标侧同一规则）：期间外部追加的内容会进快照，
     // 而按旧内容算出的 delta 会重复追加，守卫却看不出差异
     let pairDigest: FileDigest | null = null;
+    // 共享容器的按 id 反查必须在 parse / 复用之前（第 655 轮）：`parse` 读的是链记录里的
+    // 库文件路径，而写路径写的是**当前**容器。记录绑在另一个库时（换过 WATCH_OPENCODE_DB），
+    // 旧实现能 parse 出内容、按同一条会话复用，消息却写进当前库——session 行不存在，全是
+    // 孤儿消息，还报成功并给出打不开的 resume。missing / unknown 都在这里提前拦下。
+    const pairSharedProbe = await probeSharedContainerSession(target, chainPaired);
+    let sharedPairUnusable = false;
+    if (pairSharedProbe?.state === 'missing') {
+      sharedPairUnusable = true;
+      chainPairSkipped = { sessionId: chainPaired.sessionId, reason: 'gone' };
+      const pairStorePresence = await sessionFilePresence(chainPaired.filePath);
+      const storeDetail = pairStorePresence.state === 'missing'
+        ? `共享存储文件 ${escapeControlChars(chainPaired.filePath)} 已不存在`
+        : `共享存储文件 ${escapeControlChars(chainPaired.filePath)} 还在，但这条会话不在了`;
+      diagnostics?.push(
+        `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 在 ${target.displayName} 的共享存储里已查不到（${storeDetail}，可能已在原生里删除）：` +
+          `本次不沿用，改用内容匹配或新建——链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 会按「已查不到」处理并改指新会话；` +
+          `需要换一条会话请用 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+      );
+    } else if (pairSharedProbe?.state === 'unknown') {
+      sharedPairUnusable = true;
+      chainPairSkipped = { sessionId: chainPaired.sessionId, reason: 'unconfirmed' };
+      diagnostics?.push(
+        `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 无法确认是否还在 ${target.displayName} 的共享存储里：${escapeControlChars(pairSharedProbe.reason)}；` +
+          `本次不沿用，改用内容匹配或新建——链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 会按「无法确认」处理；` +
+          `先换回原来的库或修好该存储（权限、路径或库状态）再试，或 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+      );
+    }
     // 0 字节的配对目标 parse 会返回 0 轮，delta 等于全部来源轮次，于是静默落进内容复用/新建：
     // 用户只看到「已转入新会话」，不知道链上原本那一条的历史已经没了、链绑定仍指向它。
-    const pairedEmpty = await zeroByteSessionReason(chainPaired);
+    const pairedEmpty = sharedPairUnusable ? null : await zeroByteSessionReason(chainPaired);
     if (pairedEmpty) {
       chainPairSkipped = { sessionId: chainPaired.sessionId, reason: 'zero-byte' };
       diagnostics?.push(
         `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 的${pairedEmpty}；这次不沿用这条空会话（改用内容匹配或新建），` +
           `但链绑定仍指向它——若它本该有内容，先从备份恢复该文件，否则之后的 switch 还会落回这条空会话；也可 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
       );
-    } else {
+    } else if (!sharedPairUnusable) {
       try {
         pairDigest = (await target.contentFingerprint?.(chainPaired)) ?? null;
         pairTurns = await target.parse(chainPaired);
@@ -1767,46 +1795,26 @@ async function planOpenInProvider(
         );
       }
       if (pairTurns.length === 0) {
-        // 共享容器里 parse 出 0 轮同样分不清「空会话」与「已在原生里删除」：库文件在、
-        // 可读、非 0 字节，旧实现会说「文件在，但没有可复用的对话」。按 id 反查一次，
-        // 已删除的配对目标不能讲成空会话，也不能让人以为它之后还能被 switch 落回。
-        const pairSharedProbe = await probeSharedContainerSession(target, chainPaired);
-        if (pairSharedProbe?.state === 'missing') {
-          chainPairSkipped = { sessionId: chainPaired.sessionId, reason: 'gone' };
-          const pairStorePresence = await sessionFilePresence(chainPaired.filePath);
-          const storeDetail = pairStorePresence.state === 'missing'
-            ? `共享存储文件 ${escapeControlChars(chainPaired.filePath)} 已不存在`
-            : `共享存储文件 ${escapeControlChars(chainPaired.filePath)} 还在，但这条会话不在了`;
-          diagnostics?.push(
-            `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 在 ${target.displayName} 的共享存储里已查不到（${storeDetail}，可能已在原生里删除）：` +
-              `本次不沿用，改用内容匹配或新建——链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 会按「已查不到」处理并改指新会话；` +
-              `需要换一条会话请用 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
-          );
-        } else if (pairSharedProbe?.state === 'unknown') {
-          diagnostics?.push(
-            `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 解析出 0 轮，但无法确认它在 ${target.displayName} 的共享存储里是否还在：${escapeControlChars(pairSharedProbe.reason)}；` +
-              `无法区分「空会话」与「已被删除」，本次不沿用，改用内容匹配或新建——先修好该存储（权限、路径或库状态）再重试；链绑定仍指向它，之后的 switch 仍会落回这条会话`,
-          );
-        } else {
-          // 文件在、parse 也成功，却解析不出任何对话（只剩 rollout 头 / 内容被清空）：
-          // 决策 1 的内容校验必然不通过，静默退到内容匹配或新建。链绑定仍指向这条空会话，
-          // 下一次 switch 会再次撞上——与 0 字节副本同一类，不能当作「正常换用」。
-          // parse 跳过坏行不会报错：不扫一遍就会把「文件被截断」讲成「本来就没有对话」。
-          const pairBadScan = await scanUnparsableJsonLines(chainPaired.filePath, { allowMissing: false });
-          const pairZeroFacts =
-            pairBadScan.count > 0
-              ? `文件里有 ${pairBadScan.count} 行无法解析（截断或损坏），内容可能是被截断而不只是「本来就没有对话」`
-              : describeBadLinesScanFailure(
-                    pairBadScan,
-                    `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)}`,
-                    '内容是否被截断无法确认——先确认该文件可读再重试',
-                  ) ?? '文件在，但没有可复用的对话';
-          diagnostics?.push(
-            `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 解析出 0 轮（${pairZeroFacts}）；本次不沿用，改用内容匹配或新建——` +
-              `链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 仍会落回这条会话；` +
-              `可先在 ${target.displayName} 里继续它确认是否可用，或 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
-          );
-        }
+        // 共享容器的存在性在 parse 之前已反查（missing / unknown 走上面的提前分支）；
+        // 走到这里的是「会话在、只是没有对话」或逐会话文件的空文件——文件在、parse 也成功，
+        // 却解析不出任何对话（只剩 rollout 头 / 内容被清空）：决策 1 的内容校验必然不通过，
+        // 静默退到内容匹配或新建。链绑定仍指向这条空会话，下一次 switch 会再次撞上——
+        // 与 0 字节副本同一类，不能当作「正常换用」。
+        // parse 跳过坏行不会报错：不扫一遍就会把「文件被截断」讲成「本来就没有对话」。
+        const pairBadScan = await scanUnparsableJsonLines(chainPaired.filePath, { allowMissing: false });
+        const pairZeroFacts =
+          pairBadScan.count > 0
+            ? `文件里有 ${pairBadScan.count} 行无法解析（截断或损坏），内容可能是被截断而不只是「本来就没有对话」`
+            : describeBadLinesScanFailure(
+                  pairBadScan,
+                  `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)}`,
+                  '内容是否被截断无法确认——先确认该文件可读再重试',
+                ) ?? '文件在，但没有可复用的对话';
+        diagnostics?.push(
+          `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 解析出 0 轮（${pairZeroFacts}）；本次不沿用，改用内容匹配或新建——` +
+            `链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 仍会落回这条会话；` +
+            `可先在 ${target.displayName} 里继续它确认是否可用，或 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+        );
       }
     }
   }

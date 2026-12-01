@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { resolve as pathResolve } from 'node:path';
 import { assertCommandSessionId, quoteCommandArg } from '../../core/shell-quote.js';
 import { describeDetectFailure, isCommandMissing, resolveCli } from '../../core/platform.js';
 import { PreflightBlockedError, type PreflightContext, type ProviderAdapter, type WriteLimit } from '../adapter.js';
@@ -138,8 +139,18 @@ async function opencodeSessionUsage(ref: SessionRef): Promise<TokenUsage | null>
  * 记成「无法确认」，不能返回 null 冒充「没有反证」。
  */
 async function opencodeZeroTurnProblem(ref: SessionRef): Promise<string | null> {
-  if (await findOpencodeSessionById(ref.sessionId)) return null;
   const dbPath = ref.filePath || opencodeDbPath();
+  // 链记录可能绑在另一个容器上（换过 WATCH_OPENCODE_DB / 数据目录，第 655 轮）：`findById`
+  // 只查当前容器，在那边返回「没有」会被讲成「已在原生里删除」——记录的那个库里可能好好的。
+  // 记录路径与当前容器不同时不做反查，按「无法确认」处理，不当作合法空会话。
+  if (ref.filePath && pathResolve(ref.filePath) !== pathResolve(opencodeDbPath())) {
+    return (
+      `这条会话绑定的 OpenCode 库（${escapeControlChars(pathResolve(ref.filePath))}）不是当前使用的库` +
+      `（${escapeControlChars(pathResolve(opencodeDbPath()))}）：没有在记录的那个库里反查，无法确认它是否还在，` +
+      `不能当作合法空会话；如果刚切换过库或数据目录，先换回原来的库再统计，或用 watch switch opencode 重新绑定`
+    );
+  }
+  if (await findOpencodeSessionById(ref.sessionId)) return null;
   return (
     `OpenCode 库里已查不到这条会话（共享存储文件 ${escapeControlChars(dbPath)} 还在，但这条会话不在了，` +
     `可能已在原生里删除）：不能当作合法空会话；resume 打不开它，下次切换也会失败——` +
