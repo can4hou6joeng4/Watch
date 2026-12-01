@@ -20,7 +20,8 @@ import {
  * 重建 cwd 下各 provider 的 FTS 索引。
  * 增量：`search_index` 里记录的 mtime + size 未变就跳过解析；单会话 parse 失败保留旧行。
  * 索引里记录的原生文件已不存在时清掉该会话，但 `listSessions` 可能有 50 条上限，
- * 不能拿「本轮列表」当删除依据——只认文件是否还在。
+ * 不能拿「本轮列表」当删除依据——逐会话文件只认文件是否还在；共享容器
+ * （`sharedSessionFile`）里属于当前容器的行按 `findById` 反查，返回 null 才清。
  * 列目录 / 解析失败只跳过并写进可选的 `warnings`，不静默吞掉。
  *
  * `unavailable`（可选）收集这轮**压根没读成**的 provider：调用方拿它把「没有匹配」与
@@ -248,7 +249,26 @@ export async function reindexCwd(
     let firstKeepError = '';
     let keepOccupied = 0;
     let firstKeepOccupied = '';
+    let keepSharedFailed = 0;
+    let firstKeepSharedError = '';
+    // 共享容器的库文件在不能证明某条会话还在（第 654 轮）：属于当前容器的索引行要按 id
+    // 反查，只有 findById 返回 null 才是「已删除」；不属于当前容器（用户切换过
+    // WATCH_OPENCODE_DB 之类）时退回下面的文件存在性判断——旧库文件还在，内容仍可读，
+    // 不能因为换了容器就从搜索结果里静默删掉。
+    const sharedContainerPath = adapter.sharedSessionFile ? adapter.sharedContainerPath?.() : undefined;
     for (const indexed of store.indexedSessions(cwd, adapter.id)) {
+      if (sharedContainerPath !== undefined && indexed.filePath === sharedContainerPath && adapter.findById) {
+        try {
+          if (await adapter.findById(indexed.sessionId)) continue;
+        } catch (error) {
+          // 没查成不等于已删除：保留旧行并披露，修好存储后重新 search 即可对齐
+          keepSharedFailed += 1;
+          firstKeepSharedError ||= `${escapeControlChars(indexed.sessionId)}（${describeSessionReadFailureReason(error)}）`;
+          continue;
+        }
+        store.removeIndexedSession(cwd, adapter.id, indexed.sessionId);
+        continue;
+      }
       let gone = false;
       try {
         const st = await stat(indexed.filePath);
@@ -291,6 +311,11 @@ export async function reindexCwd(
     if (keepOccupied > 0) {
       warnings?.push(
         `${adapter.id} 有 ${keepOccupied} 个已索引会话的路径不是普通文件（被同名目录或设备文件占住了），索引保留未清理（首个：${firstKeepOccupied}）；恢复该路径后重新 search 即可对齐`,
+      );
+    }
+    if (keepSharedFailed > 0) {
+      warnings?.push(
+        `${adapter.id} 有 ${keepSharedFailed} 个已索引会话无法确认是否还在共享存储里，索引保留未清理（首个：${firstKeepSharedError}）——先修好该存储（权限、路径或库状态）再重新 search`,
       );
     }
   }

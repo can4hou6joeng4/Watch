@@ -246,6 +246,8 @@ export const opencodeAdapter: ProviderAdapter = {
   listSessions: listOpencodeSessions,
   // 所有会话共用一个 SQLite 库：库文件在不能证明某条会话还在，映射表不缓存、不快返
   sharedSessionFile: true,
+  // 搜索索引清理据此判断索引行是否属于当前容器（属于才按 id 反查）
+  sharedContainerPath: opencodeDbPath,
   findById: findOpencodeSessionById,
   sessionUsage: opencodeSessionUsage,
   zeroTurnProblem: opencodeZeroTurnProblem,

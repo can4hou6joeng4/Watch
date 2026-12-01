@@ -254,6 +254,16 @@ export interface ProviderAdapter {
   sharedSessionFile?: true;
 
   /**
+   * 可选：共享容器的当前存储路径（声明 `sharedSessionFile` 的适配器应实现）。
+   *
+   * 搜索索引清理要判断一条索引行是否属于**当前**容器：属于时库文件在不能证明会话还在，
+   * 必须按 id 反查（`findById` 返回 null 才删行）；不属于时（用户切换过 `WATCH_OPENCODE_DB`
+   * 之类）旧库文件可能还在、内容仍可读，必须退回归文件存在性判断，不能因为换了容器就把
+   * 旧索引静默删掉。路径与 `listSessions` / `findById` 当前实际读取的容器一致。
+   */
+  sharedContainerPath?: () => string;
+
+  /**
    * 可选：本家存储里「连一行都列不出来」的条目数。
    *
    * 与 `listSessions` 的 `previewError` 互补：那是「已经列出来了，只是内容读不出来」；这一档是
