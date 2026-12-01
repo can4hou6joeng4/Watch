@@ -661,6 +661,33 @@ export class Store {
     return rows.map((row) => ({ provider: row.provider, sessionId: row.session_id, cwd: row.cwd }));
   }
 
+  /**
+   * 按完整 id 查搜索索引里记过的会话（`search_index` 是可重建缓存，可能已过期）。
+   *
+   * 反查失败时用来回答「这个 id 是不是抄错 / 会话是不是没了」：索引行记着建索引时的
+   * 文件路径，OpenCode 换过库后当前存储按 id 查不到，但索引知道它曾在哪个库里
+   * （第 656 轮搜索按同一份事实标记命中）。调用方必须把「索引可能已过期」说出来，
+   * 不能拿缓存冒充原生存储的当前结论。
+   */
+  findIndexedSessionRecords(
+    sessionId: string,
+    limit = 5,
+  ): { provider: string; sessionId: string; cwd: string; filePath: string }[] {
+    const id = sessionId.trim();
+    if (!id) return [];
+    const rows = this.db
+      .prepare(
+        'SELECT provider, session_id, cwd, file_path FROM search_index WHERE session_id=? ORDER BY mtime_ms DESC LIMIT ?',
+      )
+      .all(id, limit) as { provider: string; session_id: string; cwd: string; file_path: string }[];
+    return rows.map((row) => ({
+      provider: row.provider,
+      sessionId: row.session_id,
+      cwd: row.cwd,
+      filePath: row.file_path,
+    }));
+  }
+
   reindexSession(opts: {
     cwd: string;
     sessionId: string;

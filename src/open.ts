@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises';
+import { resolve as pathResolve } from 'node:path';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
 import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeSharedContainerSession, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
 import { contentLossField, contentLossOf, contextDisclosuresField, sourceContextDisclosuresOnly, type ContextDisclosures, type ContextDisclosuresField, emptySessionsField, sourceEmptySessionOnly, type EmptySessions, type EmptySessionsField, sourceUnfinishedField, type SourceUnfinished, type SourceUnfinishedField, targetUnfinishedField, type TargetUnfinished, type TargetUnfinishedField, countAttachmentLoss, countBashControlLoss, countTextEventLoss, countToolFailureLoss, type ContentLoss, type ContentLossField, describeAttachmentLoss, describeBashControlLoss, describeTextEventLoss, describeToolFailureLoss, describeDanglingToolCalls, describeUnansweredTail, describeResumeTargetUnfinished, dedupeCallEvents, findContextDisclosure, countPairedTurnsMissingEvents } from './core/rich.js';
@@ -556,6 +557,56 @@ function idTypoHint(mapping: Store | null, raw: string): string | null {
 }
 
 /**
+ * 「未找到会话」时，用本地搜索索引补一句「这个 id 不是抄错的」。
+ *
+ * 共享存储（OpenCode）换过库后，按 id 只查当前库（第 655 轮）：旧库里的会话会落到
+ * 「未找到会话…请确认 id 正确」，像是抄错或会话被删。第 656 轮已让搜索命中标出这一档，
+ * 但直接从笔记 / 滚动历史拿 id 的用户看不到那条警告。索引行记着建索引时的库路径与目录，
+ * 这里只报这份记录，并明说索引可能过期——不能拿缓存冒充原生存储的当前结论。
+ *
+ * 只处理共享容器：逐会话文件的其他适配器由映射命中兜底（文件还在时映射直接可开），
+ * 且没有「当前库路径」可比，贸然说「另一个目录」会把没查成讲成事实。
+ */
+async function indexedElsewhereHint(mapping: Store | null, sessionId: string): Promise<string | null> {
+  if (!mapping) return null;
+  let rows: ReturnType<Store['findIndexedSessionRecords']>;
+  try {
+    rows = mapping.findIndexedSessionRecords(sessionId);
+  } catch {
+    // 索引读不出来不改变「未找到」这个结论，正文已有的库提示足够
+    return null;
+  }
+  for (const row of rows) {
+    const adapter = getAdapter(row.provider);
+    if (!adapter?.sharedSessionFile || !adapter.sharedContainerPath) continue;
+    // 记录的文件已不在时「换回去」帮不上忙，也不该暗示它还在：退回通用文案
+    const presence = await sessionFilePresence(row.filePath);
+    if (presence.state !== 'present' || !presence.isFile) continue;
+    let current: string;
+    try {
+      current = pathResolve(adapter.sharedContainerPath());
+    } catch {
+      continue; // 当前库路径都解析不出来：无法比较，不猜
+    }
+    const recorded = pathResolve(row.filePath);
+    const label = adapter.displayName;
+    if (recorded === current) {
+      return (
+        `本地搜索索引里记着这条会话（${label} 库 ${escapeControlChars(current)}，目录 ${escapeControlChars(row.cwd)}），` +
+        `但当前库里按 id 已查不到——可能已在原生里删除；索引可能已过期，重跑 watch search 可刷新`
+      );
+    }
+    const envNote = adapter.id === 'opencode' ? '（WATCH_OPENCODE_DB，或恢复原来的数据目录）' : '';
+    return (
+      `本地搜索索引里记着这条会话，记录的是另一个 ${label} 库（${escapeControlChars(recorded)}）；` +
+      `当前使用的是 ${escapeControlChars(current)}${envNote}——先把库换回记录的那个路径再试；` +
+      '索引可能已过期，重跑 watch search 可刷新'
+    );
+  }
+  return null;
+}
+
+/**
  * 解析出 0 轮时再探一次文件：0 字节是内容已丢失，与「这条会话本来就没有内容」是两回事。
  *
  * 只有 cwd 不来自文件内容的适配器会带着一条 0 字节的文件走到 `open` 的这几条分支上
@@ -673,9 +724,12 @@ export async function openSession(
     // 抄写问题（拿路径当 id、只抄了前缀）单独给下一步：这一档 id 确实不存在，
     // 但「确认 id 正确」帮不上忙——用户需要的是去哪儿把那串完整 id 找回来
     const typo = idTypoHint(mapping, targetId);
+    // id 可能来自另一份 OpenCode 库的搜索索引（换过 WATCH_OPENCODE_DB）：
+    // 「确认 id 正确」同样是错的第一句，索引能说清它记在哪个库里
+    const indexed = await indexedElsewhereHint(mapping, targetId);
     return {
       ok: false,
-      error: `${chainUse ? `${chainUse}；` : ''}未找到会话: ${escapeControlChars(targetId)}${provider ? `（provider=${provider}）` : ''}。${typo ? `${typo}。` : ''}请确认 id 正确且对应 CLI 已安装登录。${LOOKUP_NEXT_STEP}${unchecked ? `。${unchecked}` : ''}${detail}`,
+      error: `${chainUse ? `${chainUse}；` : ''}未找到会话: ${escapeControlChars(targetId)}${provider ? `（provider=${provider}）` : ''}。${typo ? `${typo}。` : ''}${indexed ? `${indexed}。` : ''}请确认 id 正确且对应 CLI 已安装登录。${LOOKUP_NEXT_STEP}${unchecked ? `。${unchecked}` : ''}${detail}`,
     };
   }
   // 恢复命令最后才输出，但非法目标必须在 --from 写入之前拒绝。
@@ -758,11 +812,12 @@ export async function openSession(
       }
       // 与目标侧同一套抄写提示：来源侧同样会拿到路径或半截 id
       const typo = idTypoHint(mapping, from);
+      const indexed = await indexedElsewhereHint(mapping, from);
       return {
         ok: false,
         error: chainUse
-          ? `未找到来源会话: ${escapeControlChars(from)}；${chainUse}${typo ? `；${typo}` : ''}${detail}`
-          : `未找到来源会话: ${escapeControlChars(from)}。${typo ? `${typo}。` : ''}请确认 id 正确，且该会话属于已安装登录的 CLI；${LOOKUP_NEXT_STEP}${detail}`,
+          ? `未找到来源会话: ${escapeControlChars(from)}；${chainUse}${typo ? `；${typo}` : ''}${indexed ? `；${indexed}` : ''}${detail}`
+          : `未找到来源会话: ${escapeControlChars(from)}。${typo ? `${typo}。` : ''}${indexed ? `${indexed}。` : ''}请确认 id 正确，且该会话属于已安装登录的 CLI；${LOOKUP_NEXT_STEP}${detail}`,
       };
     }
     // 来源快照：parse 之前取、写完之后再比（下面那个 catch 会提前返回，所以声明在它外面）
@@ -1479,9 +1534,10 @@ async function planOpenInProvider(
     // 这是**来源**那一侧：命令还给了 --to <provider>，只说「未找到会话」看不出是哪一侧没找到，
     // 更看不出这次有没有已经往目标写进去（决策顺序里来源先解析，所以确实什么都没写）
     const typo = idTypoHint(mapping, sourceId);
+    const indexed = await indexedElsewhereHint(mapping, sourceId);
     return {
       ok: false,
-      error: `${chainUse ? `${chainUse}；` : ''}未找到来源会话: ${escapeControlChars(sourceId)}${detail}。${typo ? `${typo}。` : ''}请确认 id 正确且该会话属于已安装登录的 CLI；${LOOKUP_NEXT_STEP}。本次未写入任何内容`,
+      error: `${chainUse ? `${chainUse}；` : ''}未找到来源会话: ${escapeControlChars(sourceId)}${detail}。${typo ? `${typo}。` : ''}${indexed ? `${indexed}。` : ''}请确认 id 正确且该会话属于已安装登录的 CLI；${LOOKUP_NEXT_STEP}。本次未写入任何内容`,
     };
   }
   // 来源命中了：映射侧的问题仍要进本次诊断（`--check` 与执行都会带出）。
