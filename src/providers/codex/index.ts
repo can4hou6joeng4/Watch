@@ -36,6 +36,7 @@ import { streamCommand } from '../../core/streamCommand.js';
 import { codexZeroTurnProblem, parseCodexSession } from './parse.js';
 import { codexSessionUsage } from './usage.js';
 import {
+  assertCodexAppendTarget,
   CodexConfigError,
   codexDir,
   findRolloutBySessionId,
@@ -1112,6 +1113,26 @@ export const codexAdapter: ProviderAdapter = {
     // 预检不读它的话，`open --to codex --check` 会先说「可写入」、真正执行时再拒绝——
     // 与第二十七轮修过的 opencode 2.x「预检说的与做相反」是同一类缺陷。
     await assertCodexConfigReadable();
+    const ref = ctx?.ref;
+    if (ref) {
+      // 归档目标不能写：归档线程原生不列、resume 也不恢复，写进去在原生里看不到。
+      // 这条与平台无关，放在 darwin 早退之前（其它平台同样放行不了这一档）。
+      if (isArchivedSessionPath(ref.filePath)) {
+        throw new PreflightBlockedError({
+          code: 'target_archived',
+          sessionId: ref.sessionId,
+          message:
+            `目标 Codex 会话已归档（${escapeControlChars(ref.filePath)}）：归档会话原生默认不列、resume 也不恢复，Watch 只按只读来源解析它；本次未写入任何内容——先在 Codex 里取消归档（恢复）这条会话，再重试，或改选其它目标会话`,
+          hint: '未写入任何内容；先在 Codex 里取消归档（恢复）这条会话再重试，或改选其它目标会话。',
+        });
+      }
+      // 第 673 轮：链记录里的路径不等于原生当前 rollout（thread/revert 后会多出新的不可变
+      // 分片），或目标是 paginated 历史时，写入对原生 resume / 分页投影不可见。只与写入有关的
+      // 检查，零增量切换（writeExpected === false）不拦——那次不写文件。
+      if (ctx.writeExpected !== false && !isCompressedRolloutPath(ref.filePath)) {
+        await assertCodexAppendTarget(ref);
+      }
+    }
     if (process.platform !== 'darwin') return; // MVP 只覆盖 macOS，其余平台放行
     if (!ctx) {
       // 未提供任何目标上下文（兼容旧调用）：无法做目标级判定，按进程保守拒绝
@@ -1130,20 +1151,8 @@ export const codexAdapter: ProviderAdapter = {
         hint: '检查 pgrep 是否可用（PATH、权限或安全软件拦截）后重试；本次未写入任何内容。',
       });
     }
-    const ref = ctx.ref;
     // 显式的新建会话（有 ctx、无 ref）：没有可冲突的既有文件，放行
     if (!ref) return;
-    // 归档目标不能写：归档线程原生不列、resume 也不恢复，写进去在原生里看不到。
-    // 必须在 darwin 早退之前——其它平台同样放行不了这一档（与配置可读性同一位置）。
-    if (isArchivedSessionPath(ref.filePath)) {
-      throw new PreflightBlockedError({
-        code: 'target_archived',
-        sessionId: ref.sessionId,
-        message:
-          `目标 Codex 会话已归档（${escapeControlChars(ref.filePath)}）：归档会话原生默认不列、resume 也不恢复，Watch 只按只读来源解析它；本次未写入任何内容——先在 Codex 里取消归档（恢复）这条会话，再重试，或改选其它目标会话`,
-        hint: '未写入任何内容；先在 Codex 里取消归档（恢复）这条会话再重试，或改选其它目标会话。',
-      });
-    }
     const lockPath = writerLockPathForRef(ref);
     // stat 失败不等于「没有锁」：只有 ENOENT 才是「没有 writer 登记，无共享文件可冲突」。
     // 路径被同名文件占住（ENOTDIR）/ 没有权限（EACCES）时读不出来 = 无法判定，按有锁处理；

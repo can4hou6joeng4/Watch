@@ -2971,8 +2971,10 @@ export async function handoff(
     textEvents: 0,
     toolFailures: 0,
   };
-  // 目标级保护：传入即将写入的会话，Codex 据此检查 per-thread writer 锁（而非只看 Desktop 是否运行）
-  await target.preflight?.({ ref: into, cwd });
+  // 目标级保护：传入即将写入的会话，Codex 据此检查 per-thread writer 锁（而非只看 Desktop 是否运行）。
+  // `writeExpected`：零轮来源不会写目标（只打印 resume），不应被「只与写入有关」的资格检查拦住；
+  // 有轮次时即使是零增量也可能走 rewrite_only 整份重写，仍要预检。
+  await target.preflight?.({ ref: into, cwd, writeExpected: turns.length > 0 });
   // 协作写锁：供应商支持时在写入期间独占原生锁，收窄与原生 writer 的竞态窗口
   const guardedWrite = async (turnsToWrite: UnifiedTurn[], opts?: ImportTurnsOpts): Promise<SessionRef> => {
     const lock = into ? await target.acquireWriteLock?.({ ref: into }) : undefined;

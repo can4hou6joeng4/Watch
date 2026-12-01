@@ -4,8 +4,10 @@ import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../core/
 
 export type ImportTurnsOpts = { replace?: boolean };
 
-/** `preflight` 的目标上下文：告诉适配器即将写入哪个会话（无 ref = 新建/未知目标） */
-export type PreflightContext = { ref?: SessionRef; cwd?: string };
+/** `preflight` 的目标上下文：告诉适配器即将写入哪个会话（无 ref = 新建/未知目标）。
+ *  `writeExpected === false` 表示这次操作不会写目标文件（例如零增量切换只会打印 resume），
+ *  适配器可据此跳过「只与写入有关」的目标资格检查；缺省按会写入处理。 */
+export type PreflightContext = { ref?: SessionRef; cwd?: string; writeExpected?: boolean };
 
 /**
  * `listSessions` 的可选参数。目前只有 Codex 消费：默认列表不扫描 `.jsonl.zst`

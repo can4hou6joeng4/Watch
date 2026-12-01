@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -15,6 +15,12 @@ import { isCompressedRolloutPath } from './compressed.js';
 import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
 import { isLegacyEventMsgRollout, parseCodexSession, parseToolInput } from './parse.js';
 import { codexSessionUsage } from './usage.js';
+import {
+  lookupCodexStateThread,
+  readCodexRolloutMetaSummary,
+  type CodexStateThreadLookup,
+} from './write-authority.js';
+import { codexHomeForSessionFile } from './home.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 import type { ImportTurnsOpts } from '../adapter.js';
 import { PreflightBlockedError } from '../adapter.js';
@@ -357,7 +363,264 @@ export async function findRolloutBySessionId(
   return newestRolloutForThread(files, sessionId);
 }
 
-/** 验证文件名能被 codex 的 parse_timestamp_uuid_from_filename 解析（对齐 validate_rollout_filename）。
+/** 同一 thread 的全部 rollout 文件（明文 + 仅在无同名明文时计入的压缩副本），按原生文件名顺序从旧到新。 */
+export async function rolloutFilesForThread(
+  sessionsDir: string,
+  threadId: string,
+  errors?: string[],
+  compressed?: string[],
+): Promise<string[]> {
+  const plain = await newestJsonlPaths(sessionsDir, Number.MAX_SAFE_INTEGER, errors, compressed);
+  const paths = [...plain, ...(compressed ?? [])].filter((p) => parseRolloutFileName(p)?.threadId === threadId);
+  paths.sort((a, b) => {
+    const pa = parseRolloutFileName(a)!;
+    const pb = parseRolloutFileName(b)!;
+    return laterRollout(pa, pb) ? 1 : laterRollout(pb, pa) ? -1 : 0;
+  });
+  return paths;
+}
+
+type CodexHistoryMode = 'legacy' | 'paginated' | 'unknown';
+
+function normalizeHistoryMode(raw: string | null | undefined): CodexHistoryMode {
+  if (raw === 'paginated') return 'paginated';
+  if (raw === undefined || raw === null || raw === 'legacy') return 'legacy';
+  return 'unknown';
+}
+
+function combineHistoryModes(declared: CodexHistoryMode, header: CodexHistoryMode): CodexHistoryMode {
+  if (declared === 'paginated' || header === 'paginated') return 'paginated';
+  if (declared === 'legacy' && header === 'legacy') return 'legacy';
+  return 'unknown';
+}
+
+async function canonicalPathKey(filePath: string): Promise<string> {
+  try {
+    return await realpath(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+/**
+ * Codex 追加 / 重写目标前的资格守卫（第 673 轮）。
+ *
+ * 链记录里的 filePath 只说明「上次写的是哪份文件」，不说明原生 resume 现在会打开哪份。
+ * `thread/revert` 之后同一条 thread 有多份不可变 rollout：原生按 `state_*.sqlite` 的
+ * `threads.rollout_path` 选择（paginated 线程即使该行失效也不会回退扫描），向旧分片追加
+ * 的记录对 resume 与分页投影都不可见。这里在写前做同一口径的只读判定：
+ * - 状态库指向另一份 rollout → `codex_target_superseded`（fail closed，提示 adopt 改指）；
+ * - 目标当前是 paginated 历史 → `codex_paginated_append_unsupported`（Watch 尚不写 ordinal）；
+ * - 状态库读不出来且同 thread 有多份 → `codex_target_unverifiable`；
+ * - 只有唯一一份、或状态库明确指向它且是 legacy → 放行。
+ *
+ * 判定只用「正面证据」阻断：没有状态库时按原生文件名回退（时间戳 → rollout id），
+ * 不拿 mtime 猜。归档 / 压缩目标由更早的检查给各自的 code，这里不抢答。
+ */
+export async function assertCodexAppendTarget(ref: SessionRef): Promise<void> {
+  if (!ref.filePath) return;
+  if (isArchivedSessionPath(ref.filePath) || isCompressedRolloutPath(ref.filePath)) return;
+  const parts = parseRolloutFileName(ref.filePath);
+  if (!parts) {
+    throw new PreflightBlockedError({
+      code: 'codex_target_unidentified',
+      sessionId: ref.sessionId,
+      message:
+        `目标 Codex 会话文件名无法解析成 rollout 形状（${escapeControlChars(ref.filePath)}）：无法确认它属于哪条稳定线程、原生 resume 会不会打开它；` +
+        '本次未写入任何内容——用 watch adopt codex --session <thread-id> 重新绑定原生会话，或核对目标路径后重试',
+      hint: '未写入任何内容；用 watch adopt codex --session <thread-id> 重新绑定原生会话，或核对目标路径后重试。',
+    });
+  }
+  const threadId = parts.threadId;
+  let boundInfo: Awaited<ReturnType<typeof lstat>>;
+  try {
+    boundInfo = await lstat(ref.filePath);
+  } catch (error) {
+    // 目标文件不存在：importTurnsToCodex 沿用既有行为新建会话，不在这里阻断
+    if (isMissingPathError(error)) return;
+    throw new PreflightBlockedError({
+      code: 'codex_target_unverifiable',
+      sessionId: ref.sessionId,
+      message:
+        `无法读取目标 Codex 会话文件（${escapeControlChars(ref.filePath)}）：${describePathReadFailureReason(error)}；` +
+        '本次未写入任何内容——先恢复该路径的可访问性再重试',
+      hint: '未写入任何内容；先恢复该文件的可访问性再重试。',
+    });
+  }
+  if (!boundInfo.isFile()) {
+    throw new PreflightBlockedError({
+      code: 'codex_target_unverifiable',
+      sessionId: ref.sessionId,
+      message:
+        `目标 Codex 会话路径现在不是普通文件（${escapeControlChars(ref.filePath)}，被同名目录或设备文件占住了？）；` +
+        '本次未写入任何内容——先恢复该路径再重试',
+      hint: '未写入任何内容；先恢复该路径为普通文件再重试。',
+    });
+  }
+
+  // 原生状态库与同 thread 的兄弟 rollout 都跟会话文件自己的数据目录走：
+  // 链映射可能来自设置过另一个 CODEX_HOME 的那次命令（第 307 轮的锁路径同源）。
+  const home = codexHomeForSessionFile(ref.filePath) ?? codexDir();
+  const boundKey = await canonicalPathKey(ref.filePath);
+
+  const superseded = (currentPath: string, authority: string, currentMode: CodexHistoryMode): never => {
+    const paginatedNote =
+      currentMode === 'paginated'
+        ? '；注意：原生当前 rollout 是 paginated 历史，重新绑定后 Watch 仍不能直接追加，需要改用 watch new codex 或 watch import-codex'
+        : '';
+    throw new PreflightBlockedError({
+      code: 'codex_target_superseded',
+      sessionId: ref.sessionId,
+      message:
+        `目标 Codex 会话文件已被同一线程的更新 rollout 取代（链绑定：${escapeControlChars(ref.filePath)}；` +
+        `原生当前：${escapeControlChars(currentPath)}；依据：${authority}）：继续写入旧分片对原生 resume 不可见，也不会出现在原生分页历史里；` +
+        `本次未写入任何内容——先用 watch adopt codex --session ${escapeControlChars(threadId)} 重新绑定最新 rollout 再试${paginatedNote}`,
+      hint: `未写入任何内容；先用 watch adopt codex --session ${escapeControlChars(threadId)} 重新绑定最新 rollout 再重试${paginatedNote}。`,
+    });
+  };
+
+  const paginated = (): never => {
+    throw new PreflightBlockedError({
+      code: 'codex_paginated_append_unsupported',
+      sessionId: ref.sessionId,
+      message:
+        '目标 Codex 会话使用 paginated 分页历史（history_mode=paginated）：Watch 追加的记录不带顶层 ordinal/history_base，' +
+        '原生分页投影会跳过它们，resume 与历史页可能只看到部分内容；本次未写入任何内容——' +
+        '请改用 watch new codex 新建一个 Watch 可写的目标会话，或用 watch import-codex 让 Codex 自己创建线程后再交接',
+      hint: '未写入任何内容；改用 watch new codex 新建目标会话，或用 watch import-codex 让 Codex 自己创建线程。',
+    });
+  };
+
+  const unverifiable = (reason: string, next: string): never => {
+    throw new PreflightBlockedError({
+      code: 'codex_target_unverifiable',
+      sessionId: ref.sessionId,
+      message: `无法确认目标 Codex 会话当前由哪一份 rollout 承载：${reason}；本次未写入任何内容——${next}`,
+      hint: `未写入任何内容；${next}。`,
+    });
+  };
+
+  const requireWritableMode = async (declared: CodexHistoryMode): Promise<void> => {
+    const meta = await readCodexRolloutMetaSummary(ref.filePath);
+    if (!meta.ok) {
+      return unverifiable(
+        `目标文件首行 session_meta 读不出来（${meta.reason}）`,
+        '先确认该文件内容可读再重试',
+      );
+    }
+    const effective = combineHistoryModes(declared, meta.historyMode);
+    if (effective === 'paginated') paginated();
+    if (effective === 'unknown') {
+      unverifiable(
+        '无法识别目标会话的 history_mode（既不是 legacy 也不是 paginated，可能是更新版本的格式）',
+        '先确认 Codex 版本与目标文件格式，或改用 watch new codex 新建目标会话',
+      );
+    }
+  };
+
+  const lookup: CodexStateThreadLookup = await lookupCodexStateThread(home, threadId);
+
+  if (lookup.kind === 'row') {
+    if (lookup.row.archived) {
+      throw new PreflightBlockedError({
+        code: 'target_archived',
+        sessionId: ref.sessionId,
+        message:
+          `原生线程索引显示目标 Codex 会话已归档（${escapeControlChars(ref.filePath)}）：归档会话原生默认不列、resume 也不恢复；` +
+          '本次未写入任何内容——先在 Codex 里取消归档（恢复）这条会话，再重试，或改选其它目标会话',
+        hint: '未写入任何内容；先在 Codex 里取消归档（恢复）这条会话再重试，或改选其它目标会话。',
+      });
+    }
+    const declared = normalizeHistoryMode(lookup.row.historyMode);
+    const rawPath = lookup.row.rolloutPath;
+    if (!rawPath) {
+      if (declared === 'paginated') {
+        throw new PreflightBlockedError({
+          code: 'codex_target_unresolvable',
+          sessionId: ref.sessionId,
+          message:
+            '原生线程索引把目标线程标记为 paginated，但这一行没有 rollout_path：原生 resume 也无法定位当前分片；' +
+            '本次未写入任何内容——先在 Codex 里修复 / 恢复这条线程（或重新打开它让索引重建），再重试',
+          hint: '未写入任何内容；先在 Codex 里修复 / 恢复这条线程，再重试。',
+        });
+      }
+    } else {
+      const rowPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(home, rawPath);
+      const meta = await readCodexRolloutMetaSummary(rowPath);
+      if (meta.ok && (meta.sessionId === null || meta.sessionId === threadId)) {
+        const rowKey = await canonicalPathKey(rowPath);
+        const currentMode = combineHistoryModes(declared, meta.historyMode);
+        if (rowKey !== boundKey) {
+          superseded(rowPath, `状态库 ${escapeControlChars(lookup.dbPath)} 的 threads.rollout_path`, currentMode);
+        }
+        if (currentMode === 'paginated') paginated();
+        if (currentMode === 'unknown') {
+          unverifiable(
+            '状态库与目标文件都声明了无法识别的 history_mode',
+            '先确认 Codex 版本与目标文件格式，或改用 watch new codex 新建目标会话',
+          );
+        }
+        return;
+      }
+      if (declared === 'paginated') {
+        const detail = meta.ok
+          ? `状态库指向的 rollout ${escapeControlChars(rowPath)} 的 session_meta.id 与线程 id 不一致`
+          : `状态库指向的 rollout ${escapeControlChars(rowPath)} 读不出来（${meta.reason}）`;
+        throw new PreflightBlockedError({
+          code: 'codex_target_unresolvable',
+          sessionId: ref.sessionId,
+          message:
+            `无法解析目标 Codex 会话在原生索引中的当前 rollout：${detail}；` +
+            '原生 resume 对 paginated 线程同样会失败，也不会回退到旧分片；本次未写入任何内容——' +
+            '先在 Codex 里修复 / 恢复这条线程（或用 watch adopt codex --session <thread-id> 改选），再重试',
+          hint: '未写入任何内容；先在 Codex 里修复 / 恢复这条线程，再重试。',
+        });
+      }
+      // legacy / unknown：按原生规则回退到文件名顺序
+    }
+  }
+
+  const scanErrors: string[] = [];
+  const compressed: string[] = [];
+  const scanned = await rolloutFilesForThread(path.join(home, 'sessions'), threadId, scanErrors, compressed);
+
+  if (lookup.kind === 'unsupported' || lookup.kind === 'error') {
+    const dbLabel =
+      lookup.kind === 'unsupported'
+        ? `原生状态库 ${escapeControlChars(lookup.dbPath)} 不支持读取（${lookup.reason}）`
+        : lookup.dbPath
+          ? `原生状态库 ${escapeControlChars(lookup.dbPath)} 读不出来（${lookup.reason}）`
+          : `原生状态库读不出来（${lookup.reason}）`;
+    if (scanned.length > 1) {
+      unverifiable(
+        `${dbLabel}；同一线程有 ${scanned.length} 份 rollout`,
+        '先修复原生状态库 state_*.sqlite 的可读性（权限或损坏），或让该线程只保留一份 rollout 后重试',
+      );
+    }
+    if (scanned.length === 1 && (await canonicalPathKey(scanned[0]!)) !== boundKey) {
+      const onlyMeta = await readCodexRolloutMetaSummary(scanned[0]!);
+      superseded(scanned[0]!, '文件名顺序（状态库不可读时的原生回退）', onlyMeta.ok ? onlyMeta.historyMode : 'unknown');
+    }
+    await requireWritableMode('legacy');
+    return;
+  }
+
+  // 状态库不存在 / 没有这条线程：原生按文件名顺序（时间戳 → rollout id）回退。
+  const candidates = scanned.length > 0 ? scanned : [ref.filePath];
+  const newest = candidates[candidates.length - 1]!;
+  if ((await canonicalPathKey(newest)) !== boundKey) {
+    const newestMeta = await readCodexRolloutMetaSummary(newest);
+    superseded(
+      newest,
+      lookup.kind === 'no-db' ? '文件名顺序（原生状态库不存在）' : '文件名顺序（原生状态库没有这条线程）',
+      newestMeta.ok ? newestMeta.historyMode : 'unknown',
+    );
+  }
+  await requireWritableMode('legacy');
+}
+
+/**
+ * 验证文件名能被 codex 的 parse_timestamp_uuid_from_filename 解析（对齐 validate_rollout_filename）。
  * 单 id 与 `thread/revert` 的双 id 形状都合法；少一段 / 多一段 / id 段不是 UUID 形状仍拒绝。 */
 export function validateRolloutFilename(filePath: string): void {
   const base = path.basename(filePath);
@@ -749,6 +1012,7 @@ export async function importTurnsToCodex(
 
   if (into?.filePath && opts?.replace) {
     if (turns.length === 0) return into;
+    await assertCodexAppendTarget(into);
     await mkdir(path.dirname(into.filePath), { recursive: true });
     const lines = buildCodexLines(turns, into.sessionId, cwd, provider, identity, now);
     await writeFileAtomic(into.filePath, lines.join('\n') + '\n', {
@@ -792,6 +1056,9 @@ export async function importTurnsToCodex(
           `目标 Codex 会话是旧版 event_msg-only 格式，不支持直接追加现代 response_item 记录（${escapeControlChars(into.filePath)}）；追加会翻转解析时间线、让既有对话从 Watch 视图消失；本次未写入任何内容，请改用新建目标会话或以覆盖模式重建后再转入`,
         );
       }
+      // 写前资格：链记录指向旧 rollout / paginated 历史时，写入对原生 resume 不可见。
+      // 放在读取既有文件之后、任何写入之前；replace 分支同样经过这一道（防绕过层）。
+      await assertCodexAppendTarget(into);
       // 追加到既有 rollout：它可能已经累计过一大笔用量，`total_token_usage` 必须接着涨。
       // 从 0 起算会让 `codexSessionUsage()`（取最后一条 `total_token_usage`）只剩这次追加的部分，
       // 既有历史全部凭空消失。读不出来就抛错（写路径 fail closed），不猜一个数。
