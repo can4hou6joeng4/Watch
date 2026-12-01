@@ -18,8 +18,14 @@ import {
   isCompressedRolloutPath,
   iterateRolloutLines,
   readFirstCompressedLine,
-  scanRolloutBadLines,
 } from './compressed.js';
+import {
+  CodexLineageReader,
+  describeCodexLineagePreviewProblem,
+  resolveCodexLineage,
+  scanCodexLineageBadLines,
+  scanCodexRolloutHeader,
+} from './lineage.js';
 import { archivedSessionsDir } from './archived.js';
 import type { ListSessionsOptions, ProviderAdapter, PreflightContext, UnattributableKind, WriteLimit } from '../adapter.js';
 import { PreflightBlockedError, SessionLookupFailureError } from '../adapter.js';
@@ -709,8 +715,17 @@ async function findArchivedRolloutById(
 
 async function codexFirstUserText(filePath: string): Promise<{ text: string | null; error?: string }> {
   try {
+    // 分片会话的预览必须从最旧的分片读起：链尾文件通常以上一句「继续」开头，
+    // 拿它当预览会把整条会话的原始任务藏掉。普通 rollout 只多读一次首行，
+    // 且首行读取与后续正文共用同一条流。
+    const scanned = await scanCodexRolloutHeader(filePath);
+    const lineage = await resolveCodexLineage(filePath, scanned.header);
+    const reader = new CodexLineageReader(lineage, scanned.rest ?? undefined);
+    const lineageProblem = (): string | undefined => reader.issues.length > 0
+      ? describeCodexLineagePreviewProblem(reader.issues, lineage.segments.length > 1)
+      : undefined;
     // 逐行流式读取、命中首条用户消息就停：普通 rollout 不整份读，压缩副本也不整份解压
-    for await (const line of iterateRolloutLines(filePath)) {
+    for await (const line of reader.lines()) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       const record = parseJsonObject(trimmed);
@@ -734,9 +749,12 @@ async function codexFirstUserText(filePath: string): Promise<{ text: string | nu
       }
       const clean = text.replace(/\s+/g, ' ').trim();
       if (clean && !clean.startsWith('<environment_context>') && !clean.startsWith('<user_instructions>')) {
-        return { text: clipCodePoints(clean, 80).text };
+        const problem = lineageProblem();
+        return { text: clipCodePoints(clean, 80).text, ...(problem ? { error: problem } : {}) };
       }
     }
+    const problem = lineageProblem();
+    if (problem) return { text: null, error: problem };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // 刚被删掉算正常；其余读不出来不能当成「这条会话还没有内容」（理由同 claude 适配器）
@@ -1218,7 +1236,7 @@ export const codexAdapter: ProviderAdapter = {
 
   sessionUsage: codexSessionUsage,
   // 明文与 `.jsonl.zst` 都走这条：搜索索引的坏行统计不能对压缩副本直接返回 0
-  scanBadLines: (ref) => scanRolloutBadLines(ref.filePath),
+  scanBadLines: (ref) => scanCodexLineageBadLines(ref.filePath),
 
   zeroTurnProblem: codexZeroTurnProblem,
 };

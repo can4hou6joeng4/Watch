@@ -4,6 +4,12 @@ import { clipCodePointsToWidth } from '../../core/display.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { iterateRolloutLines } from './compressed.js';
 import {
+  CodexLineageReader,
+  describeCodexLineageIssues,
+  resolveCodexLineage,
+  scanCodexRolloutHeader,
+} from './lineage.js';
+import {
   ENCRYPTED_THINKING,
   ensureAssistant,
   extractExecCommand,
@@ -48,11 +54,24 @@ import {
  * 已知边界：现代 rollout 同时写 response_item 与 event_msg 两条流，整份日志只采用前者；
  * 只有旧格式（整份没有 response_item message）才用 event_msg。两条流混在一份文件里时，
  * 后者有内容也拿不到逐轮对应关系，无法安全合并，不做部分并入。
+ *
+ * 分片历史（第 672 轮）：`history_mode: "paginated"` 的链尾文件只带自己的增量，
+ * 更早的对话在同目录的祖先 rollout 里（由 `history_base` 按 rollout id 引用）。
+ * 这里先按 `lineage.ts` 把祖先按最旧 → 最新拼起来再解析；读不完整时由
+ * `describeCodexLineageIssues()` 走上下文披露，不能把链尾当成整条会话。
  */
 export async function parseCodexSession(ref: SessionRef): Promise<UnifiedTurn[]> {
   // 逐行流式读取：rollout 会累积整条会话的全部事件，整份 `readFile` 在超过 V8 字符串上限
-  // （约 512 MB）时抛 `Invalid string length`，而流式读取没有这个限制
-  return (await parseCodexLines(iterateRolloutLines(ref.filePath))).turns;
+  // （约 512 MB）时抛 `Invalid string length`，而流式读取没有这个限制。
+  // 首行（session_meta）与正文共用同一条流：分成两次打开会让大会话多读一遍。
+  const scanned = await scanCodexRolloutHeader(ref.filePath);
+  const lineage = await resolveCodexLineage(ref.filePath, scanned.header);
+  const reader = new CodexLineageReader(lineage, scanned.rest ?? undefined);
+  const { turns } = await parseCodexLines(reader.lines());
+  if (reader.issues.length > 0) {
+    appendCodexDisclosure(turns, describeCodexLineageIssues(reader.issues, lineage.segments.length > 1));
+  }
+  return turns;
 }
 
 /**
@@ -978,6 +997,7 @@ function stripCodexRequestWrapper(text: string): string {
  * 一次启动或中断，证据不足，返回 null。摘要正文与 replacement_history 一律不复制。
  */
 export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | null> {
+  const lineage = await resolveCodexLineage(ref.filePath);
   let total = 0;
   let items = 0;
   let readable = 0;
@@ -995,7 +1015,18 @@ export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | nu
       if (p && (p.type === 'compaction' || p.type === 'context_compaction')) items += 1;
     }
   }
-  if (total === 0 && items === 0) return null;
+  if (total === 0 && items === 0) {
+    // 分片链读不完整时，0 轮不代表「合法空会话」：更早分片里的对话没有并入，
+    // 甚至可能整条历史都在读不出来的祖先里。
+    if (lineage.issues.length > 0) {
+      return (
+        `这份 Codex 日志使用分片（paginated）历史，但没有解析出任何对话轮次，且更早的分片无法完整并入` +
+        `（${lineage.issues[0]!.detail}）：不能当作合法空会话——` +
+        `更早分片里的历史没有并入，需要时请在原生 Codex 里核对`
+      );
+    }
+    return null;
+  }
   const details: string[] = [];
   if (total > 0) details.push(`${total} 条顶层压缩记录${readable > 0 ? `（${readable} 条带可读摘要）` : ''}`);
   if (items > 0) details.push(`${items} 条压缩条目`);
