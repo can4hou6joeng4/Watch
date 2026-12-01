@@ -747,6 +747,28 @@ export class Store {
     return mapIndexedSessionRows(rows);
   }
 
+  /**
+   * 按目录查搜索索引里记过的会话（列表侧补句，第 662 轮）。
+   *
+   * `sessions` / `recent` / `status` 的零结果只来自原生扫描：换过 `CLAUDE_CONFIG_DIR` /
+   * `CODEX_HOME` 等目录变量后，旧目录里的会话文件与索引记录都还在，列表却一条也列不出来，
+   * 读者会把「没扫到」当成「没聊过」。只报索引里记着什么，文件是否还在由调用方查——
+   * `search_index` 是可重建缓存，不能拿它冒充原生存储的当前结论。
+   */
+  findIndexedSessionsUnderCwd(cwd: string, limit = 20): IndexedSessionRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT provider, session_id, cwd, file_path FROM search_index WHERE cwd=? ORDER BY mtime_ms DESC LIMIT ?',
+      )
+      .all(this.normCwd(cwd), limit) as {
+      provider: string;
+      session_id: string;
+      cwd: string;
+      file_path: string;
+    }[];
+    return mapIndexedSessionRows(rows);
+  }
+
   reindexSession(opts: {
     cwd: string;
     sessionId: string;
