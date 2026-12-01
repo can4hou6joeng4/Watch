@@ -1009,6 +1009,26 @@ export async function createChainSession(
     // 只有 `new` 什么都不看——而且连会话 id 都不给（用户还得再跑一次 `watch status` 才找得到）。
     // 解析失败也不能当成「没问题」：`probeSessionReadable` 只证明打得开，不代表读得出内容。
     const tipAdapter = resolve(providerId);
+    // 共享容器里文件存在不等于会话存在：链尾那条 opencode 会话可能已在原生里删除。
+    // `parse` 对它返回 0 轮，落到下面会被讲成「刚建出来的空会话」——先按 id 反查一次。
+    const tipSharedProbe = await probeSharedContainerSession(tipAdapter, tipRef);
+    if (tipSharedProbe?.state === 'missing') {
+      tipBlocked(
+        'target_missing',
+        `链尾已是 ${providerId}，但链尾会话 ${escapeControlChars(tipId)} 在 ${tipAdapter?.displayName ?? providerId} 的共享存储里已查不到` +
+          `（共享存储文件 ${escapeControlChars(tipRef.filePath)} 还在，但这条会话不在了，可能已在原生里删除）：本次无法交接也无法 resume——` +
+          `需要从 ${tipAdapter?.displayName ?? providerId} 侧继续的话，先重新开一次会话，再用 watch adopt ${providerId} --session <新会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+        '本次未写入任何内容。共享存储文件还在，但这条会话不在了；换绑或另起一条链后再试。',
+      );
+    }
+    if (tipSharedProbe?.state === 'unknown') {
+      tipBlocked(
+        'target_unreadable',
+        `链尾已是 ${providerId}，但无法确认链尾会话 ${escapeControlChars(tipId)} 是否还在 ${tipAdapter?.displayName ?? providerId} 的存储里：` +
+          `${escapeControlChars(tipSharedProbe.reason)}；本次无法交接也无法 resume——先修好该存储（权限、路径或库状态）再重试`,
+        '本次未写入任何内容；无法确认链尾会话状态，先修好该存储再重试。',
+      );
+    }
     let tipUnfinished: string[] = [];
     // 「直接 resume 即可」还隐含第二个前提：这条会话有内容。`watch new codex` / `watch new grok`
     // 建出来的合法空会话与「内容被清空、只剩占位头」都解析出 0 轮、文件却可读，以前照样建议
@@ -1649,7 +1669,8 @@ export type HandoffResult = {
    */
   chainRecordState?: 'written' | 'failed' | 'not-attempted';
   /**
-   * 这条 resume 指向的会话文件现在读不出来（`chmod 000` 之类）。
+   * 这条 resume 指向的会话现在打不开：文件读不出来（`chmod 000` 之类），或共享存储里
+   * 已查不到这条会话（OpenCode）。
    *
    * alreadyAtTarget 时文本模式据此把「直接打开即可」换成「直接打开会失败」——`warnings` 已经逐条说明原因，
    * 但结论句本身也得改，否则用户复制的那条命令一执行就失败却找不到矛盾在哪。
@@ -1661,13 +1682,27 @@ export type HandoffResult = {
   /** 文件探测通过，但 Watch 未能解析要恢复的会话内容。 */
   resumeParseFailed?: boolean;
   /**
+   * alreadyAtTarget 且是共享容器时，按 id 反查没能确认这条会话是否还在（查不成，不是确认没有）：
+   * `parse` 的 0 轮无法区分空会话与已删除，文本模式据此说「恢复结果待确认」而不是「打开的是空会话」，
+   * 也不输出 `resumeTargetEmpty` / `emptySessions.target`。原因在 `warnings`。
+   */
+  resumeUnconfirmed?: boolean;
+  /**
    * alreadyAtTarget 时这条 resume 指向的会话解析出 0 轮（文件可读、不是 0 字节）。
    *
    * `watch new codex` / `watch new grok` 建出的合法空会话与「内容被清空、只剩占位头」都长这样：
    * 后者在正文说「直接打开即可」等于替一条空会话背书（打开进去什么也没有）。文本模式据此
    * 把结论改成「直接打开的是空会话」，`warnings` 里另有完整说明与下一步。
+   * 共享容器里已查不到或无法确认时不给该字段（0 轮不等于空会话）。
    */
   resumeTargetEmpty?: boolean;
+  /**
+   * 零增量时来源会话在共享存储（OpenCode）里按 id 反查的结论：`missing` = 确认已查不到
+   * （原生里删除），`unconfirmed` = 查不成（附原因）。`parse` 对两者与「空会话」都返回 0 轮，
+   * 此时不输出 `emptySessions.source` 的 `zero-turns`；文本模式据此说「已查不到」而不是
+   * 「来源会话没有可交接的内容」。逐会话文件的适配器不输出该字段。
+   */
+  sourceSessionGone?: { state: 'missing' | 'unconfirmed'; reason?: string };
   /**
    * `turnCount` 为 0（零增量，且非 alreadyAtTarget）时的两种来源：
    * `source-empty` = 来源解析出 0 轮（合法的空会话，或只剩占位头 / 内容被清空），
@@ -2147,6 +2182,26 @@ export async function handoff(
             `——先恢复该路径，再决定是否 watch switch ${resolvedChainTipRef.provider} 重新绑定，或在原生 CLI 里新开一个会话`,
         );
       }
+      // 共享容器（OpenCode 的 opencode.db）文件在、且是普通文件，也不能证明会话还在：
+      // 库里那条会话可能已在原生里删除。按 id 反查一次，别把「链尾会话没了」讲成「目录里没东西」。
+      const chainTipAdapter = resolve(resolvedChainTipRef.provider);
+      const chainTipShared = await probeSharedContainerSession(chainTipAdapter, resolvedChainTipRef);
+      if (chainTipShared?.state === 'missing') {
+        throw new HandoffSourceReadError(
+          `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 在 ${chainTipAdapter?.displayName ?? resolvedChainTipRef.provider} 的共享存储里已查不到` +
+            `（共享存储文件 ${escapeControlChars(resolvedChainTipRef.filePath)} 还在，但这条会话不在了，可能已在原生里删除）：resume 打不开它——` +
+            `需要从这一侧继续的话，先重新开一次会话，再用 watch adopt ${resolvedChainTipRef.provider} --session <新会话 id> 换绑，或用 watch chain new <新名字> 另起一条链，或在原生 CLI 里新开一个会话`,
+          resolvedChainTipRef,
+          'missing',
+        );
+      }
+      if (chainTipShared?.state === 'unknown') {
+        throw new Error(
+          `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 状态无法确认：` +
+            `无法核对它是否还在 ${chainTipAdapter?.displayName ?? resolvedChainTipRef.provider} 的存储里（${escapeControlChars(chainTipShared.reason)}）` +
+            `——这不代表它已被删除，先修好该存储（权限、路径或库状态）再重试`,
+        );
+      }
     }
     // 这一轮有几家压根没读成：零结果只说明「没列出来」，不能据此说「这个目录没有会话」，
     // 更不能给「换个 --cwd 写法」或「先开一次会话」这种下一步（换写法修不好权限 / 库的问题）。
@@ -2382,28 +2437,46 @@ export async function handoff(
       // 文件探测已披露 0 字节等读取故障。下面的两档只记录探测通过后的解析结果。
       const resumeParseFailed = !resumeReadProblem && resumeTargetStatus === 'failed';
       const resumeTargetReadableEmpty = !resumeReadProblem && resumeTargetStatus === 'empty';
+      // 共享容器里 parse 出 0 轮同样分不清「空会话」与「已在原生里删除」：按 id 反查一次，
+      // 不能替一条已删除的会话说「可能是刚建出来的空会话」，还给出一条必然失败的 resume。
+      const resumeSharedProbe = resumeTargetReadableEmpty
+        ? await probeSharedContainerSession(resolve(resumeRef.provider), resumeRef)
+        : null;
       let resumeTargetBadLines: UnparsableLines | undefined;
       if (resumeTargetReadableEmpty) {
         // 与 status / chain list / doctor / new 同档：parse 跳过坏行，0 轮也可能是截断文件。
         const subject = `目标会话 ${escapeControlChars(resumeRef.sessionId)}（${target.displayName}）`;
         const badScan = await scanUnparsableJsonLines(resumeRef.filePath, { allowMissing: false });
         resumeTargetBadLines = unparsableLinesField(null, badScan).unparsableLines;
-        warnings.push(
-          `${subject} 解析出 0 轮（没有可继续的对话）：` +
-            describeZeroTurnReason(
-              badScan,
-              `可能是刚建出来的空会话，也可能内容已被清空`,
-              badScan.error
-                ? ''
-                : zeroTurnResumeClaim(badScan, `下面这条 resume 打开的是空会话——`) +
-                  `如果它本该有历史，先在 ${target.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）；` +
-                  `如果挑错了会话，用 watch adopt ${targetId} --session <另一个会话 id> 换绑`,
-            ),
-        );
+        if (resumeSharedProbe?.state === 'missing') {
+          warnings.push(
+            `${subject} 在 ${target.displayName} 的共享存储里已查不到（共享存储文件 ${escapeControlChars(resumeRef.filePath)} 还在，但这条会话不在了，可能已在原生里删除）——不是空会话：` +
+              `下面这条 resume 命令一执行就会失败；如果它本该有历史，先确认是否已在原生里删除，` +
+              `需要换一条会话请用 watch adopt ${targetId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+          );
+        } else if (resumeSharedProbe?.state === 'unknown') {
+          warnings.push(
+            `${subject} 解析出 0 轮，但无法确认它在 ${target.displayName} 的共享存储里是否还在：${escapeControlChars(resumeSharedProbe.reason)}；` +
+              `无法区分「刚建出来的空会话」与「已被删除」，下面这条 resume 可能打不开它——先修好该存储（权限、路径或库状态）再重试`,
+          );
+        } else {
+          warnings.push(
+            `${subject} 解析出 0 轮（没有可继续的对话）：` +
+              describeZeroTurnReason(
+                badScan,
+                `可能是刚建出来的空会话，也可能内容已被清空`,
+                badScan.error
+                  ? ''
+                  : zeroTurnResumeClaim(badScan, `下面这条 resume 打开的是空会话——`) +
+                    `如果它本该有历史，先在 ${target.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）；` +
+                    `如果挑错了会话，用 watch adopt ${targetId} --session <另一个会话 id> 换绑`,
+              ),
+          );
+        }
       }
       const resumeEmptyKind = resumeReadProblem && isEmptySessionFileReason(resumeReadProblem)
         ? 'zero-byte'
-        : resumeTargetReadableEmpty
+        : resumeTargetReadableEmpty && resumeSharedProbe?.state !== 'missing' && resumeSharedProbe?.state !== 'unknown'
           ? 'zero-turns'
           : null;
       return {
@@ -2415,10 +2488,13 @@ export async function handoff(
         chainTipState,
         // 这条分支从不写链记录：调用方不得据此说「这次写了链记录」（第 310 轮）
         chainRecordState: 'not-attempted',
-        ...(resumeReadProblem ? { resumeUnreadable: true } : {}),
+        ...(resumeReadProblem || resumeSharedProbe?.state === 'missing' ? { resumeUnreadable: true } : {}),
         ...(resumeCompressed ? { resumeCompressed: resumeCompressed.kind } : {}),
         ...(resumeParseFailed ? { resumeParseFailed: true } : {}),
-        ...(resumeTargetReadableEmpty ? { resumeTargetEmpty: true } : {}),
+        ...(resumeSharedProbe?.state === 'unknown' ? { resumeUnconfirmed: true as const } : {}),
+        ...(resumeTargetReadableEmpty && resumeSharedProbe?.state !== 'missing' && resumeSharedProbe?.state !== 'unknown'
+          ? { resumeTargetEmpty: true }
+          : {}),
         ...(resumeTargetBadLines ? { unparsableLines: resumeTargetBadLines } : {}),
         ...emptySessionsField(null, resumeEmptyKind),
         ...targetUnfinished,
@@ -2667,6 +2743,9 @@ export async function handoff(
     // 只探 `turns.length === 0` 的情形——有内容时文件是否空着已无意义，也不该多一次 open。
     const emptySourceFile = turns.length === 0 ? await probeSessionReadable(sourceTip.ref.filePath) : null;
     const emptiedSourceFile = emptySourceFile && isEmptySessionFileReason(emptySourceFile) ? emptySourceFile : null;
+    // 共享容器（OpenCode）的文件可读不等于会话还在：`parse` 对「库里没有这条会话」与
+    // 「空会话」都返回 0 轮。0 轮归因先取反证，与 status / chain list / doctor / usage 同一处反查。
+    const sharedSourceProbe = turns.length === 0 ? await probeSharedContainerSession(source, sourceTip.ref) : null;
     // 来源会话本身是空的（`watch new` 建出来的 0 轮会话最典型），目标侧也没有可沿用的会话：
     // 没有任何内容可交接。以前这里照样往下走，把 `toProvider` 记成目标、`toRef` 记成**来源**
     // 那个会话，于是同一份结果里 `resumeCommand` 是 `claude --resume <codex 的 id>`（照抄必然失败），
@@ -2674,6 +2753,24 @@ export async function handoff(
     // 文本模式还印「已从 codex 交接 → claude（0 轮）」。同一个操作走 `open <id> --to` 一直
     // 老实拒绝（「没有可转入的内容」），两条路径对同一件事给出两套结论。
     if (!into && turns.length === 0) {
+      // 共享存储里已查不到这条会话时，「0 轮」不是空会话而是会话没了：resume 打不开它，
+      // 下一步是换绑 / 另起一条链，不是「在原生里打开它确认（可能已被清空）」。
+      if (sharedSourceProbe?.state === 'missing') {
+        throw new HandoffSourceReadError(
+          `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）在 ${source.displayName} 的共享存储里已查不到` +
+            `（共享存储文件 ${escapeControlChars(sourceTip.ref.filePath)} 还在，但这条会话不在了，可能已在原生里删除）：resume 打不开它，不能当作空会话交接；` +
+            `本次未写入任何内容——需要从 ${source.displayName} 侧继续的话，先重新开一次会话，再用 watch adopt ${sourceTip.provider} --session <新会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+          sourceTip.ref,
+          'missing',
+        );
+      }
+      if (sharedSourceProbe?.state === 'unknown') {
+        throw new Error(
+          `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）解析出 0 轮，但无法确认它在 ${source.displayName} 的共享存储里是否还在：` +
+            `${escapeControlChars(sharedSourceProbe.reason)}；无法区分「刚建出来的空会话」与「已被删除」——` +
+            `先修好该存储（权限、路径或库状态）再重试；本次未写入任何内容`,
+        );
+      }
       // 0 字节不是「这条会话本来就没内容」：内容已经没了，下一步是恢复备份而不是开新会话。
       // 以前两种形状共用同一句「没有任何可交接的内容（0 轮）」，而 sessions / recent / doctor /
       // status / chain list 从 283 轮起都已经会说「0 字节，内容已丢失」——只有真正要 resume 的
@@ -2724,7 +2821,7 @@ export async function handoff(
     // 这条披露里的「只把链尾切到 X」依赖下面 recordSwitch 的结果：写失败 / 无库时链尾根本
     // 没切。先攒着，等 chainRecordState 定下来再按三态推（第 311 轮）。
     let zeroTurnDisclosure:
-      | { head: string; targetName: string; targetLabel: string; sourceName: string; sourceProvider: string }
+      | { head: string; targetName: string; targetLabel: string; sourceName: string; sourceProvider: string; advice?: string }
       | null = null;
     // 零增量时 resume 命中的就是既有目标：先探一次它现在的文件状态。
     // 0 字节 / 可读 0 轮进入 `emptySessions.target`；缺失或读不出来必须披露，
@@ -2774,12 +2871,22 @@ export async function handoff(
           : sourceBadScanFailure ?? '可能已被清空';
         zeroTurnDisclosure = {
           head:
-            `${subject} 解析出 0 轮，没有可接力的对话：${reason}` +
-            `${sourceBadScanFailure ? `；${sourceBadScanFailure}` : ''}；`,
+            sharedSourceProbe?.state === 'missing'
+              ? `${subject} 在 ${source.displayName} 的共享存储里已查不到（共享存储文件 ${escapeControlChars(sourceTip.ref.filePath)} 还在，但这条会话不在了，可能已在原生里删除）——不是合法空会话；`
+              : sharedSourceProbe?.state === 'unknown'
+                ? `${subject} 解析出 0 轮，但无法确认它在 ${source.displayName} 的共享存储里是否还在：${escapeControlChars(sharedSourceProbe.reason)}——不能当成合法空会话；`
+                : `${subject} 解析出 0 轮，没有可接力的对话：${reason}` +
+                  `${sourceBadScanFailure ? `；${sourceBadScanFailure}` : ''}；`,
           targetName: target.displayName,
           targetLabel: `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）`,
           sourceName: source.displayName,
           sourceProvider: sourceTip.provider,
+          advice:
+            sharedSourceProbe?.state === 'missing'
+              ? `如果它本该还在，先确认是否已在原生里删除；需要从这条链继续的话，在 ${source.displayName} 里重新开一次会话，再用 watch adopt ${sourceTip.provider} --session <新会话 id> 换绑`
+              : sharedSourceProbe?.state === 'unknown'
+                ? `先修好该存储（权限、路径或库状态）后再重试 watch switch ${sourceTip.provider}；如果只是挑错了会话，用 watch adopt ${sourceTip.provider} --session <另一个会话 id> 换绑`
+                : undefined,
         };
       }
       // 目标也可能同时是空会话（两边都没内容）：这次 resume 打开的就是它，
@@ -2884,9 +2991,10 @@ export async function handoff(
             ? `本次链记录写入失败，链尾没有切到 ${d.targetName}`
             : `本次没有写入链记录（本地库不可用），链尾没有切到 ${d.targetName}`;
       warnings.push(
-        `${d.head}${chainTail}，${d.targetLabel}未被改动` +
-          `——如果这条会话本该有内容，先在 ${d.sourceName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）；` +
-          `如果只是挑错了会话，用 watch adopt ${d.sourceProvider} --session <另一个会话 id> 换绑`,
+        `${d.head}${chainTail}，${d.targetLabel}未被改动——` +
+          (d.advice ??
+            `如果这条会话本该有内容，先在 ${d.sourceName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）；` +
+              `如果只是挑错了会话，用 watch adopt ${d.sourceProvider} --session <另一个会话 id> 换绑`),
       );
     }
     return {
@@ -2896,11 +3004,23 @@ export async function handoff(
       turnCount: 0,
       zeroIncrementReason: turns.length === 0 ? 'source-empty' : 'up-to-date',
       ...(zeroIncrementTargetUnreadable ? { resumeUnreadable: true } : {}),
-      // 来源一侧按解析 / 抽查结果分档；目标一侧只在上面确认它是空会话时报告
+      // 来源一侧按解析 / 抽查结果分档；目标一侧只在上面确认它是空会话时报告。
+      // 共享容器里已查不到（或查不成）的会话不是空会话，不输出 `zero-turns`，改用 `sourceSessionGone`。
       ...emptySessionsField(
-        turns.length === 0 ? (emptiedSourceFile ? 'zero-byte' : 'zero-turns') : null,
+        turns.length === 0
+          ? emptiedSourceFile
+            ? 'zero-byte'
+            : sharedSourceProbe?.state === 'missing' || sharedSourceProbe?.state === 'unknown'
+              ? null
+              : 'zero-turns'
+          : null,
         zeroIncrementTargetKind,
       ),
+      ...(turns.length === 0 && !emptiedSourceFile && sharedSourceProbe?.state === 'missing'
+        ? { sourceSessionGone: { state: 'missing' as const } }
+        : turns.length === 0 && !emptiedSourceFile && sharedSourceProbe?.state === 'unknown'
+          ? { sourceSessionGone: { state: 'unconfirmed' as const, reason: sharedSourceProbe.reason } }
+          : {}),
       ...(notes.length ? { notes } : {}),
       chainRecordState,
       ...unparsableLinesField(sourceBadScan, destBadScan),

@@ -983,6 +983,8 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
       let resumeContentNote: string | undefined;
       if (result.resumeParseFailed) {
         resumeContentNote = 'Watch 未能核对会话内容，恢复结果待确认（原因见上方警告）';
+      } else if (result.resumeUnconfirmed) {
+        resumeContentNote = '无法确认这条会话是否还在（原因见上方警告），恢复结果待确认';
       } else if (result.resumeTargetEmpty) {
         const scan = result.unparsableLines?.target;
         const detail = scan?.error
@@ -997,7 +999,7 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
         console.log('当前链还没有绑定任何会话（没有可交接的来源，本次未写入链记录）。');
         console.log(
           result.resumeUnreadable
-            ? `已找到 ${targetId} 的最新会话，但它的文件现在读不出来（原因见上方警告）；要让链记录指向它，可用 watch adopt ${targetId} --session ${escapeControlChars(result.newRef.sessionId)}`
+            ? `已找到 ${targetId} 的最新会话，但这条会话现在打不开（原因见上方警告）；要让链记录指向它，可用 watch adopt ${targetId} --session ${escapeControlChars(result.newRef.sessionId)}`
             : `已找到 ${targetId} 的最新会话，${openAdvice}；要让链记录指向它，可用 watch adopt ${targetId} --session ${escapeControlChars(result.newRef.sessionId)}`,
         );
       } else if (result.chainTipState === 'recorded') {
@@ -1005,13 +1007,13 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
         // 用户照抄的 resume 一执行就失败，而原因写在 stderr 的警告里，正文得先对得上
         console.log(
           result.resumeUnreadable
-            ? `链尾已在 ${targetId}，但这条会话的文件现在读不出来，直接打开会失败（原因见上方警告）。`
+            ? `链尾已在 ${targetId}，但这条会话现在打不开，直接打开会失败（原因见上方警告）。`
             : `链尾已在 ${targetId}，${resumeContentNote ?? '直接打开即可'}。`,
         );
       } else {
         console.log(
           result.resumeUnreadable
-            ? `无法确认链尾（本次未写入链记录），已找到 ${targetId} 的最新会话，但它的文件现在读不出来（原因见上方警告）。`
+            ? `无法确认链尾（本次未写入链记录），已找到 ${targetId} 的最新会话，但这条会话现在打不开（原因见上方警告）。`
             : `无法确认链尾（本次未写入链记录），已找到 ${targetId} 的最新会话，${openAdvice}。`,
         );
       }
@@ -1037,7 +1039,20 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
         : null;
       // 0 字节来源是另一种事实：内容已经没了，下一步是备份恢复，不能与「本来就没内容」共用一句。
       // 以前这层分档只在 stderr 警告里，stdout 的结论仍说「没有可交接的内容」。
-      if (result.emptySessions?.source === 'zero-byte') {
+      const gone = result.sourceSessionGone;
+      if (gone) {
+        // 共享容器里 sourceSessionGone 的两种档位都要先说「不是空会话」：missing = 已确认删除，
+        // unconfirmed = 反查失败（原因在警告里），下一步分别是换绑 / 修存储。
+        const sourceLabel = getAdapter(result.fromProvider)?.displayName ?? result.fromProvider;
+        const why = gone.state === 'missing'
+          ? `来源会话在 ${sourceLabel} 的共享存储里已查不到（共享存储文件还在，但这条会话不在了，可能已在原生里删除）`
+          : `无法确认来源会话是否还在 ${sourceLabel} 的存储里（原因见上方警告）`;
+        console.log(
+          chainTailFailed
+            ? `本次未写入会话文件（${why}）；但链尾未更新（${tailFailure}）`
+            : `已切到 ${targetId}（链尾已更新；${why}，本次未写入会话文件）`,
+        );
+      } else if (result.emptySessions?.source === 'zero-byte') {
         console.log(
           chainTailFailed
             ? `本次未写入会话文件（来源会话的文件是空的，内容已丢失，需要从备份恢复）；但链尾未更新（${tailFailure}）`
