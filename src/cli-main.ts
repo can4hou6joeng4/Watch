@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, peekIndexedSessionRecords, SEARCH_MAX_HITS, SEARCH_SCAN_LIMIT, searchElsewhereHint, searchSameDirectoryHint, Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure } from './core/store.js';
-import type { Chain, SearchElsewhere } from './core/store.js';
+import type { Chain, SearchElsewhere, SearchHit } from './core/store.js';
 import { aliasChainGroupWarning, chainNamesOf, chainsElsewhereOf, newChainName, splitChainsElsewhere } from './core/chain-alias.js';
 import { describeFindings } from './core/findings.js';
 import { adoptedParseFailureWarning, adoptedSessionReadProblemWarning, adoptIntoChain, blockedHint, chainStatus, chainUsage, collectTips, createChainSession, currentChainShiftNote, describeCreatedSessionWithoutCommand, describeSourceChangedDuringPrompt, emptyChainBindHint, handoff, HandoffBlockedError, HandoffEmptySourceError, HandoffSourceReadError, notCurrentChainWarning, pickLatestTip, probeSharedContainerSession, rebindHint, snapshotSourceState, sourceChangeSince, sourceDriftFields, storeUnavailableWarning } from './core/handoff.js';
@@ -4443,7 +4443,23 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
     const { hits, truncated, perSessionCapped, idPrefixCapped, candidatesSaturated } = store.searchMessagesWithMeta(query, cwd);
     // 索引里可能有 `--include-compressed` 建进来的 `.jsonl.zst` 副本（之后的默认搜索也会命中）：
     // 命中必须标出来，否则用户会以为片段来自普通 `.jsonl`，去文件里找不到这段话。
-    const compressedHits = hits.filter((h) => isCompressedSessionPath(h.filePath));
+    // 反过来，记录里的 `.zst` 可能已被原生重新展开成同名明文（继续该会话时 Codex 会这么做）：
+    // 这时再标 [压缩副本]、说「片段按解压流生成」同样误导——文件已经是普通 `.jsonl`，
+    // 按 id 用 watch open / watch prompt 就能按明文读。按实际存在的路径解析，
+    // 同一路径只 lstat 一次（同一条会话常有多段片段命中）。
+    const pathViews = new Map<string, { filePath: string; expanded: boolean }>();
+    const hitViews: { hit: SearchHit; filePath: string; expanded: boolean }[] = [];
+    for (const h of hits) {
+      let view = pathViews.get(h.filePath);
+      if (!view) {
+        const expandedPath = await expandedCompressedSibling(h.filePath);
+        view = { filePath: expandedPath ?? h.filePath, expanded: Boolean(expandedPath) };
+        pathViews.set(h.filePath, view);
+      }
+      hitViews.push({ hit: h, ...view });
+    }
+    const compressedHits = hitViews.filter((v) => v.expanded === false && isCompressedSessionPath(v.filePath));
+    const expandedHits = hitViews.filter((v) => v.expanded);
     // 换过 WATCH_OPENCODE_DB / 数据目录后，旧库的索引行会被保留（第 654 轮）：它们照样命中，
     // 但当前库按 id 反查不到，open / prompt 打不开（第 655 轮）。命中片段看起来完全可用，
     // 不标出来用户会以为 id 抄错。逐条标记，并在 warnings 里点名两个库与恢复办法。
@@ -4535,16 +4551,25 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
         // 零命中 + ok:true 分不清「这个目录没有匹配」与「--cwd 不可用」：与 status / sessions / recent / usage 同字段
         ...cwdStateField(cwdProbe),
         // 命中可能是压缩副本（之后不带 --include-compressed 也会命中）：结构化字段与文本标记同源；
-        // 来自另一个共享库的命中同样带标记（r656），脚本不用解析中文
+        // 来自另一个共享库的命中同样带标记（r656），脚本不用解析中文。
+        // 索引行记着 `.zst` 但原生已重新展开时，`filePath` 换成实际存在的明文，
+        // 并标 `expanded`——脚本拿到的路径与标记必须指向用户实际要去读的文件。
         hits:
-          compressedHits.length || otherContainer.marked.size
-            ? hits.map((h) => ({
-                ...h,
-                ...(isCompressedSessionPath(h.filePath) ? { compressed: true as const } : {}),
-                ...(otherContainer.marked.has(otherContainerHitKey(h.provider, h.sessionId))
-                  ? { otherContainer: true as const }
-                  : {}),
-              }))
+          compressedHits.length || expandedHits.length || otherContainer.marked.size
+            ? hits.map((h) => {
+                const view = pathViews.get(h.filePath)!;
+                return {
+                  ...h,
+                  ...(view.expanded
+                    ? { filePath: view.filePath, expanded: true as const }
+                    : isCompressedSessionPath(h.filePath)
+                      ? { compressed: true as const }
+                      : {}),
+                  ...(otherContainer.marked.has(otherContainerHitKey(h.provider, h.sessionId))
+                    ? { otherContainer: true as const }
+                    : {}),
+                };
+              })
             : hits,
         ...(Object.keys(coverageJson).length ? { coverage: coverageJson } : {}),
         ...(truncated ? { truncated: true } : {}),
@@ -4586,15 +4611,32 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
       return;
     }
     for (const h of hits) {
+      // 标记按「实际存在的路径」判定：记录是 `.zst` 但原生已重新展开成同名明文时，
+      // 用户能直接打开普通 `.jsonl`，不能再标成压缩副本。
+      const view = pathViews.get(h.filePath)!;
       const other = otherContainer.marked.get(otherContainerHitKey(h.provider, h.sessionId));
       console.log(
-        `${h.provider}  ${escapeControlChars(h.sessionId)}${isCompressedSessionPath(h.filePath) ? '  [压缩副本]' : ''}` +
+        `${h.provider}  ${escapeControlChars(h.sessionId)}` +
+          `${
+            view.expanded
+              ? '  [压缩副本已展开]'
+              : isCompressedSessionPath(h.filePath)
+                ? '  [压缩副本]'
+                : ''
+          }` +
           `${other ? `  [另一个 ${escapeControlChars(other.displayName)} 库]` : ''}`,
       );
       console.log(`  ${escapeControlChars(h.snippet.replace(/\s+/g, ' '))}`);
     }
     if (compressedHits.length) {
       console.error('提示: 命中含压缩副本（.jsonl.zst）；片段按解压流生成，完整内容按 id 用 watch open / watch prompt 读取');
+    }
+    if (expandedHits.length) {
+      // 与索引补句（r666）同一事实：`.zst` 已被原生重新展开，片段实际来自同名明文。
+      // 旧句子说「片段按解压流生成」，会让用户跳过本来可直接读的明文文件。
+      console.error(
+        '提示: 命中记录是压缩副本、但原生已重新展开为同名明文；片段按明文生成，完整内容按 id 用 watch open / watch prompt 读取',
+      );
     }
     if (truncated) {
       console.error(
