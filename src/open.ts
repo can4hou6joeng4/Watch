@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
-import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
+import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeSharedContainerSession, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
 import { contentLossField, contentLossOf, contextDisclosuresField, sourceContextDisclosuresOnly, type ContextDisclosures, type ContextDisclosuresField, emptySessionsField, sourceEmptySessionOnly, type EmptySessions, type EmptySessionsField, sourceUnfinishedField, type SourceUnfinished, type SourceUnfinishedField, targetUnfinishedField, type TargetUnfinished, type TargetUnfinishedField, countAttachmentLoss, countBashControlLoss, countTextEventLoss, countToolFailureLoss, type ContentLoss, type ContentLossField, describeAttachmentLoss, describeBashControlLoss, describeTextEventLoss, describeToolFailureLoss, describeDanglingToolCalls, describeUnansweredTail, describeResumeTargetUnfinished, dedupeCallEvents, findContextDisclosure, countPairedTurnsMissingEvents } from './core/rich.js';
 import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure } from './core/store.js';
 import { clipCodePoints } from './core/display.js';
@@ -201,9 +201,10 @@ export type ReuseScanGap = 'list-failed' | 'candidates-unreadable' | 'capped' | 
  * 链上有一条目标 provider 的配对会话、这次却没有沿用它的原因：
  * zero-byte = 文件 0 字节（内容已丢失）；zero-turns = 文件有内容却解析出 0 轮；
  * unreadable = 读取 / 解析失败；compressed = 只剩完好的同名压缩副本（让原生重新展开后可再用）；
- * compressed-empty = 只剩 0 字节的压缩副本；diverged = 它缺少来源一半或更多的轮次，不按同一条线沿用。
+ * compressed-empty = 只剩 0 字节的压缩副本；diverged = 它缺少来源一半或更多的轮次，不按同一条线沿用；
+ * gone = 共享容器里已查不到这条会话（库文件还在或已不在，会话本身不在了）。
  */
-export type ChainPairSkipReason = 'zero-byte' | 'zero-turns' | 'unreadable' | 'compressed' | 'compressed-empty' | 'diverged';
+export type ChainPairSkipReason = 'zero-byte' | 'zero-turns' | 'unreadable' | 'compressed' | 'compressed-empty' | 'diverged' | 'gone';
 export type ChainPairSkipped = { sessionId: string; reason: ChainPairSkipReason };
 
 export type PublicOpenPlan = {
@@ -1766,24 +1767,46 @@ async function planOpenInProvider(
         );
       }
       if (pairTurns.length === 0) {
-        // 文件在、parse 也成功，却解析不出任何对话（只剩 rollout 头 / 内容被清空）：
-        // 决策 1 的内容校验必然不通过，静默退到内容匹配或新建。链绑定仍指向这条空会话，
-        // 下一次 switch 会再次撞上——与 0 字节副本同一类，不能当作「正常换用」。
-        // parse 跳过坏行不会报错：不扫一遍就会把「文件被截断」讲成「本来就没有对话」。
-        const pairBadScan = await scanUnparsableJsonLines(chainPaired.filePath, { allowMissing: false });
-        const pairZeroFacts =
-          pairBadScan.count > 0
-            ? `文件里有 ${pairBadScan.count} 行无法解析（截断或损坏），内容可能是被截断而不只是「本来就没有对话」`
-            : describeBadLinesScanFailure(
-                  pairBadScan,
-                  `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)}`,
-                  '内容是否被截断无法确认——先确认该文件可读再重试',
-                ) ?? '文件在，但没有可复用的对话';
-        diagnostics?.push(
-          `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 解析出 0 轮（${pairZeroFacts}）；本次不沿用，改用内容匹配或新建——` +
-            `链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 仍会落回这条会话；` +
-            `可先在 ${target.displayName} 里继续它确认是否可用，或 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
-        );
+        // 共享容器里 parse 出 0 轮同样分不清「空会话」与「已在原生里删除」：库文件在、
+        // 可读、非 0 字节，旧实现会说「文件在，但没有可复用的对话」。按 id 反查一次，
+        // 已删除的配对目标不能讲成空会话，也不能让人以为它之后还能被 switch 落回。
+        const pairSharedProbe = await probeSharedContainerSession(target, chainPaired);
+        if (pairSharedProbe?.state === 'missing') {
+          chainPairSkipped = { sessionId: chainPaired.sessionId, reason: 'gone' };
+          const pairStorePresence = await sessionFilePresence(chainPaired.filePath);
+          const storeDetail = pairStorePresence.state === 'missing'
+            ? `共享存储文件 ${escapeControlChars(chainPaired.filePath)} 已不存在`
+            : `共享存储文件 ${escapeControlChars(chainPaired.filePath)} 还在，但这条会话不在了`;
+          diagnostics?.push(
+            `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 在 ${target.displayName} 的共享存储里已查不到（${storeDetail}，可能已在原生里删除）：` +
+              `本次不沿用，改用内容匹配或新建——链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 会按「已查不到」处理并改指新会话；` +
+              `需要换一条会话请用 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+          );
+        } else if (pairSharedProbe?.state === 'unknown') {
+          diagnostics?.push(
+            `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 解析出 0 轮，但无法确认它在 ${target.displayName} 的共享存储里是否还在：${escapeControlChars(pairSharedProbe.reason)}；` +
+              `无法区分「空会话」与「已被删除」，本次不沿用，改用内容匹配或新建——先修好该存储（权限、路径或库状态）再重试；链绑定仍指向它，之后的 switch 仍会落回这条会话`,
+          );
+        } else {
+          // 文件在、parse 也成功，却解析不出任何对话（只剩 rollout 头 / 内容被清空）：
+          // 决策 1 的内容校验必然不通过，静默退到内容匹配或新建。链绑定仍指向这条空会话，
+          // 下一次 switch 会再次撞上——与 0 字节副本同一类，不能当作「正常换用」。
+          // parse 跳过坏行不会报错：不扫一遍就会把「文件被截断」讲成「本来就没有对话」。
+          const pairBadScan = await scanUnparsableJsonLines(chainPaired.filePath, { allowMissing: false });
+          const pairZeroFacts =
+            pairBadScan.count > 0
+              ? `文件里有 ${pairBadScan.count} 行无法解析（截断或损坏），内容可能是被截断而不只是「本来就没有对话」`
+              : describeBadLinesScanFailure(
+                    pairBadScan,
+                    `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)}`,
+                    '内容是否被截断无法确认——先确认该文件可读再重试',
+                  ) ?? '文件在，但没有可复用的对话';
+          diagnostics?.push(
+            `链上 ${target.displayName} 会话 ${escapeControlChars(chainPaired.sessionId)} 解析出 0 轮（${pairZeroFacts}）；本次不沿用，改用内容匹配或新建——` +
+              `链绑定仍指向它，本次改用内容匹配或新建不会改动链记录，之后的 switch 仍会落回这条会话；` +
+              `可先在 ${target.displayName} 里继续它确认是否可用，或 watch adopt ${target.id} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+          );
+        }
       }
     }
   }
