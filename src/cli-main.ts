@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
-import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, SEARCH_MAX_HITS, SEARCH_SCAN_LIMIT, searchElsewhereHint, searchSameDirectoryHint, Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure } from './core/store.js';
+import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, peekIndexedSessionRecords, SEARCH_MAX_HITS, SEARCH_SCAN_LIMIT, searchElsewhereHint, searchSameDirectoryHint, Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure } from './core/store.js';
 import type { Chain, SearchElsewhere } from './core/store.js';
 import { aliasChainGroupWarning, chainNamesOf, chainsElsewhereOf, newChainName, splitChainsElsewhere } from './core/chain-alias.js';
 import { describeFindings } from './core/findings.js';
@@ -21,7 +21,7 @@ import { inspectManifestFilesOnDisk } from './core/manifest-disk.js';
 import { collectWorkManifest, isEmptyWorkManifest } from './core/work-manifest.js';
 import { handleFatal } from './core/fatal.js';
 import { getAdapter, listAdapters, listProviders, noSessionHint, unknownProviderMessage } from './providers/registry.js';
-import { checkOpenInProvider, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
+import { checkOpenInProvider, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
 import type { LookupMiss } from './open.js';
 import { PreflightBlockedError, SessionLookupFailureError } from './providers/adapter.js';
 import { sessionIdCommandProblem } from './core/shell-quote.js';
@@ -2291,10 +2291,16 @@ async function cmdPrompt(
     const resolved = await resolveById(sessionId, provider, null, listAdapters(), diagnostics, misses);
     if (!resolved) {
       const headline = lookupMissHeadline('会话', sessionId, misses, provider);
+      // 只读命令不走 openStore()（那会建库并跑迁移）；本地库已存在时以只读方式查一眼
+      // 搜索索引，补上与 open 同一份线索（第 660 轮）。库不存在 / 读不出来时不补句。
+      const indexed = headline
+        ? null
+        : await indexedSessionRecordsHint(peekIndexedSessionRecords(process.env.WATCH_DB ?? defaultDbPath(), sessionId));
       fail(
         json,
         headline ??
           `未找到会话: ${escapeControlChars(sessionId)}${provider ? `（provider=${provider}）` : ''}。` +
+            `${indexed ? `${indexed}。` : ''}` +
             `请确认 id 正确且对应 CLI 已安装登录。${LOOKUP_NEXT_STEP}`,
         // 与 open 失败结果同口径：反查「命中却读不出来 / 没查全」时给脚本逐家结论，
         // 不用解析中文才知道 id 没写错；干净未命中不输出
@@ -2794,10 +2800,15 @@ async function cmdInspect(
   const resolved = await resolveById(sessionId, provider, null, listAdapters(), diagnostics, misses);
   if (!resolved) {
     const headline = lookupMissHeadline('会话', sessionId, misses, provider);
+    // 与 prompt 同一档：只读入口不建库，库已存在时以只读方式补一句索引线索（第 660 轮）
+    const indexed = headline
+      ? null
+      : await indexedSessionRecordsHint(peekIndexedSessionRecords(process.env.WATCH_DB ?? defaultDbPath(), sessionId));
     fail(
       json,
       headline ??
         `未找到会话: ${escapeControlChars(sessionId)}${provider ? `（provider=${provider}）` : ''}。` +
+          `${indexed ? `${indexed}。` : ''}` +
           `请确认 id 正确且对应 CLI 已安装登录。${LOOKUP_NEXT_STEP}`,
       // 与 open / prompt 失败结果同口径：命中却读不出来 / 没查全时给结构化 misses
       misses.length ? { lookupMisses: misses } : {},

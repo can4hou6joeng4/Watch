@@ -3,7 +3,7 @@ import { resolve as pathResolve } from 'node:path';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
 import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeSharedContainerSession, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
 import { contentLossField, contentLossOf, contextDisclosuresField, sourceContextDisclosuresOnly, type ContextDisclosures, type ContextDisclosuresField, emptySessionsField, sourceEmptySessionOnly, type EmptySessions, type EmptySessionsField, sourceUnfinishedField, type SourceUnfinished, type SourceUnfinishedField, targetUnfinishedField, type TargetUnfinished, type TargetUnfinishedField, countAttachmentLoss, countBashControlLoss, countTextEventLoss, countToolFailureLoss, type ContentLoss, type ContentLossField, describeAttachmentLoss, describeBashControlLoss, describeTextEventLoss, describeToolFailureLoss, describeDanglingToolCalls, describeUnansweredTail, describeResumeTargetUnfinished, dedupeCallEvents, findContextDisclosure, countPairedTurnsMissingEvents } from './core/rich.js';
-import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure } from './core/store.js';
+import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure, type IndexedSessionRecord } from './core/store.js';
 import { clipCodePoints } from './core/display.js';
 import { IS_WIN, normalizePath, stripDevicePrefix } from './core/platform.js';
 import { trimUserKey } from './core/cli-input.js';
@@ -569,8 +569,8 @@ function idTypoHint(mapping: Store | null, raw: string): string | null {
  * 但当前只扫描新目录，`open` 同样只回「未找到会话」。以前这里只处理共享容器（理由是不符
  * `sharedSessionFile` 的适配器可以靠映射兜底），可映射只记 Watch 反查过的会话，搜索过的
  * 目录里没打开过的会话不会进映射——于是「索引里有、映射里没有」时依然沉默。
- * 逐会话文件没有单一「当前库」可比，所以只陈述「文件还在、当前存储里查不到」，
- * 给出目录变量名让用户换回去，不替索引猜测它属于哪个根。
+ * 逐会话文件没有单一「当前库」可比，所以只陈述「文件还在、这次反查没有命中」，
+ * 给出目录变量名让用户换回去，不替索引猜测它属于哪个根，也不把别家没查成讲成没有。
  */
 const SESSION_DIR_ENV_NAMES: Record<string, string> = {
   claude: 'CLAUDE_CONFIG_DIR',
@@ -582,13 +582,24 @@ const SESSION_DIR_ENV_NAMES: Record<string, string> = {
 
 async function indexedElsewhereHint(mapping: Store | null, sessionId: string): Promise<string | null> {
   if (!mapping) return null;
-  let rows: ReturnType<Store['findIndexedSessionRecords']>;
+  let rows: IndexedSessionRecord[];
   try {
     rows = mapping.findIndexedSessionRecords(sessionId);
   } catch {
     // 索引读不出来不改变「未找到」这个结论，正文已有的库提示足够
     return null;
   }
+  return indexedSessionRecordsHint(rows);
+}
+
+/**
+ * 索引补句的渲染部分：`open`（经 `Store`）与 `prompt` / `inspect`（经
+ * `peekIndexedSessionRecords()` 只读打开）共用同一份判定与文案（第 660 轮）。
+ *
+ * 只报索引里记着什么、文件现在还在不在；不把缓存讲成原生存储的当前结论。
+ * 文件已不在时返回 null（「换回去」帮不上忙，也不该暗示它还在）。
+ */
+export async function indexedSessionRecordsHint(rows: readonly IndexedSessionRecord[]): Promise<string | null> {
   for (const row of rows) {
     const adapter = getAdapter(row.provider);
     if (!adapter) continue;
@@ -604,7 +615,7 @@ async function indexedElsewhereHint(mapping: Store | null, sessionId: string): P
         : '（如果刚换过这家 CLI 的配置 / 数据目录，先换回建索引时用的那个再试）';
       return (
         `本地搜索索引里记着这条会话（${label}，文件 ${escapeControlChars(recorded)}，目录 ${escapeControlChars(row.cwd)}），文件现在还在；` +
-        `但当前扫描的 ${label} 存储里按 id 查不到${envNote}；索引可能已过期，重跑 watch search 可刷新`
+        `但这次按 id 反查没有命中${envNote}；索引可能已过期，重跑 watch search 可刷新`
       );
     }
     let current: string;

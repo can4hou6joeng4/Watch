@@ -55,22 +55,22 @@ export function readSqliteFileHead(filePath: string): SqliteFileHead {
 }
 
 /**
- * 只读列出库里的表名（不含 `sqlite_*`）。
+ * 以只读连接打开已有的 SQLite 库并执行一段读取。
  *
- * WAL 模式的库被只读打开时会顺带生成空的 `-shm` / `-wal`，所以只删掉「探之前不存在、
- * 由这次探测生成」的那两个，不在别人的目录里留垃圾。探不出来时把错误交给调用方判断——
- * 「读不出来」不等于「这不是我们的库」。
+ * WAL 模式的库被只读打开时会顺带生成空的 `-shm` / `-wal`，所以只删掉「打开之前不存在、
+ * 由这次读取生成」的那两个，不在别人的目录里留垃圾。读不出来时把错误交给调用方判断——
+ * 「读不出来」不等于「这不是我们的库」，也不等于「这里没有记录」。
+ *
+ * 只用于**已经确认存在**的库文件；库不存在时 `DatabaseSync` 会抛错，不会替调用方创建。
+ * 调用方负责先做路径与归属检查（文件头 / 表名），这里只保证连接本身不改动库内容。
  */
-export function probeSqliteTables(filePath: string): { tables: string[] } | { error: unknown } {
+export function withReadOnlySqlite<T>(filePath: string, fn: (db: DatabaseSync) => T): { value: T } | { error: unknown } {
   const companions = [`${filePath}-shm`, `${filePath}-wal`];
   const preexisting = new Set(companions.filter((p) => existsSync(p)));
   try {
     const db = new DatabaseSync(filePath, { readOnly: true });
     try {
-      const rows = db
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        .all() as { name: string }[];
-      return { tables: rows.map((r) => r.name) };
+      return { value: fn(db) };
     } finally {
       db.close();
     }
@@ -86,6 +86,22 @@ export function probeSqliteTables(filePath: string): { tables: string[] } | { er
       }
     }
   }
+}
+
+/**
+ * 只读列出库里的表名（不含 `sqlite_*`）。
+ *
+ * 探不出来时把错误交给调用方判断——「读不出来」不等于「这不是我们的库」。
+ */
+export function probeSqliteTables(filePath: string): { tables: string[] } | { error: unknown } {
+  const result = withReadOnlySqlite(filePath, (db) => {
+    const rows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+      .all() as { name: string }[];
+    return rows.map((r) => r.name);
+  });
+  if ('error' in result) return { error: result.error };
+  return { tables: result.value };
 }
 
 /** 表名清单在错误文案里最多列几个、每个多长（表名来自别人的库，长度与字符集都不受我们控制） */

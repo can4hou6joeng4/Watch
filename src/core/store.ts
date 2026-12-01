@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { cwdControlCharsNote, sameDirectorySync } from './cwd.js';
 import { clipCodePoints, escapeControlChars } from './display.js';
 import { normalizePath } from './platform.js';
-import { describeSqliteTableNames, probeSqliteTables, readSqliteFileHead } from './sqlite-file.js';
+import { describeSqliteTableNames, probeSqliteTables, readSqliteFileHead, withReadOnlySqlite } from './sqlite-file.js';
 import type { ProcessEvent, SessionRef, UnifiedTurn } from './types.js';
 
 /**
@@ -385,6 +385,55 @@ function assertUsableStoreFile(dbPath: string): void {
   }
 }
 
+/** 搜索索引里记过的一条会话（`search_index` 是可重建缓存，字段只代表建索引时的状态） */
+export type IndexedSessionRecord = { provider: string; sessionId: string; cwd: string; filePath: string };
+
+const INDEXED_SESSION_SQL =
+  'SELECT provider, session_id, cwd, file_path FROM search_index WHERE session_id=? ORDER BY mtime_ms DESC LIMIT ?';
+
+function mapIndexedSessionRows(
+  rows: { provider: string; session_id: string; cwd: string; file_path: string }[],
+): IndexedSessionRecord[] {
+  return rows.map((row) => ({
+    provider: row.provider,
+    sessionId: row.session_id,
+    cwd: row.cwd,
+    filePath: row.file_path,
+  }));
+}
+
+/**
+ * 只读地按完整 id 查搜索索引，不创建、不迁移、不改动本地库。
+ *
+ * `watch prompt` / `watch inspect` 承诺只读（不建本地库、更不跑迁移），拿不到 `Store`
+ * 实例；但它们在反查失败时应当给出与 `open` 同一份线索。这里只做四件事：读文件头确认
+ * 是 Watch 的库、不碰 schema 比本程序新的库、只读列出表名、只读查 `search_index`。
+ * 库不存在 / 读不出来 / 不是 Watch 的库 / 没有 `search_index` 表都返回空数组——
+ * 这是补句不是事实来源，调用方照旧按「未找到」回答，并说明索引可能过期。
+ */
+export function peekIndexedSessionRecords(dbPath: string, sessionId: string, limit = 5): IndexedSessionRecord[] {
+  const id = sessionId.trim();
+  if (!id || dbPath === ':memory:') return [];
+  const head = readSqliteFileHead(dbPath);
+  if (head.kind !== 'file' || head.size === 0 || !head.hasMagic) return [];
+  // 比本程序新的库连只读打开都不做：只读连接也会写 WAL 头，且列含义可能已变
+  if (head.userVersion > SCHEMA_VERSION) return [];
+  const probe = probeSqliteTables(dbPath);
+  if ('error' in probe || !looksLikeWatchStore(probe.tables) || !probe.tables.includes('search_index')) return [];
+  const result = withReadOnlySqlite(
+    dbPath,
+    (db) =>
+      db.prepare(INDEXED_SESSION_SQL).all(id, limit) as {
+        provider: string;
+        session_id: string;
+        cwd: string;
+        file_path: string;
+      }[],
+  );
+  if ('error' in result) return [];
+  return mapIndexedSessionRows(result.value);
+}
+
 /**
  * 本地单库持久化（node:sqlite 同步 API，与 router 串行队列匹配）。
  * 迁移：PRAGMA user_version 步进，每版幂等（参考 hapi hub/src/store）。
@@ -686,23 +735,16 @@ export class Store {
    * （第 656 轮搜索按同一份事实标记命中）。调用方必须把「索引可能已过期」说出来，
    * 不能拿缓存冒充原生存储的当前结论。
    */
-  findIndexedSessionRecords(
-    sessionId: string,
-    limit = 5,
-  ): { provider: string; sessionId: string; cwd: string; filePath: string }[] {
+  findIndexedSessionRecords(sessionId: string, limit = 5): IndexedSessionRecord[] {
     const id = sessionId.trim();
     if (!id) return [];
-    const rows = this.db
-      .prepare(
-        'SELECT provider, session_id, cwd, file_path FROM search_index WHERE session_id=? ORDER BY mtime_ms DESC LIMIT ?',
-      )
-      .all(id, limit) as { provider: string; session_id: string; cwd: string; file_path: string }[];
-    return rows.map((row) => ({
-      provider: row.provider,
-      sessionId: row.session_id,
-      cwd: row.cwd,
-      filePath: row.file_path,
-    }));
+    const rows = this.db.prepare(INDEXED_SESSION_SQL).all(id, limit) as {
+      provider: string;
+      session_id: string;
+      cwd: string;
+      file_path: string;
+    }[];
+    return mapIndexedSessionRows(rows);
   }
 
   reindexSession(opts: {
