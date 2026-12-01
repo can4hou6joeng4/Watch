@@ -606,10 +606,16 @@ export async function indexedSessionRecordsHint(rows: readonly IndexedSessionRec
   for (const row of rows) {
     const adapter = getAdapter(row.provider);
     if (!adapter) continue;
+    // 记录可能是 `.jsonl.zst`，而原生继续该会话时已重新展开成同名明文并删掉副本（第 666 轮；
+    // status / switch / usage / recent 都按同一判据）。继续 stat 旧路径会得到「文件已不在」，
+    // 补句就此消失——明文就在原处，换回原目录就能读。
+    const expanded = await expandedCompressedSibling(row.filePath);
+    const presentPath = expanded ?? row.filePath;
     // 记录的文件已不在时「换回去」帮不上忙，也不该暗示它还在：退回通用文案
-    const presence = await sessionFilePresence(row.filePath);
+    const presence = await sessionFilePresence(presentPath);
     if (presence.state !== 'present' || !presence.isFile) continue;
-    const recorded = pathResolve(row.filePath);
+    const recorded = pathResolve(presentPath);
+    const expandedNote = expanded ? '；索引记的压缩副本已重新展开为同名明文' : '';
     const label = adapter.displayName;
     if (!adapter.sharedSessionFile || !adapter.sharedContainerPath) {
       const envName = SESSION_DIR_ENV_NAMES[adapter.id];
@@ -617,7 +623,7 @@ export async function indexedSessionRecordsHint(rows: readonly IndexedSessionRec
         ? `（如果刚改过 ${envName} 或换了默认数据目录，先换回建索引时用的那个再试）`
         : '（如果刚换过这家 CLI 的配置 / 数据目录，先换回建索引时用的那个再试）';
       return (
-        `本地搜索索引里记着这条会话（${label}，文件 ${escapeControlChars(recorded)}，目录 ${escapeControlChars(row.cwd)}），文件现在还在；` +
+        `本地搜索索引里记着这条会话（${label}，文件 ${escapeControlChars(recorded)}，目录 ${escapeControlChars(row.cwd)}${expandedNote}），文件现在还在；` +
         `但这次按 id 反查没有命中${envNote}；索引可能已过期，重跑 watch search 可刷新`
       );
     }
@@ -695,18 +701,24 @@ export async function indexedCwdRecordsHint(
   limit = 20,
 ): Promise<string | null> {
   const seenSession = new Set<string>();
-  const presentByProvider = new Map<string, IndexedSessionRecord>();
+  const presentByProvider = new Map<string, { row: IndexedSessionRecord; path: string }>();
   let presentCount = 0;
+  let expandedCount = 0;
   for (const row of rows) {
     const key = `${row.provider}:${row.sessionId}`;
     if (seenSession.has(key)) continue;
     seenSession.add(key);
-    if (isCompressedSessionPath(row.filePath)) continue;
     if (!getAdapter(row.provider)) continue;
-    const presence = await sessionFilePresence(row.filePath);
+    // 记录里的压缩副本已被原生重新展开时按明文判断（第 666 轮）：列表本来不列压缩副本，
+    // 但同名明文会列——这时沉默会把「换回原目录就能列出」讲成「这个目录没聊过」。
+    const expanded = await expandedCompressedSibling(row.filePath);
+    if (!expanded && isCompressedSessionPath(row.filePath)) continue;
+    const presentPath = expanded ?? row.filePath;
+    const presence = await sessionFilePresence(presentPath);
     if (presence.state !== 'present' || !presence.isFile) continue;
     presentCount += 1;
-    if (!presentByProvider.has(row.provider)) presentByProvider.set(row.provider, row);
+    if (expanded) expandedCount += 1;
+    if (!presentByProvider.has(row.provider)) presentByProvider.set(row.provider, { row, path: presentPath });
   }
   if (!presentCount) return null;
   const labels: string[] = [];
@@ -717,13 +729,16 @@ export async function indexedCwdRecordsHint(
     const envName = SESSION_DIR_ENV_NAMES[provider];
     if (envName && !envNames.includes(envName)) envNames.push(envName);
   }
-  const example = pathResolve([...presentByProvider.values()][0]!.filePath);
+  const example = pathResolve([...presentByProvider.values()][0]!.path);
   const capNote = rows.length >= limit ? `索引最多统计最近 ${limit} 条；` : '';
+  const expandedNote = expandedCount
+    ? `其中 ${expandedCount} 条记录里的压缩副本已被原生重新展开，按同名明文统计；`
+    : '';
   const envNote = envNames.length
     ? `如果刚改过 ${envNames.join(' / ')} 或换了默认数据目录，先换回建索引时用的那个再试`
     : '如果刚换过这家的配置 / 数据目录或共享存储路径，先换回建索引时用的那个再试';
   return (
-    `本地搜索索引里记着这个目录的 ${presentCount} 条会话（${labels.join('、')}；${capNote}文件仍在，如 ${escapeControlChars(example)}），` +
+    `本地搜索索引里记着这个目录的 ${presentCount} 条会话（${labels.join('、')}；${capNote}${expandedNote}文件仍在，如 ${escapeControlChars(example)}），` +
     `但这次没有列出它们；${envNote}；索引可能已过期，重跑 watch search 可刷新`
   );
 }
