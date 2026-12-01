@@ -6,7 +6,7 @@ import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, SEARCH_MAX_
 import type { Chain, SearchElsewhere } from './core/store.js';
 import { aliasChainGroupWarning, chainNamesOf, chainsElsewhereOf, newChainName, splitChainsElsewhere } from './core/chain-alias.js';
 import { describeFindings } from './core/findings.js';
-import { adoptedParseFailureWarning, adoptedSessionReadProblemWarning, adoptIntoChain, blockedHint, chainStatus, chainUsage, collectTips, createChainSession, currentChainShiftNote, describeCreatedSessionWithoutCommand, describeSourceChangedDuringPrompt, emptyChainBindHint, handoff, HandoffBlockedError, HandoffEmptySourceError, HandoffSourceReadError, notCurrentChainWarning, pickLatestTip, rebindHint, snapshotSourceState, sourceChangeSince, sourceDriftFields, storeUnavailableWarning } from './core/handoff.js';
+import { adoptedParseFailureWarning, adoptedSessionReadProblemWarning, adoptIntoChain, blockedHint, chainStatus, chainUsage, collectTips, createChainSession, currentChainShiftNote, describeCreatedSessionWithoutCommand, describeSourceChangedDuringPrompt, emptyChainBindHint, handoff, HandoffBlockedError, HandoffEmptySourceError, HandoffSourceReadError, notCurrentChainWarning, pickLatestTip, probeSharedContainerSession, rebindHint, snapshotSourceState, sourceChangeSince, sourceDriftFields, storeUnavailableWarning } from './core/handoff.js';
 import { reindexCwd, type SearchCoverage } from './core/search.js';
 import type { SessionRef } from './core/types.js';
 import type { TokenUsage } from './core/types.js';
@@ -780,7 +780,7 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
     }));
     return;
   }
-  const { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipTurns, unreadable, history, historyFailed, lineage, chain: current, warnings } = result;
+  const { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipSessionMissing, chainTipTurns, unreadable, history, historyFailed, lineage, chain: current, warnings } = result;
   for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);
   // 链名是用户输入、库里可能留着写入守卫上线前的坏名字：进终端前转义，别把 ESC / 换行打出去
   if (current) console.log(`链: ${escapeControlChars(current.name)}${current.status === 'archived' ? ' [归档]' : ''}  (${escapeControlChars(current.id)})`);
@@ -808,6 +808,13 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
     console.log(
       `未发现可列出的原生会话；链尾记录的是 ${chainTip.provider} 会话 ${escapeControlChars(chainTip.ref.sessionId)}，` +
         `其文件当前不可用（原因见上方警告）——${tipNext}；或者${rebindHint(chainTip.provider)}`,
+    );
+  } else if (!tips.length && chainTip && chainTipSessionMissing) {
+    // 共享存储（OpenCode）里已查不到这条会话：容器文件还在，但 resume 打不开、切换也会失败。
+    // 这一档不是「文件不可用」，不能沿用上一分支的「恢复该文件」建议。
+    console.log(
+      `未发现可列出的原生会话；链尾记录的是 ${chainTip.provider} 会话 ${escapeControlChars(chainTip.ref.sessionId)}，` +
+        `但 ${chainTip.provider} 的存储里已查不到它（原因见上方警告）——${rebindHint(chainTip.provider)}，或用 watch chain new <新名字> 另起一条链`,
     );
   } else if (!tips.length && cwdIssue) {
     // 路径本身不可用（不存在 / 不是目录 / 无权访问）：零结果与「这个目录里有没有会话」无关。
@@ -1677,6 +1684,10 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
           if (chainRow && ids) {
             const listed = new Set(sessions.map((s) => s.ref.sessionId));
             const missingFiles: string[] = [];
+            // 共享存储文件（OpenCode）：库文件还在不能证明会话还在，先按 id 反查，
+            // 否则已删除的绑定会落进 tooOld，被讲成「可能属于另一个目录」
+            const missingSessions: string[] = [];
+            const sessionUnknown: { id: string; reason: string }[] = [];
             const compressedFiles: { id: string; note: string; empty: boolean }[] = [];
             const expandedFiles: { id: string; recorded: string; expanded: string }[] = [];
             const unreadableFiles: { id: string; reason: string }[] = [];
@@ -1684,6 +1695,15 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
             const tooOld: string[] = [];
             for (const [id, ref] of ids) {
               if (listed.has(id)) continue;
+              const sharedProbe = await probeSharedContainerSession(a, ref);
+              if (sharedProbe?.state === 'missing') {
+                missingSessions.push(id);
+                continue;
+              }
+              if (sharedProbe?.state === 'unknown') {
+                sessionUnknown.push({ id, reason: sharedProbe.reason });
+                continue;
+              }
               // 记录里的 `.jsonl.zst` 可能已被原生重新展开为同名明文：继续按旧路径 stat 会落进
               // 「文件已不存在，下次切换会失败」，而实际按明文就能读。先解析再判档；与
               // status / chain list / doctor 共用 `expandedCompressedSibling()` 的判据。
@@ -1708,6 +1728,16 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
               warnings.push(
                 `链 ${escapeControlChars(chainRow.name)} 绑定的 ${a.id} 会话 ${missingFiles.join('、')} 文件已不存在，本次未列出；下次切换会失败，${rebindHint(a.id)}` +
                   (missingFiles.length > 1 ? `（另有 ${missingFiles.length - 1} 个同样缺失，见上）` : ''),
+              );
+            }
+            if (missingSessions.length) {
+              warnings.push(
+                `链 ${escapeControlChars(chainRow.name)} 绑定的 ${a.id} 会话 ${missingSessions.map((id) => escapeControlChars(id)).join('、')} 在 ${a.id} 的原生存储里已查不到（共享存储文件还在，但这条会话不在了，可能已在原生里删除），本次未列出；resume 打不开它们，下次切换会失败，${rebindHint(a.id)}`,
+              );
+            }
+            if (sessionUnknown.length) {
+              warnings.push(
+                `链 ${escapeControlChars(chainRow.name)} 绑定的 ${a.id} 会话 ${sessionUnknown.map((u) => escapeControlChars(u.id)).join('、')} 是否还在无法确认，本次未列出；首个原因：${sessionUnknown[0]!.reason}；先修好该存储再重试`,
               );
             }
             if (compressedFiles.length) {
@@ -3041,8 +3071,10 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
       const compressed = report.store.brokenTips.filter((b) => b.compressedPath && !b.compressedEmpty).length;
       const compressedEmpty = report.store.brokenTips.filter((b) => b.compressedPath && b.compressedEmpty).length;
       const broken = report.store.brokenTips.filter((b) => b.missing && !b.compressedPath).length;
+      // 共享存储里已查不到的链尾会话：容器文件还在，既不是 broken（文件缺失）也不是 empty（空会话）
+      const sessionMissing = report.store.brokenTips.filter((b) => b.sessionMissing).length;
       const unreadable = report.store.brokenTips.filter((b) => b.unreadable).length;
-      const unknown = report.store.brokenTips.length - broken - compressed - compressedEmpty - unreadable;
+      const unknown = report.store.brokenTips.length - broken - compressed - compressedEmpty - sessionMissing - unreadable;
       const drifted = report.store.driftedPairs.length;
       const empty = report.store.emptyTips.length;
       // 链记录直指完好压缩副本：只读可用、不是故障（不进 warnings，--strict 不因此失败），
@@ -3057,7 +3089,7 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
         (e) => e.badLines && (e.badLines.count > 0 || e.badLines.error),
       ).length;
       console.log(
-        `本地库: 可用，本目录 ${report.store.chains} 条链（${report.store.activeChains} 条活跃${broken ? `，${broken} 条链尾缺失` : ''}${compressed ? `，${compressed} 条链尾只剩压缩副本` : ''}${compressedEmpty ? `，${compressedEmpty} 条链尾只剩 0 字节压缩副本（内容已丢失）` : ''}${unreadable ? `，${unreadable} 条链尾读不出来` : ''}${unknown ? `，${unknown} 条链尾状态无法确认` : ''}${drifted ? `，${drifted} 条链尾内容落后于来源` : ''}${compressedTips ? `，${compressedTips} 条链尾是压缩副本（只读，写入前需展开）` : ''}${expandedTips ? `，${expandedTips} 条链记录的压缩副本已重新展开（按明文可用，记录待改指）` : ''}${empty ? `，${empty} 条链尾是空的（0 轮${emptyDamaged ? `，其中 ${emptyDamaged} 条文件有坏行或扫描未完成` : ''}）` : ''}）`,
+        `本地库: 可用，本目录 ${report.store.chains} 条链（${report.store.activeChains} 条活跃${broken ? `，${broken} 条链尾缺失` : ''}${sessionMissing ? `，${sessionMissing} 条链尾会话已不存在` : ''}${compressed ? `，${compressed} 条链尾只剩压缩副本` : ''}${compressedEmpty ? `，${compressedEmpty} 条链尾只剩 0 字节压缩副本（内容已丢失）` : ''}${unreadable ? `，${unreadable} 条链尾读不出来` : ''}${unknown ? `，${unknown} 条链尾状态无法确认` : ''}${drifted ? `，${drifted} 条链尾内容落后于来源` : ''}${compressedTips ? `，${compressedTips} 条链尾是压缩副本（只读，写入前需展开）` : ''}${expandedTips ? `，${expandedTips} 条链记录的压缩副本已重新展开（按明文可用，记录待改指）` : ''}${empty ? `，${empty} 条链尾是空的（0 轮${emptyDamaged ? `，其中 ${emptyDamaged} 条文件有坏行或扫描未完成` : ''}）` : ''}）`,
       );
       // 上一行是结论：本目录没有链。别处有链时必须接着指路，否则会被当成链丢了 / 没建成功。
       // 「同一个目录的另一种写法」不是「别的目录」：两种说法分开，否则用户会以为链不在这个项目里
@@ -3080,6 +3112,8 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
             ? b.compressedEmpty
               ? `  链「${escapeControlChars(b.chainName)}」: ${escapeControlChars(b.provider)}:${escapeControlChars(b.sessionId)} 链尾只剩 0 字节压缩副本（${escapeControlChars(b.compressedPath)}）；内容已丢失，重新展开也拿不回内容——从备份恢复；${rebindHint(b.provider)}`
               : `  链「${escapeControlChars(b.chainName)}」: ${escapeControlChars(b.provider)}:${escapeControlChars(b.sessionId)} 链尾只剩压缩副本（${escapeControlChars(b.compressedPath)}）；列表不扫描压缩副本——先让它重新展开再重试（若是 Codex 压缩的，在 Codex 里继续该会话即可），已知会话 id 时也可直接用 watch open <id> 只读解析；或者${rebindHint(b.provider)}`
+            : b.sessionMissing
+            ? `  链「${escapeControlChars(b.chainName)}」: ${escapeControlChars(b.provider)}:${escapeControlChars(b.sessionId)} 链尾会话在原生存储里已查不到（${escapeControlChars(b.filePath)}，${escapeControlChars(b.error)}）；resume 打不开它，下次切换也会失败——${rebindHint(b.provider)}，或用 watch chain new <新名字> 另起一条链`
             : b.missing
             ? `  链「${escapeControlChars(b.chainName)}」: ${escapeControlChars(b.provider)}:${escapeControlChars(b.sessionId)} 链尾文件已不存在（${escapeControlChars(b.filePath)}），${rebindHint(b.provider)}`
             : b.unreadable
@@ -3529,6 +3563,13 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           turns?: number;
           /** 0 轮链尾同一次坏行扫描的结果；干净文件不出现，`error` 在场时 `count` 是下界 */
           badLines?: BadLinesScan;
+          /**
+           * 共享存储文件（OpenCode）里已查不到这条链尾会话：库文件还在，但会话已被原生删除。
+           * 解析结果同为 0 轮，却不是空会话——resume 打不开、下次切换也会失败。
+           */
+          missingSession?: true;
+          /** 共享存储存在性反查失败的原因：既不能当成空会话，也不能当成已删除 */
+          sessionProbeError?: string;
         }
       >();
       // 与 status / doctor 同一口径：链尾文件在、读得出来时再 parse 一次，给出轮数。
@@ -3573,11 +3614,19 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
                 : null;
         const emptyFile = Boolean(readProblem && isEmptySessionFileReason(readProblem));
         let turns: number | undefined;
+        // 共享存储（OpenCode）的 0 轮要先按 id 反查：库里查不到这条会话时它不是空会话
+        let missingSession = false;
+        let sessionProbeError: string | undefined;
         const tipAdapter =
           presence.state === 'present' && presence.isFile && !readProblem ? tipAdapters.get(tipRef.provider) : undefined;
         if (tipAdapter?.parse) {
           try {
             turns = (await tipAdapter.parse(tipRef)).length;
+            if (turns === 0) {
+              const sharedProbe = await probeSharedContainerSession(tipAdapter, tipRef);
+              if (sharedProbe?.state === 'missing') missingSession = true;
+              else if (sharedProbe?.state === 'unknown') sessionProbeError = sharedProbe.reason;
+            }
           } catch {
             // 与 status 的链尾判定同构：具体原因（库缺表、格式损坏、适配器异常）由
             // doctor 与 open / switch 的报错给出，这里不重复；但链尾行不显示轮数只是
@@ -3591,8 +3640,9 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
             }
           }
         }
-        // 0 轮时与那条警告共用一次扫描：--json 也拿到同一份计数 / 扫描错误，不用解析中文
-        const tipBadScan = turns === 0
+        // 0 轮时与那条警告共用一次扫描：--json 也拿到同一份计数 / 扫描错误，不用解析中文。
+        // 已确认会话不存在或反查失败时不扫：容器文件不是逐会话 JSONL，扫描也说明不了什么
+        const tipBadScan = turns === 0 && !missingSession && !sessionProbeError
           ? await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false })
           : null;
         const tipBadLines = unparsableLinesField(null, tipBadScan).unparsableLines?.target;
@@ -3612,6 +3662,8 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           ...(emptyFile ? { emptyFile: true } : {}),
           ...(turns !== undefined ? { turns } : {}),
           ...(tipBadLines ? { badLines: tipBadLines } : {}),
+          ...(missingSession ? { missingSession: true as const } : {}),
+          ...(sessionProbeError ? { sessionProbeError } : {}),
         });
         if (missing && c.status === 'active') {
           warnings.push(
@@ -3633,6 +3685,14 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
           // 读不出来 ≠ 文件没了：不标 missing，也不能当成「一切正常」而不出声
           warnings.push(
             `链「${escapeControlChars(c.name)}」的链尾会话文件无法确认是否还在（${tipRef.provider}:${escapeControlChars(tipRef.sessionId)}）：${tipError}`,
+          );
+        } else if (missingSession && c.status === 'active') {
+          warnings.push(
+            `链「${escapeControlChars(c.name)}」的链尾会话 ${tipRef.provider}:${escapeControlChars(tipRef.sessionId)} 在 ${tipRef.provider} 的共享存储里已查不到（容器文件还在，但这条会话不在了，可能已在原生里删除）：resume 打不开它，下次切换也会失败——${rebindHint(tipRef.provider)}，或用 watch chain new <新名字> 另起一条链`,
+          );
+        } else if (sessionProbeError && c.status === 'active') {
+          warnings.push(
+            `链「${escapeControlChars(c.name)}」的链尾会话 ${tipRef.provider}:${escapeControlChars(tipRef.sessionId)} 解析出 0 轮，但核对它是否还在存储里时失败：${sessionProbeError}；无法确认它是空会话还是已被删除——先修好该存储再重试`,
           );
         } else if (turns === 0 && c.status === 'active') {
           // 与 status 的 chainTipEmpty 同档：parse 跳过坏行，0 轮也可能来自截断 / 损坏，
@@ -3722,15 +3782,19 @@ async function cmdChain(cwd: string, json: boolean, action?: string, a?: string,
                     : '（链尾文件读不出来）'
                   : tip.error
                     ? '（链尾文件状态无法确认）'
-                    : tip.turns === 0
-                      ? tip.badLines?.error
-                        ? '（解析出 0 轮，坏行扫描未完成）'
-                        : tip.badLines
-                          ? '（解析出 0 轮，文件有坏行）'
-                          : '（解析出 0 轮，空会话）'
-                      : tip.turns !== undefined
-                        ? `（${tip.turns} 轮）`
-                        : ''
+                    : tip.missingSession
+                      ? '（链尾会话在原生存储里已不存在）'
+                      : tip.sessionProbeError
+                        ? '（无法确认链尾会话是否还在）'
+                        : tip.turns === 0
+                          ? tip.badLines?.error
+                            ? '（解析出 0 轮，坏行扫描未完成）'
+                            : tip.badLines
+                              ? '（解析出 0 轮，文件有坏行）'
+                              : '（解析出 0 轮，空会话）'
+                          : tip.turns !== undefined
+                            ? `（${tip.turns} 轮）`
+                            : ''
             }${tip.compressed && !tip.missing ? ' [压缩副本]' : ''}${tip.expanded ? ' [记录已展开]' : ''}`
           : '';
         console.log(`  ${escapeControlChars(c.name)}${mark}${here}  ${escapeControlChars(c.id)}  lastUsed=${fmtTime(c.lastUsedAt)}${tipText}`);

@@ -5,7 +5,7 @@ import type { ProviderInfo } from './types.js';
 import type { Chain, ChainsElsewhere } from './store.js';
 import type { ImportJobs } from './import-jobs.js';
 import { defaultDbPath, describeStoreErrorReason } from './store.js';
-import { diffTurns, rebindHint } from './handoff.js';
+import { diffTurns, probeSharedContainerSession, rebindHint } from './handoff.js';
 import type { SessionRef } from './types.js';
 import { readWatchVersion } from './watch-version.js';
 import { describeCwdProblem, inspectCwd, splitElsewhereByDirectory, type CwdInspection } from './cwd.js';
@@ -50,6 +50,14 @@ export type BrokenTip = {
    * `--json` 都靠它，不再从 `error` 的中文里猜。
    */
   emptyFile?: boolean;
+  /**
+   * true = 共享存储文件（OpenCode）里已查不到这条链尾会话。
+   *
+   * 容器 `opencode.db` 还在，所以 `missing` 为假、`unreadable` 也不成立；但 `parse` 同样
+   * 给出 0 轮，它不是空会话——resume 打不开、下次切换也会失败。与 `emptyTips` 的分界：
+   * 空会话是「会话在、没有对话」，这一档是「会话本身没了」。
+   */
+  sessionMissing?: true;
 };
 
 /**
@@ -675,6 +683,42 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
       const reconciledTips = new Set<string>();
       const adapterById = new Map(adapters.map((a) => [a.id, a]));
       const listEvents = deps.store.listSwitchEvents?.bind(deps.store);
+      /**
+       * 共享存储（OpenCode）链尾的会话存在性核对：0 轮可能只是会话已被原生删除，
+       * 容器文件还在。返回 `proceed` = 不是这一档，按原逻辑继续；`handled` = 已登记为
+       * 坏链尾并给出警告；`unconfirmed` = 反查失败（已警告），两者都不能再当空会话。
+       */
+      const probeSharedTipSession = async (
+        chain: Chain,
+        tip: SessionRef,
+        adapter: ProviderAdapter | undefined,
+      ): Promise<'proceed' | 'handled' | 'unconfirmed'> => {
+        const probe = await probeSharedContainerSession(adapter, tip);
+        if (!probe || probe.state === 'present') return 'proceed';
+        const label = adapter?.displayName ?? tip.provider;
+        const chainName = escapeControlChars(chain.name);
+        if (probe.state === 'missing') {
+          brokenTips.push({
+            chainId: chain.id,
+            chainName: chain.name,
+            provider: tip.provider,
+            sessionId: tip.sessionId,
+            filePath: tip.filePath,
+            error: `${label} 的存储里查不到这条会话（共享存储文件还在）`,
+            missing: false,
+            sessionMissing: true,
+          });
+          failures.push(`链「${chainName}」的链尾不可用（会话已不存在）`);
+          warnings.push(
+            `链「${chainName}」的链尾会话 ${tip.provider}:${escapeControlChars(tip.sessionId)} 在 ${label} 的存储里已查不到（共享存储文件还在，但这条会话不在了，可能已在原生里删除）：resume 打不开它，下次切换也会失败——${rebindHint(tip.provider)}，或用 watch chain new <新名字> 另起一条链`,
+          );
+          return 'handled';
+        }
+        warnings.push(
+          `链「${chainName}」的链尾会话 ${tip.provider}:${escapeControlChars(tip.sessionId)} 解析出 0 轮，但核对它是否还在 ${label} 里时失败：${probe.reason}；无法确认它是空会话还是已被删除——先修好该存储再重跑 watch doctor`,
+        );
+        return 'unconfirmed';
+      };
       for (const chain of activeChains) {
         if (!listEvents) break;
         let tip: { provider: string; sessionId: string; filePath: string } | null | undefined;
@@ -886,6 +930,9 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
           // 「比来源少 N 条记录」——那是内容漂移的说法；链尾本来就空时，说漂移会把
           // 人引去 switch / adopt 重新对齐，而真正该做的是把内容补回来或另起一条链。
           if (toTurns.length === 0) {
+            // 共享存储（OpenCode）的 0 轮先按 id 反查：会话已被原生删除时不是空会话
+            const sharedOutcome = await probeSharedTipSession(chain, to, toAdapter);
+            if (sharedOutcome !== 'proceed') continue;
             const toBadLines = unparsableLinesField(null, toBadScan).unparsableLines?.target;
             emptyTips.push({
               chainId: chain.id,
@@ -968,6 +1015,9 @@ export async function doctorReport(cwd: string, deps: DoctorDeps): Promise<Docto
           try {
             const turns = await tipAdapter.parse(tip);
             if (turns.length === 0) {
+              // 共享存储（OpenCode）的 0 轮先按 id 反查：会话已被原生删除时不是空会话
+              const sharedOutcome = await probeSharedTipSession(chain, tip, tipAdapter);
+              if (sharedOutcome !== 'proceed') continue;
               // 与 status / chain list 同档：parse 跳过坏行，0 轮也可能是文件截断或损坏。
               // 排障入口尤其不能把「文件坏了」讲成「刚建出来还没聊过」。
               const subject = `链「${escapeControlChars(chain.name)}」的链尾会话 ${tip.provider} ${tip.sessionId}`;

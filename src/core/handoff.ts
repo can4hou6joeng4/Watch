@@ -117,6 +117,39 @@ export function rebindHint(provider: string, providerLabel = provider): string {
   );
 }
 
+/** `probeSharedContainerSession()` 的三档结果；`unknown` 是「没查成」，不能当成 missing。 */
+export type SharedSessionProbe =
+  | { state: 'present' }
+  | { state: 'missing' }
+  | { state: 'unknown'; reason: string };
+
+/**
+ * 共享存储文件（OpenCode）的按 id 存在性反查。
+ *
+ * 这类适配器的 `ref.filePath` 是整份容器（opencode.db）：文件在、甚至 mtime 很新，
+ * 都不能证明某条会话还在。`parse` 对「库里没有这条会话」与「会话刚建出来还没聊过」
+ * 都返回 0 轮，只靠文件存在会把它讲成空会话——实际 resume 打不开、下一次 switch 也会失败。
+ * `status` / `chain list` / `doctor` / `sessions --chain` 的链尾核对共用这条反查，
+ * 把「已删除」与「空会话」分开。逐会话文件的适配器返回 `null`（不适用）。
+ *
+ * 反查抛错是「没查成」而不是「不存在」：返回 `unknown` 并带上适配器给出的中文原因，
+ * 调用方必须披露；不能退成 missing，也不能当成空会话。
+ */
+export async function probeSharedContainerSession(
+  adapter: ProviderAdapter | undefined,
+  ref: SessionRef,
+): Promise<SharedSessionProbe | null> {
+  if (!adapter?.sharedSessionFile) return null;
+  if (!adapter.findById) {
+    return { state: 'unknown', reason: `${adapter.displayName} 适配器没有按 id 反查的能力，无法确认会话是否还在` };
+  }
+  try {
+    return (await adapter.findById(ref.sessionId)) ? { state: 'present' } : { state: 'missing' };
+  } catch (error) {
+    return { state: 'unknown', reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /**
  * `--chain <活跃但非当前链>` 时的说明（`status` / `usage` / `sessions --chain` 共用）。
  *
@@ -1745,6 +1778,12 @@ export async function chainStatus(
    */
   chainTipEmpty: boolean;
   /**
+   * 链尾会话在共享存储文件里已查不到（目前只有 OpenCode：原生删除的是会话行，容器
+   * `opencode.db` 还在）。`parse` 同样给出 0 轮，但这不是空会话——resume 打不开它，
+   * 下次切换也会失败。与 `chainTipEmpty` 互斥；文件类字段（`chainTipUnusable`）不成立。
+   */
+  chainTipSessionMissing: boolean;
+  /**
    * 链尾会话解析出的轮数；`undefined` 表示没解析成功（文件不可读 / 适配器未注册 / parse 抛错）。
    * 0 与 `chainTipEmpty` 同时为真；与它分开是因为文本模式要用不同的说法。
    */
@@ -1832,6 +1871,9 @@ export async function chainStatus(
   // 的是空会话。v0.1.84–v0.1.88 把 open / switch / new 各分支补齐后，`status` 是最后一个
   // 会说「这就是你的链尾」却不说它是空的入口。
   let chainTipEmpty = false;
+  // 共享存储文件（OpenCode）的链尾会话可能已被原生删除：库文件还在，parse 同样返回 0 轮，
+  // 但那不是空会话。只按 id 反查确认后置位，0 轮扫描与「空会话」文案都不再适用。
+  let chainTipSessionMissing = false;
   // 链尾解析出的轮数：`status` 的 `← 链尾` 那一行直接显示它。0 轮时与 `chainTipEmpty`
   // 同时为真，文本模式换成「解析出 0 轮」的说明；有内容时用户能一眼看到链尾还剩多少。
   // 只在 parse 成功时给值（undefined = 没解析 / 解析失败），不拿 0 冒充
@@ -1913,26 +1955,44 @@ export async function chainStatus(
             const turns = await tipAdapter.parse(tipRef);
             chainTipTurns = turns.length;
             if (turns.length === 0) {
-              chainTipEmpty = true;
-              // parse 会跳过坏行：文件末尾被截断、整份 JSONL 损坏时也会解析出 0 轮，
-              // 与合法空会话同形。先说清有没有坏行，避免把「文件坏了」讲成
-              // 「刚建出来还没聊过 / 内容被清空」。
               const subject = `链尾会话 ${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}`;
-              const badScan = await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false });
-              // 与 warnings 同一次扫描：坏行数和扫描失败原因都按 `unparsableLinesField` 的
-              // 同一口径输出，干净文件不给出字段（0 轮不等于文件损坏）
-              chainTipBadLines = unparsableLinesField(null, badScan).unparsableLines?.target;
-              warnings.push(
-                `${subject} 解析出 0 轮（没有可继续的对话）：` +
-                  describeZeroTurnReason(
-                    badScan,
-                    '可能是刚建出来的空会话，也可能内容已被清空',
-                    badScan.error
-                      ? ''
-                      : zeroTurnResumeClaim(badScan, `按这个链尾 resume 打开的是空会话——`) +
-                        `如果它本该有历史，先在 ${tipAdapter.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）`,
-                  ),
-              );
+              // 共享存储文件（OpenCode）：「库里没有这条会话」与「会话刚建出来还没聊过」
+              // 都解析出 0 轮。前者不是空会话——resume 打不开、下次切换也会失败，
+              // 只凭容器文件在就讲成「刚建出来的空会话」会把人引错方向，必须按 id 反查分开。
+              const sharedProbe = await probeSharedContainerSession(tipAdapter, tipRef);
+              if (sharedProbe?.state === 'missing') {
+                chainTipSessionMissing = true;
+                warnings.push(
+                  `${subject} 在 ${tipAdapter.displayName} 的存储里已查不到（共享存储文件还在，但这条会话不在了，可能已在原生里删除）：` +
+                    `resume 打不开它，下次切换也会失败——${rebindHint(last.toProvider)}，或用 watch chain new <新名字> 另起一条链`,
+                );
+              } else if (sharedProbe?.state === 'unknown') {
+                // 没查成既不能讲成空会话，也不能讲成已删除：只说事实、原因与下一步
+                warnings.push(
+                  `${subject} 解析出 0 轮，但核对它是否还在 ${tipAdapter.displayName} 里时失败：${sharedProbe.reason}；` +
+                    `无法确认它是空会话还是已被删除——先修好该存储（权限、路径或库状态）再重试 watch status`,
+                );
+              } else {
+                chainTipEmpty = true;
+                // parse 会跳过坏行：文件末尾被截断、整份 JSONL 损坏时也会解析出 0 轮，
+                // 与合法空会话同形。先说清有没有坏行，避免把「文件坏了」讲成
+                // 「刚建出来还没聊过 / 内容被清空」。
+                const badScan = await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false });
+                // 与 warnings 同一次扫描：坏行数和扫描失败原因都按 `unparsableLinesField` 的
+                // 同一口径输出，干净文件不给出字段（0 轮不等于文件损坏）
+                chainTipBadLines = unparsableLinesField(null, badScan).unparsableLines?.target;
+                warnings.push(
+                  `${subject} 解析出 0 轮（没有可继续的对话）：` +
+                    describeZeroTurnReason(
+                      badScan,
+                      '可能是刚建出来的空会话，也可能内容已被清空',
+                      badScan.error
+                        ? ''
+                        : zeroTurnResumeClaim(badScan, `按这个链尾 resume 打开的是空会话——`) +
+                          `如果它本该有历史，先在 ${tipAdapter.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）`,
+                    ),
+                );
+              }
             }
           } catch {
             // 文件读得出来、内容却解析不了（库缺表、格式损坏、适配器异常）：`← 链尾`
@@ -1985,7 +2045,7 @@ export async function chainStatus(
       ...(emptyFile ? { emptyFile: true } : {}),
     });
   }
-  return { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipTurns, ...(chainTipBadLines ? { chainTipBadLines } : {}), unreadable, history, historyFailed, ...(lineage ? { lineage } : {}), chain, chains, warnings };
+  return { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipSessionMissing, chainTipTurns, ...(chainTipBadLines ? { chainTipBadLines } : {}), unreadable, history, historyFailed, ...(lineage ? { lineage } : {}), chain, chains, warnings };
 }
 
 /** 把链尾会话转换到 targetId，落 switch_events（store 可选）；opts.forceNew 强制新建目标会话（不追加既有配对） */
