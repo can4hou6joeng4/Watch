@@ -564,9 +564,22 @@ function idTypoHint(mapping: Store | null, raw: string): string | null {
  * 但直接从笔记 / 滚动历史拿 id 的用户看不到那条警告。索引行记着建索引时的库路径与目录，
  * 这里只报这份记录，并明说索引可能过期——不能拿缓存冒充原生存储的当前结论。
  *
- * 只处理共享容器：逐会话文件的其他适配器由映射命中兜底（文件还在时映射直接可开），
- * 且没有「当前库路径」可比，贸然说「另一个目录」会把没查成讲成事实。
+ * 逐会话文件的适配器也是同一档（第 659 轮）：换过 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` /
+ * `GROK_HOME` / `KIMI_CODE_HOME` / Pi 的目录变量后，会话文件还在旧目录里，索引也记着它，
+ * 但当前只扫描新目录，`open` 同样只回「未找到会话」。以前这里只处理共享容器（理由是不符
+ * `sharedSessionFile` 的适配器可以靠映射兜底），可映射只记 Watch 反查过的会话，搜索过的
+ * 目录里没打开过的会话不会进映射——于是「索引里有、映射里没有」时依然沉默。
+ * 逐会话文件没有单一「当前库」可比，所以只陈述「文件还在、当前存储里查不到」，
+ * 给出目录变量名让用户换回去，不替索引猜测它属于哪个根。
  */
+const SESSION_DIR_ENV_NAMES: Record<string, string> = {
+  claude: 'CLAUDE_CONFIG_DIR',
+  codex: 'CODEX_HOME',
+  grok: 'GROK_HOME',
+  kimi: 'KIMI_CODE_HOME',
+  pi: 'PI_CODING_AGENT_DIR / PI_CODING_AGENT_SESSION_DIR',
+};
+
 async function indexedElsewhereHint(mapping: Store | null, sessionId: string): Promise<string | null> {
   if (!mapping) return null;
   let rows: ReturnType<Store['findIndexedSessionRecords']>;
@@ -578,18 +591,28 @@ async function indexedElsewhereHint(mapping: Store | null, sessionId: string): P
   }
   for (const row of rows) {
     const adapter = getAdapter(row.provider);
-    if (!adapter?.sharedSessionFile || !adapter.sharedContainerPath) continue;
+    if (!adapter) continue;
     // 记录的文件已不在时「换回去」帮不上忙，也不该暗示它还在：退回通用文案
     const presence = await sessionFilePresence(row.filePath);
     if (presence.state !== 'present' || !presence.isFile) continue;
+    const recorded = pathResolve(row.filePath);
+    const label = adapter.displayName;
+    if (!adapter.sharedSessionFile || !adapter.sharedContainerPath) {
+      const envName = SESSION_DIR_ENV_NAMES[adapter.id];
+      const envNote = envName
+        ? `（如果刚改过 ${envName} 或换了默认数据目录，先换回建索引时用的那个再试）`
+        : '（如果刚换过这家 CLI 的配置 / 数据目录，先换回建索引时用的那个再试）';
+      return (
+        `本地搜索索引里记着这条会话（${label}，文件 ${escapeControlChars(recorded)}，目录 ${escapeControlChars(row.cwd)}），文件现在还在；` +
+        `但当前扫描的 ${label} 存储里按 id 查不到${envNote}；索引可能已过期，重跑 watch search 可刷新`
+      );
+    }
     let current: string;
     try {
       current = pathResolve(adapter.sharedContainerPath());
     } catch {
       continue; // 当前库路径都解析不出来：无法比较，不猜
     }
-    const recorded = pathResolve(row.filePath);
-    const label = adapter.displayName;
     if (recorded === current) {
       return (
         `本地搜索索引里记着这条会话（${label} 库 ${escapeControlChars(current)}，目录 ${escapeControlChars(row.cwd)}），` +
