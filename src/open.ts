@@ -1,4 +1,4 @@
-import { stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import { resolve as pathResolve } from 'node:path';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
 import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeSharedContainerSession, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
@@ -641,6 +641,76 @@ export async function indexedSessionRecordsHint(rows: readonly IndexedSessionRec
     );
   }
   return null;
+}
+
+/**
+ * 列表侧补句（第 662 轮）：`sessions` / `recent` / `status` 在当前目录零结果时，
+ * 用本地搜索索引回答「是没聊过，还是没扫到这里」。
+ *
+ * 与按 id 补句（第 657–661 轮）同一份事实来源：逐会话文件适配器换过 `CLAUDE_CONFIG_DIR` /
+ * `CODEX_HOME` 等目录变量后，原生扫描只看新目录，索引里却记着旧目录的会话与文件路径。
+ * 列表命令没有 id 可反查，这里按 `--cwd`（连同 realpath 的另一种写法）从索引聚合：
+ * 只报「索引记着、文件仍在」的会话，并明说索引可能过期。文件已不在 / 只记着压缩副本时
+ * 不补句——前者换回去也没用，后者是列表本来就不列（要 `--include-compressed`），
+ * 拿它当「没扫到」是假结论。
+ *
+ * 只在调用方**已经确认零结果**时才调：健康目录每次查询都多一轮索引读取与 stat 是白花。
+ */
+export async function indexedCwdHint(mapping: Store | null, cwd: string): Promise<string | null> {
+  if (!mapping) return null;
+  const limit = 20;
+  const spellings = [cwd];
+  try {
+    const real = await realpath(cwd);
+    if (normalizePath(real) !== normalizePath(cwd)) spellings.push(real);
+  } catch {
+    // 路径本身不可用：cwdProblem() 已经说过；索引补句只按原字符串查
+  }
+  const seenCwd = new Set<string>();
+  const rows: IndexedSessionRecord[] = [];
+  try {
+    for (const spelling of spellings) {
+      const key = normalizePath(spelling);
+      if (seenCwd.has(key)) continue;
+      seenCwd.add(key);
+      rows.push(...mapping.findIndexedSessionsUnderCwd(spelling, limit));
+    }
+  } catch {
+    // 索引读不出来不改变「零结果」这个结论，正文已有的库提示足够
+    return null;
+  }
+  const seenSession = new Set<string>();
+  const presentByProvider = new Map<string, IndexedSessionRecord>();
+  let presentCount = 0;
+  for (const row of rows) {
+    const key = `${row.provider}:${row.sessionId}`;
+    if (seenSession.has(key)) continue;
+    seenSession.add(key);
+    if (isCompressedSessionPath(row.filePath)) continue;
+    if (!getAdapter(row.provider)) continue;
+    const presence = await sessionFilePresence(row.filePath);
+    if (presence.state !== 'present' || !presence.isFile) continue;
+    presentCount += 1;
+    if (!presentByProvider.has(row.provider)) presentByProvider.set(row.provider, row);
+  }
+  if (!presentCount) return null;
+  const labels: string[] = [];
+  const envNames: string[] = [];
+  for (const provider of presentByProvider.keys()) {
+    const adapter = getAdapter(provider);
+    if (adapter) labels.push(adapter.displayName);
+    const envName = SESSION_DIR_ENV_NAMES[provider];
+    if (envName && !envNames.includes(envName)) envNames.push(envName);
+  }
+  const example = pathResolve([...presentByProvider.values()][0]!.filePath);
+  const capNote = rows.length >= limit ? `索引最多统计最近 ${limit} 条；` : '';
+  const envNote = envNames.length
+    ? `如果刚改过 ${envNames.join(' / ')} 或换了默认数据目录，先换回建索引时用的那个再试`
+    : '如果刚换过这家的配置 / 数据目录或共享存储路径，先换回建索引时用的那个再试';
+  return (
+    `本地搜索索引里记着这个目录的 ${presentCount} 条会话（${labels.join('、')}；${capNote}文件仍在，如 ${escapeControlChars(example)}），` +
+    `但这次没有列出它们；${envNote}；索引可能已过期，重跑 watch search 可刷新`
+  );
 }
 
 /**

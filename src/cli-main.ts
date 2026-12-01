@@ -21,7 +21,7 @@ import { inspectManifestFilesOnDisk } from './core/manifest-disk.js';
 import { collectWorkManifest, isEmptyWorkManifest } from './core/work-manifest.js';
 import { handleFatal } from './core/fatal.js';
 import { getAdapter, listAdapters, listProviders, noSessionHint, unknownProviderMessage } from './providers/registry.js';
-import { checkOpenInProvider, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
+import { checkOpenInProvider, indexedCwdHint, indexedElsewhereHint, indexedSessionRecordsHint, LOOKUP_NEXT_STEP, lookupMissHeadline, openInProvider, openSession, resolveById } from './open.js';
 import type { LookupMiss } from './open.js';
 import { PreflightBlockedError, SessionLookupFailureError } from './providers/adapter.js';
 import { sessionIdCommandProblem } from './core/shell-quote.js';
@@ -756,6 +756,9 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
       ...unattributableStats.map((s) => s.provider),
     ]);
     if (alias) result.warnings.push(alias);
+    // 与 sessions / recent 同一份列表侧补句：换过配置目录后索引记着的会话不在原生扫描范围里（第 662 轮）
+    const indexed = await indexedCwdHint(store, cwd);
+    if (indexed) result.warnings.push(indexed);
   }
   const elsewhereJson = [...splitElsewhere.same, ...splitElsewhere.other];
   if (json) {
@@ -1816,6 +1819,10 @@ async function cmdSessions(cwd: string, json: boolean, chain?: string, includeCo
       // 「归属读不出来」同理——换一种写法也查不到那些文件，它们连属于哪个目录都不知道
       const alias = await cwdAliasHint(cwd, undefined, [...unavailable, ...unattributableStats.map((s) => s.provider)]);
       if (alias) warnings.push(alias);
+      // 零结果也可能只是没扫到这里：换过 CLAUDE_CONFIG_DIR / CODEX_HOME 等目录变量后，
+      // 旧目录里的会话文件与搜索索引都还在，原生扫描却一条也列不出来（第 662 轮）
+      const indexed = await indexedCwdHint(store, cwd);
+      if (indexed) warnings.push(indexed);
     }
     pushEscapedContentWarning(
       warnings,
@@ -2078,6 +2085,9 @@ async function cmdRecent(cwd: string, json: boolean, limit: number = 8, cwdGiven
       ...unattributableStats.map((s) => s.provider),
     ]);
     if (alias) warnings.push(alias);
+    // 与 sessions 同一份列表侧补句：换过配置目录后，索引记着的会话不在原生扫描范围里（第 662 轮）
+    const indexed = await indexedCwdHint(store, cwd);
+    if (indexed) warnings.push(indexed);
   }
   // 列表被 --limit（默认 8）截断时要说出来，否则用户会把「最近 8 条」当成全部
   const truncated = results.length > final.length;
