@@ -390,10 +390,14 @@ export type IndexedSessionRecord = { provider: string; sessionId: string; cwd: s
 
 const INDEXED_SESSION_SQL =
   'SELECT provider, session_id, cwd, file_path FROM search_index WHERE session_id=? ORDER BY mtime_ms DESC LIMIT ?';
+const INDEXED_CWD_SQL =
+  'SELECT provider, session_id, cwd, file_path FROM search_index WHERE cwd=? ORDER BY mtime_ms DESC LIMIT ?';
+const INDEXED_CWD_PROVIDER_SQL =
+  'SELECT provider, session_id, cwd, file_path FROM search_index WHERE cwd=? AND provider=? ORDER BY mtime_ms DESC LIMIT ?';
 
-function mapIndexedSessionRows(
-  rows: { provider: string; session_id: string; cwd: string; file_path: string }[],
-): IndexedSessionRecord[] {
+type IndexedSessionRow = { provider: string; session_id: string; cwd: string; file_path: string };
+
+function mapIndexedSessionRows(rows: IndexedSessionRow[]): IndexedSessionRecord[] {
   return rows.map((row) => ({
     provider: row.provider,
     sessionId: row.session_id,
@@ -403,35 +407,61 @@ function mapIndexedSessionRows(
 }
 
 /**
+ * `search_index` 只读查询的公共前置：库不存在 / 读不出来 / 不是 Watch 的库 /
+ * 没有 `search_index` 表 / schema 比本程序新都返回 null，由调用方回退。
+ * 不创建库、不迁移、不写 WAL 头（比本程序新的库连只读打开都不做）。
+ */
+function withPeekSearchIndex<T>(dbPath: string, run: (db: DatabaseSync) => T): T | null {
+  if (!dbPath || dbPath === ':memory:') return null;
+  const head = readSqliteFileHead(dbPath);
+  if (head.kind !== 'file' || head.size === 0 || !head.hasMagic) return null;
+  if (head.userVersion > SCHEMA_VERSION) return null;
+  const probe = probeSqliteTables(dbPath);
+  if ('error' in probe || !looksLikeWatchStore(probe.tables) || !probe.tables.includes('search_index')) return null;
+  const result = withReadOnlySqlite(dbPath, run);
+  return 'error' in result ? null : result.value;
+}
+
+/**
  * 只读地按完整 id 查搜索索引，不创建、不迁移、不改动本地库。
  *
  * `watch prompt` / `watch inspect` 承诺只读（不建本地库、更不跑迁移），拿不到 `Store`
- * 实例；但它们在反查失败时应当给出与 `open` 同一份线索。这里只做四件事：读文件头确认
- * 是 Watch 的库、不碰 schema 比本程序新的库、只读列出表名、只读查 `search_index`。
- * 库不存在 / 读不出来 / 不是 Watch 的库 / 没有 `search_index` 表都返回空数组——
- * 这是补句不是事实来源，调用方照旧按「未找到」回答，并说明索引可能过期。
+ * 实例；但它们在反查失败时应当给出与 `open` 同一份线索。库不存在 / 读不出来 /
+ * 不是 Watch 的库 / 没有 `search_index` 表都返回空数组——这是补句不是事实来源，
+ * 调用方照旧按「未找到」回答，并说明索引可能过期。
  */
 export function peekIndexedSessionRecords(dbPath: string, sessionId: string, limit = 5): IndexedSessionRecord[] {
   const id = sessionId.trim();
-  if (!id || dbPath === ':memory:') return [];
-  const head = readSqliteFileHead(dbPath);
-  if (head.kind !== 'file' || head.size === 0 || !head.hasMagic) return [];
-  // 比本程序新的库连只读打开都不做：只读连接也会写 WAL 头，且列含义可能已变
-  if (head.userVersion > SCHEMA_VERSION) return [];
-  const probe = probeSqliteTables(dbPath);
-  if ('error' in probe || !looksLikeWatchStore(probe.tables) || !probe.tables.includes('search_index')) return [];
-  const result = withReadOnlySqlite(
+  if (!id) return [];
+  const rows = withPeekSearchIndex(
+    dbPath,
+    (db) => db.prepare(INDEXED_SESSION_SQL).all(id, limit) as IndexedSessionRow[],
+  );
+  return rows ? mapIndexedSessionRows(rows) : [];
+}
+
+/**
+ * 只读地按目录查搜索索引（第 665 轮），供 `watch prompt` 自动挑选失败时补句。
+ *
+ * 与 `Store.findIndexedSessionsUnderCwd()` 同一份过滤语义（cwd 经 `normalizePath`
+ * 归一，可选 provider），但不创建、不迁移、不改动本地库——`prompt` 的只读承诺
+ * 不因查索引而破例。库不存在 / 读不出来 / 不是 Watch 的库时返回空数组。
+ */
+export function peekIndexedSessionsUnderCwd(
+  dbPath: string,
+  cwd: string,
+  limit = 20,
+  provider?: string,
+): IndexedSessionRecord[] {
+  const normalized = normalizePath(cwd);
+  const rows = withPeekSearchIndex(
     dbPath,
     (db) =>
-      db.prepare(INDEXED_SESSION_SQL).all(id, limit) as {
-        provider: string;
-        session_id: string;
-        cwd: string;
-        file_path: string;
-      }[],
+      (provider
+        ? db.prepare(INDEXED_CWD_PROVIDER_SQL).all(normalized, provider, limit)
+        : db.prepare(INDEXED_CWD_SQL).all(normalized, limit)) as IndexedSessionRow[],
   );
-  if ('error' in result) return [];
-  return mapIndexedSessionRows(result.value);
+  return rows ? mapIndexedSessionRows(rows) : [];
 }
 
 /**
