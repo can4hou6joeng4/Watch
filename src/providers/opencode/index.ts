@@ -129,6 +129,25 @@ async function opencodeSessionUsage(ref: SessionRef): Promise<TokenUsage | null>
 }
 
 /**
+ * `parse()` 返回 0 轮时，判断共享存储里这条会话是否已不存在。
+ *
+ * OpenCode 的 `parse` 对「库里没有这条会话」与「会话刚建出来还没聊过」都返回 0 轮；
+ * `watch usage` 的 0 轮归类必须拿到反证，否则已删除的会话会被记成合法空会话
+ * （`totalEmptySessions` 加一，报告说「解析出 0 轮的空会话」）。
+ * `findById` 返回 null = 确认库里没有这条会话；抛错 = 没查成，原样抛给调用方
+ * 记成「无法确认」，不能返回 null 冒充「没有反证」。
+ */
+async function opencodeZeroTurnProblem(ref: SessionRef): Promise<string | null> {
+  if (await findOpencodeSessionById(ref.sessionId)) return null;
+  const dbPath = ref.filePath || opencodeDbPath();
+  return (
+    `OpenCode 库里已查不到这条会话（共享存储文件 ${escapeControlChars(dbPath)} 还在，但这条会话不在了，` +
+    `可能已在原生里删除）：不能当作合法空会话；resume 打不开它，下次切换也会失败——` +
+    `可用 watch switch opencode 重新绑定，或 watch chain new <新名字> 另起一条链`
+  );
+}
+
+/**
  * 只读探测：这个 OpenCode 库能不能写。返回 null = 可写。
  *
  * `preflight` 与 `writeLimit`（doctor 用）共用这一份判定，同一件事不能有两条说法：
@@ -229,6 +248,7 @@ export const opencodeAdapter: ProviderAdapter = {
   sharedSessionFile: true,
   findById: findOpencodeSessionById,
   sessionUsage: opencodeSessionUsage,
+  zeroTurnProblem: opencodeZeroTurnProblem,
 
   async createEmptySession(cwd: string): Promise<SessionRef> {
     return createEmptyOpencodeSession(cwd);

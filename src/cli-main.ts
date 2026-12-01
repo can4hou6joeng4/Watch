@@ -4263,7 +4263,7 @@ async function cmdUsage(cwd: string, json: boolean, chain?: string): Promise<voi
     }
     const zeroTurnProblemSessions = result.byProvider.filter((item) => item.zeroTurnProblem).length;
     if (zeroTurnProblemSessions) {
-      console.log(`  注：${zeroTurnProblemSessions} 个会话解析出 0 轮，但日志显示曾有内容，不是合法空会话`);
+      console.log(`  注：${zeroTurnProblemSessions} 个会话解析出 0 轮，但适配器给出了反证（如只剩压缩记录、会话已不存在），不是合法空会话`);
     }
     const contentProblemSessions = result.byProvider.filter((item) => item.contentProblem).length;
     if (contentProblemSessions) {
