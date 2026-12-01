@@ -528,8 +528,8 @@ async function describeParseFailure(
  * 「未找到会话」时能直接照着改的下一步：路径当成了 id、或者只抄了 id 的前半截。
  *
  * 这两种都是抄写问题，不是「会话没了」：给一句「确认 id 正确」等于让用户对着同一串东西
- * 再看一遍。前缀命中只能查本地映射（Watch 反查过的会话），所以文案必须说明它不完整，
- * 不能把「没记过」讲成「只有这些」。
+ * 再看一遍。候选来自本地映射与搜索索引（第 658 轮）：两边都可能不完整或过期，
+ * 文案必须说明，不能把「没记过」讲成「只有这些」。
  */
 function idTypoHint(mapping: Store | null, raw: string): string | null {
   if (raw.includes('/') || raw.includes('\\')) {
@@ -551,8 +551,8 @@ function idTypoHint(mapping: Store | null, raw: string): string | null {
     .map((h) => `${escapeControlChars(h.sessionId)}（${h.provider}，${escapeControlChars(h.cwd)}）`)
     .join('；');
   return (
-    `你给的更像前缀：本地映射里有 ${hits.length} 个会话 id 以它开头——${list}；` +
-    'watch open 要完整 id，可直接照抄上面这个。映射只记 Watch 反查过的会话，可能还有别的'
+    `你给的更像前缀：本地映射或搜索索引里有 ${hits.length} 个会话 id 以它开头——${list}；` +
+    'watch open 要完整 id，可直接照抄上面这个。映射只记 Watch 反查过的会话，搜索索引只覆盖搜过的目录且可能过期，可能还有别的'
   );
 }
 

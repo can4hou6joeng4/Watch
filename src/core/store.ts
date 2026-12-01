@@ -641,10 +641,12 @@ export class Store {
   }
 
   /**
-   * 按 id 前缀在本地映射里找候选：反查失败时回答「是不是只抄了前半截」。
+   * 按 id 前缀在本地映射与搜索索引里找候选：反查失败时回答「是不是只抄了前半截」。
    *
-   * 只查 `session_locations`（Watch 反查过的会话），所以「没有候选」**不代表**这台机器上没有——
-   * 文案必须带上这句，否则又是一句把「没记过」讲成「不存在」的假结论。
+   * 只查 `session_locations` 是不够的（第 658 轮）：它只记 Watch 反查过的会话，而 OpenCode
+   * 从第 649 轮起不再写映射（共享容器证明不了会话还在），于是搜索索引里明明有完整 id，
+   * 前缀提示却什么都不给。现在两处都查、按 provider + id 去重；两边都可能不完整或过期，
+   * 「没有候选」**不代表**这台机器上没有——文案必须带上这句。
    * 长度 < 4 或带路径分隔符的输入直接返回空：那不是前缀，是一次写错。
    */
   findSessionIdsByPrefix(prefix: string, limit = 3): { provider: string; sessionId: string; cwd: string }[] {
@@ -653,12 +655,27 @@ export class Store {
     // `_` 是 LIKE 的单字符通配符，而 OpenCode 的 id 正以 `ses_` 开头：不转义就会把
     // `ses_abc` 匹配成 `ses1abc…` 这类无关 id，给出错误的「完整 id」
     const like = `${p.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-    const rows = this.db
+    type Row = { provider: string; session_id: string; cwd: string };
+    const mappingRows = this.db
       .prepare(
         `SELECT provider, session_id, cwd FROM session_locations WHERE session_id LIKE ? ESCAPE '\\' ORDER BY last_seen_at DESC LIMIT ?`,
       )
-      .all(like, limit) as { provider: string; session_id: string; cwd: string }[];
-    return rows.map((row) => ({ provider: row.provider, sessionId: row.session_id, cwd: row.cwd }));
+      .all(like, limit) as Row[];
+    const indexRows = this.db
+      .prepare(
+        `SELECT provider, session_id, cwd FROM search_index WHERE session_id LIKE ? ESCAPE '\\' ORDER BY mtime_ms DESC LIMIT ?`,
+      )
+      .all(like, limit) as Row[];
+    const merged: { provider: string; sessionId: string; cwd: string }[] = [];
+    const seen = new Set<string>();
+    for (const row of [...mappingRows, ...indexRows]) {
+      const key = `${row.provider}\u0000${row.session_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ provider: row.provider, sessionId: row.session_id, cwd: row.cwd });
+      if (merged.length >= limit) break;
+    }
+    return merged;
   }
 
   /**
