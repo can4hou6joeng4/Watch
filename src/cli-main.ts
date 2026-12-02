@@ -7,7 +7,7 @@ import type { Chain, SearchElsewhere, SearchHit } from './core/store.js';
 import { aliasChainGroupWarning, chainNamesOf, chainsElsewhereOf, newChainName, splitChainsElsewhere } from './core/chain-alias.js';
 import { describeFindings } from './core/findings.js';
 import { adoptedParseFailureWarning, adoptedSessionReadProblemWarning, adoptIntoChain, blockedHint, chainStatus, chainUsage, collectTips, createChainSession, currentChainShiftNote, describeCreatedSessionWithoutCommand, describeSourceChangedDuringPrompt, emptyChainBindHint, handoff, HandoffBlockedError, HandoffEmptySourceError, HandoffSourceReadError, notCurrentChainWarning, pickLatestTip, probeSharedContainerSession, rebindHint, snapshotSourceState, sourceChangeSince, sourceDriftFields, storeUnavailableWarning } from './core/handoff.js';
-import { classifyOtherContainerHits, otherContainerHitKey, reindexCwd, type SearchCoverage } from './core/search.js';
+import { classifyOtherContainerHits, describeOutsideViewStat, otherContainerHitKey, reindexCwd, type SearchCoverage } from './core/search.js';
 import type { SessionRef } from './core/types.js';
 import type { TokenUsage } from './core/types.js';
 import {
@@ -4570,12 +4570,11 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
       }
       // 视图外记录（第 678 轮）：内容确实在原生文件里，只是 parse 的视图（Pi 当前分支）之外。
       // 零命中时必须给一句「这部分没搜」，否则「本目录没有匹配」会被读成「没聊过」。
+      // 第 679 轮：回溯中断的会话用同一段 `describeOutsideViewStat()`（与 warnings 说法一致），
+      // 全部中断时不说「当前分支之外」、也不给 /tree 的肯定下一步。
       for (const stat of coverage.outsideViewStats) {
-        const messagesPart = stat.messages > 0 ? `（消息 ${stat.messages} 条）` : '';
-        notes.push(
-          `${stat.provider} 有 ${stat.sessions} 个会话的当前分支之外还有 ${stat.records} 条记录${messagesPart}没有进搜索索引，` +
-            `本次没有搜到它们${stat.hint ? `；${stat.hint}` : ''}`,
-        );
+        const { scale, truncated } = describeOutsideViewStat(stat);
+        notes.push(`${scale}没有进搜索索引，本次没有搜到它们${stat.hint ? `；${stat.hint}` : ''}${truncated}`);
       }
       const unattrNote = unattributableSearchNote(unattributableStats);
       if (unattrNote) notes.push(unattrNote);

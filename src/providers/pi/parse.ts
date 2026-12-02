@@ -23,6 +23,7 @@ import {
   addPiTreeLine,
   createPiTreeScan,
   offPathTotal,
+  piTruncatedNote,
   planPiTree,
   type PiTreePlan,
 } from './tree.js';
@@ -67,8 +68,16 @@ function unparsedMessageNote(unknown: Map<string, number>): string {
   );
 }
 
-/** 给用户的下一步（第 678 轮）：Pi 的 `/tree` 只改内存叶，切回后即可在原生里继续查看 */
-export const PI_OUTSIDE_VIEW_HINT = '可在 Pi 里用 /tree 切到那条分支后查看';
+/**
+ * 给用户的下一步（第 678 轮）：Pi 的 `/tree` 只改内存叶，切回后即可在原生里继续查看。
+ *
+ * 第 679 轮补限定语：「当前分支」是按 **Pi 重新打开时**从文件最后一条记录回溯确定的——
+ * Pi 正开着这条会话时内存里的叶可能不同，`/tree` 里看到的分支不一定是 Watch 解析的那条。
+ * 这句话会随搜索游标复用，也会进 `--json` 的 `outsideView[].hint`，改文案要同步 r678 / r679
+ * 的逐字断言。
+ */
+export const PI_OUTSIDE_VIEW_HINT =
+  '可在 Pi 里用 /tree 切到那条分支后查看（当前分支按 Pi 重新打开时从文件最后一条记录回溯确定）';
 
 export async function parsePiSession(ref: SessionRef, opts?: ParseOptions): Promise<UnifiedTurn[]> {
   const turns: UnifiedTurn[] = [];
@@ -108,13 +117,22 @@ export async function parsePiSession(ref: SessionRef, opts?: ParseOptions): Prom
   // 第 678 轮：把「当前分支之外还有多少记录」交给调用方（搜索索引据此披露「这些内容没进
   // 索引」，不让「搜不到」被读成「没聊过」）。计数来自 pass 1 的规划，零额外 I/O；
   // parse 若在 pass 2 失败，调用方按既有 parse 失败处置，不会把这份计数写进游标。
+  // 第 679 轮：回溯中断时 offPath 里混有**无法确认归属**的记录（可能是被截断的祖先），
+  // 不能只给 /tree 的肯定下一步——改报中断原因，让搜索 / usage / open 三个出口都带上限定。
   if (tree.kind === 'tree') {
     const outside = offPathTotal(tree.offPath);
-    opts?.onStats?.({
-      outsideView: outside,
-      outsideViewMessages: tree.offPath.messages,
-      ...(outside > 0 ? { outsideViewHint: PI_OUTSIDE_VIEW_HINT } : {}),
-    });
+    if (outside > 0) {
+      opts?.onStats?.({
+        outsideView: outside,
+        outsideViewMessages: tree.offPath.messages,
+        ...(tree.truncated
+          ? { outsideViewTruncated: piTruncatedNote(tree.truncated) }
+          : { outsideViewHint: PI_OUTSIDE_VIEW_HINT }),
+      });
+    } else {
+      // 回溯中断但所有记录都在路径上（成环 / 自环）：索引是完整的，没有视图外记录要披露。
+      opts?.onStats?.({ outsideView: 0, outsideViewMessages: 0 });
+    }
   } else {
     opts?.onStats?.({ outsideView: null });
   }
@@ -427,7 +445,7 @@ function describePiTreePlan(plan: PiTreePlan): string {
     // 不能声称「更早的记录没有并入」，只能说树结构异常、上游重新打开时可能还原不完整。
     return (
       `Pi 会话日志的分支树从文件最后一条记录向上回溯时中断（${plan.truncated}），` +
-      '文件里的记录已全部并入交接，但树结构异常，Pi 重新打开时可能无法还原完整上下文；需要时请在原生 Pi 里核对'
+      '文件里的记录已全部并入交接，但树结构异常，Pi 重新打开时可能无法还原完整上下文、/tree 未必能完整显示这棵树；需要以原生 Pi 为准核对'
     );
   }
   const details: string[] = [];
@@ -435,13 +453,18 @@ function describePiTreePlan(plan: PiTreePlan): string {
   if (plan.offPath.summaries) details.push(`压缩或分支摘要 ${plan.offPath.summaries} 条`);
   if (plan.offPath.context) details.push(`上下文记录 ${plan.offPath.context} 条`);
   if (plan.offPath.other) details.push(`其它记录 ${plan.offPath.other} 条`);
-  let text =
-    'Pi 会话日志是一棵分支树：Watch 按 Pi 重新打开时的当前分支解析（从文件最后一条记录沿 parentId 回溯），' +
-    `另有 ${total} 条记录不在该分支上（${details.join('、')}），没有并入交接`;
   if (plan.truncated) {
-    text += `；回溯时中断（${plan.truncated}），更早的记录也无法确认属于当前分支`;
+    // 第 679 轮：回溯中断时这些记录里混有归属无法确认的祖先，不能讲成「干净的旁支」，
+    // 也不能承诺 /tree 能到达它们。
+    return (
+      'Pi 会话日志是一棵分支树：Watch 按 Pi 重新打开时的当前分支解析（从文件最后一条记录沿 parentId 回溯），' +
+      `另有 ${total} 条记录不在已确认的路径上（${details.join('、')}），没有并入交接；${piTruncatedNote(plan.truncated)}`
+    );
   }
-  return `${text}；它们仍在原生文件里，可在 Pi 里用 /tree 切回查看`;
+  return (
+    'Pi 会话日志是一棵分支树：Watch 按 Pi 重新打开时的当前分支解析（从文件最后一条记录沿 parentId 回溯），' +
+    `另有 ${total} 条记录不在该分支上（${details.join('、')}），没有并入交接；它们仍在原生文件里，${PI_OUTSIDE_VIEW_HINT}`
+  );
 }
 
 /**
@@ -461,6 +484,14 @@ export async function piZeroTurnProblem(ref: SessionRef): Promise<string | null>
   if (plan.kind === 'tree') {
     const total = offPathTotal(plan.offPath);
     if (total > 0) {
+      if (plan.truncated) {
+        // 第 679 轮：回溯中断时这些记录既可能是旁支、也可能是被截断的祖先，
+        // 不能说「内容在其它分支里」，也不能承诺 /tree 能切到。
+        return (
+          `文件里有 ${scan.records.length} 条记录，但当前分支（文件最后一条记录沿 parentId 回溯）上没有可交接的对话内容；` +
+          `另有 ${total} 条记录不在已确认的路径上——内容可能在其它分支或更早的记录里，${piTruncatedNote(plan.truncated)}，再重试`
+        );
+      }
       return (
         `文件里有 ${scan.records.length} 条记录，但当前分支（文件最后一条记录沿 parentId 回溯）上没有可交接的对话内容；` +
         `另有 ${total} 条记录不在该分支上——内容可能还在 Pi 的其它分支里，先在原生 Pi 里用 /tree 切到有对话的分支确认，再重试`

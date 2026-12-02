@@ -85,6 +85,22 @@ export function offPathTotal(counts: PiOffPathCounts): number {
   return counts.messages + counts.summaries + counts.context + counts.other;
 }
 
+/**
+ * 回溯中断时共用的限定语（第 679 轮）。
+ *
+ * 叶 = 文件最后一条非 session 记录，沿 `parentId` 回溯在缺父 / 成环 / 反向引用处停步后，
+ * 停步点之外的记录**既可能是旁支，也可能是被截断或改写的祖先**——文件里没有权威指针能区分。
+ * 三个出口（`parse()` 的交接披露、`nativeRecordsOutsideView()` 的 summary、`onStats` 的
+ * `outsideViewTruncated`）共用这一句，任何一处都不能把这些记录讲成「当前分支之外的干净旁支」，
+ * 也不能承诺 `/tree` 一定能到达它们。
+ */
+export function piTruncatedNote(reason: string): string {
+  return (
+    `回溯时中断（${reason}）：更早的记录无法确认属于当前分支，` +
+    'Pi 重新打开时可能无法还原完整上下文，/tree 未必能到达这些记录；需要以原生 Pi 为准核对'
+  );
+}
+
 export function planPiTree(scan: PiTreeScan): PiTreePlan {
   const version = scan.headerVersion ?? 1;
   if (!scan.sawHeader || version < 2) return { kind: 'linear', legacy: true };

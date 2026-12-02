@@ -85,7 +85,7 @@ export function chainsSameDirectoryHint(rows: ChainsElsewhere[]): string {
 }
 
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const REQUIRED_TABLES = ['sessions', 'turns', 'switch_events', 'turn_events', 'chains', 'messages_fts', 'search_index'] as const;
 
 /**
@@ -97,6 +97,11 @@ export type IndexedOutsideView = {
   records: number;
   messages: number;
   hint?: string;
+  /**
+   * 第 679 轮：视图外记录里混有**无法确认归属**的记录时的说明（Pi 的分支回溯中断）。
+   * 有它时 `records` 不能讲成「都在当前分支之外」，`hint` 也未必能到达它们。
+   */
+  truncated?: string;
 };
 
 const FTS_TEXT_LIMIT = 8192;
@@ -530,6 +535,7 @@ export class Store {
       5: () => this.migrateV6(),
       6: () => this.migrateV7(),
       7: () => this.migrateV8(),
+      8: () => this.migrateV9(),
     };
     while (version < SCHEMA_VERSION) {
       const step = steps[version];
@@ -699,6 +705,20 @@ export class Store {
     // 文件又没变的 Pi 会话永远复用 0，视图外披露对这批会话永久失效。目前只有 Pi 会报告
     // 视图外记录（`parse()` 的 onStats）；其它 provider 的游标与这项信息无关，不必重建。
     // search_index 是可重建的派生缓存，清多次也无副作用。
+    this.db.exec("DELETE FROM search_index WHERE provider = 'pi'");
+  }
+
+  private migrateV9(): void {
+    // v9: 记录视图外记录里有没有「无法确认归属」的那一档（第 679 轮）。Pi 的分支回溯在
+    // 缺父 / 成环 / 反向引用处中断时，`offPath` 里既可能是真正的旁支、也可能是被截断 / 改写的
+    // 祖先；不把中断原因随游标落库，文件没变时搜索会把它们永久讲成「当前分支之外的干净旁支」，
+    // 并继续给 `/tree` 的肯定下一步。列用空串表示「没有中断」，与 v8 的 hint 同一约定。
+    const cols = this.db.prepare('PRAGMA table_info(search_index)').all() as { name: string }[];
+    if (!cols.some((c) => c.name === 'outside_view_truncated')) {
+      this.db.exec("ALTER TABLE search_index ADD COLUMN outside_view_truncated TEXT NOT NULL DEFAULT ''");
+    }
+    // 与 v8 同理只清 Pi 的游标：旧游标把中断会话的视图外记录记成普通旁支，保留会让披露永久失真。
+    // search_index 是可重建的派生缓存，迁移重跑时再清一次也无副作用。
     this.db.exec("DELETE FROM search_index WHERE provider = 'pi'");
   }
 
@@ -983,8 +1003,8 @@ export class Store {
       .prepare(
         `INSERT INTO search_index
            (cwd, provider, session_id, file_path, mtime_ms, size, bad_lines,
-            outside_view, outside_view_messages, outside_view_hint)
-         VALUES (?,?,?,?,?,?,?,?,?,?)
+            outside_view, outside_view_messages, outside_view_hint, outside_view_truncated)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(cwd, provider, session_id) DO UPDATE SET
            file_path = excluded.file_path,
            mtime_ms = excluded.mtime_ms,
@@ -992,7 +1012,8 @@ export class Store {
            bad_lines = excluded.bad_lines,
            outside_view = excluded.outside_view,
            outside_view_messages = excluded.outside_view_messages,
-           outside_view_hint = excluded.outside_view_hint`,
+           outside_view_hint = excluded.outside_view_hint,
+           outside_view_truncated = excluded.outside_view_truncated`,
       )
       .run(
         this.normCwd(cwd),
@@ -1005,6 +1026,7 @@ export class Store {
         outsideView?.records ?? 0,
         outsideView?.messages ?? 0,
         outsideView?.hint ?? '',
+        outsideView?.truncated ?? '',
       );
   }
 
@@ -1019,7 +1041,7 @@ export class Store {
     const rows = this.db
       .prepare(
         `SELECT session_id, file_path, mtime_ms, size, bad_lines,
-                outside_view, outside_view_messages, outside_view_hint
+                outside_view, outside_view_messages, outside_view_hint, outside_view_truncated
          FROM search_index WHERE cwd=? AND provider=?`,
       )
       .all(this.normCwd(cwd), provider) as {
@@ -1031,6 +1053,7 @@ export class Store {
       outside_view: number;
       outside_view_messages: number;
       outside_view_hint: string;
+      outside_view_truncated: string;
     }[];
     return new Map(
       rows.map((row) => [
@@ -1046,6 +1069,7 @@ export class Store {
                   records: row.outside_view,
                   messages: row.outside_view_messages,
                   ...(row.outside_view_hint ? { hint: row.outside_view_hint } : {}),
+                  ...(row.outside_view_truncated ? { truncated: row.outside_view_truncated } : {}),
                 },
               }
             : {}),

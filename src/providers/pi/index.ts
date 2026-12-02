@@ -21,7 +21,7 @@ import type { TextHeadDetail } from '../../core/read-text.js';
 import { parseJsonObject } from '../../core/jsonl.js';
 import type { SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 import { parsePiSession, piZeroTurnProblem } from './parse.js';
-import { addPiTreeLine, createPiTreeScan, offPathTotal, planPiTree } from './tree.js';
+import { addPiTreeLine, createPiTreeScan, offPathTotal, piTruncatedNote, planPiTree } from './tree.js';
 import { iterateFileLines } from '../../core/read-text.js';
 import { encodePiProjectDir, importTurnsToPi, piSessionsLayout, piSessionsRoot } from './build.js';
 
@@ -341,7 +341,11 @@ async function piRecordsOutsideView(
     .join('、');
   return {
     count: total,
-    summary: `Pi 当前分支之外还有 ${total} 条记录（${detail}），用量合计与整份重写都不会覆盖它们`,
+    summary: plan.truncated
+      ? // 第 679 轮：回溯中断时 offPath 里混有无法确认归属的记录（可能是被截断的祖先），
+        // 不能讲成「当前分支之外」的干净旁支——usage / open 会原样引用这句。
+        `Pi 会话文件里有 ${total} 条记录不在已确认的当前路径上（${detail}），用量合计与整份重写都不会覆盖它们；${piTruncatedNote(plan.truncated)}`
+      : `Pi 当前分支之外还有 ${total} 条记录（${detail}），用量合计与整份重写都不会覆盖它们`,
   };
 }
 

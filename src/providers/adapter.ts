@@ -19,6 +19,14 @@ export type ParseStats = {
   outsideViewMessages?: number;
   /** 给用户的一句下一步（如 Pi 的 `/tree`）；只在确有视图外记录时给 */
   outsideViewHint?: string;
+  /**
+   * 第 679 轮：视图外记录里混有**归属无法确认**的记录时的说明（Pi 的分支回溯中断）。
+   *
+   * 有它时 `outsideView` 的计数不能被讲成「都是当前分支之外的干净旁支」，
+   * `outsideViewHint` 的下一步也未必能到达这些记录——调用方必须把这句一起披露。
+   * 与 `outsideViewHint` 互斥：回溯中断的会话不给肯定的 `/tree` 下一步。
+   */
+  outsideViewTruncated?: string;
 };
 
 export type ParseOptions = {

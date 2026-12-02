@@ -60,9 +60,40 @@ export type SearchOutsideView = {
   records: number;
   /** 其中的消息条数 */
   messages: number;
-  /** 给用户的一句下一步（如 Pi 的 `/tree`） */
+  /**
+   * 给用户的一句下一步（如 Pi 的 `/tree`）。只在至少一个会话的视图外记录能确认是旁支时给；
+   * 全部会话都回溯中断时缺席——那时 /tree 未必能到达这些记录（第 679 轮）。
+   */
   hint?: string;
+  /** 第 679 轮：其中分支回溯中断、视图外记录的归属无法确认的会话数 */
+  truncatedSessions?: number;
+  /** 回溯中断的说明（含原因与下一步）；只有 `truncatedSessions` 存在时才有 */
+  truncatedNote?: string;
 };
+
+/**
+ * 第 679 轮：视图外记录的规模说明。`reindexCwd()` 的警告与 CLI 零命中 notes 共用，
+ * 保证同一件事在两条通道上说法一致。
+ */
+export function describeOutsideViewStat(stat: SearchOutsideView): {
+  /** 「pi 有 N 个会话的<当前分支之外 / 解析视图之外>还有 M 条记录（其中消息 K 条）」 */
+  scale: string;
+  /** 回溯中断的补充（以「；」开头）；没有中断会话时为空串 */
+  truncated: string;
+} {
+  const messagesPart = stat.messages > 0 ? `（其中消息 ${stat.messages} 条）` : '';
+  // 有任何会话回溯中断时，「当前分支」本身只确认了一部分：这些记录里混有无法确认归属的
+  // 祖先，聚合句不能把它们讲成「当前分支之外」的干净旁支。
+  const scope = stat.truncatedSessions ? '解析视图之外' : '当前分支之外';
+  const truncated =
+    stat.truncatedSessions && stat.truncatedNote
+      ? `；其中 ${stat.truncatedSessions} 个会话的分支${stat.truncatedNote}`
+      : '';
+  return {
+    scale: `${stat.provider} 有 ${stat.sessions} 个会话的${scope}还有 ${stat.records} 条记录${messagesPart}`,
+    truncated,
+  };
+}
 
 export type SearchCoverage = {
   /** 本次命中列表上限的 provider id（更早的会话根本没枚举到） */
@@ -141,6 +172,10 @@ export async function reindexCwd(
     let outsideMessages = 0;
     let firstOutsidePath = '';
     let outsideHint = '';
+    // 第 679 轮：视图外记录里混有归属无法确认的记录（Pi 的分支回溯中断）的会话数，
+    // 以及首个中断说明。两者随游标一起复用，文件没变时披露不能消失。
+    let truncatedSessions = 0;
+    let firstTruncatedNote = '';
     let unreadable = 0;
     let firstUnreadable = '';
     let occupied = 0;
@@ -182,13 +217,18 @@ export async function reindexCwd(
           badLines += cached.badLines;
           firstBadLines ||= escapeControlChars(s.ref.filePath);
         }
-        // 视图外记录数与坏行同理记在游标上：文件没变时不再核对，但披露不能消失
+        // 视图外记录数与坏行同理记在游标上：文件没变时不再核对，但披露不能消失。
+        // 第 679 轮：回溯中断的说明也随游标复用——否则「文件没变」会把断链永久讲成干净旁支。
         if (cached.outsideView) {
           outsideSessions += 1;
           outsideRecords += cached.outsideView.records;
           outsideMessages += cached.outsideView.messages;
           firstOutsidePath ||= escapeControlChars(s.ref.filePath);
           outsideHint ||= cached.outsideView.hint ?? '';
+          if (cached.outsideView.truncated) {
+            truncatedSessions += 1;
+            firstTruncatedNote ||= cached.outsideView.truncated;
+          }
         }
         continue;
       }
@@ -199,18 +239,23 @@ export async function reindexCwd(
         // 会话的计数混进本轮披露。
         let stats: ParseStats | undefined;
         const turns = await adapter.parse(s.ref, { onStats: (value) => { stats = value; } });
-        let outsideView: { records: number; messages: number; hint?: string } | undefined;
+        let outsideView: { records: number; messages: number; hint?: string; truncated?: string } | undefined;
         if (stats && stats.outsideView !== null && stats.outsideView > 0) {
           outsideView = {
             records: stats.outsideView,
             messages: stats.outsideViewMessages ?? 0,
             ...(stats.outsideViewHint ? { hint: stats.outsideViewHint } : {}),
+            ...(stats.outsideViewTruncated ? { truncated: stats.outsideViewTruncated } : {}),
           };
           outsideSessions += 1;
           outsideRecords += stats.outsideView;
           outsideMessages += stats.outsideViewMessages ?? 0;
           firstOutsidePath ||= escapeControlChars(s.ref.filePath);
           outsideHint ||= stats.outsideViewHint ?? '';
+          if (stats.outsideViewTruncated) {
+            truncatedSessions += 1;
+            firstTruncatedNote ||= stats.outsideViewTruncated;
+          }
         }
         // `parse` 成功不代表内容齐全：半行 / 坏行被逐行跳过，这些轮次不进索引，搜不到。
         // 判据与 `prompt` / `usage` 同源（默认 `scanUnparsableJsonLines()`；Codex 的压缩
@@ -291,20 +336,25 @@ export async function reindexCwd(
     }
     if (outsideSessions > 0) {
       // 视图外的记录还在原生文件里，但 `parse()` 没把它们交进索引：搜不到 ≠ 没聊过。
-      // 说清规模与下一步（hint 由适配器给：Pi 是 /tree），不把它们当「已删除」。
-      const messagesPart = outsideMessages > 0 ? `（其中消息 ${outsideMessages} 条）` : '';
-      warnings?.push(
-        `${adapter.id} 有 ${outsideSessions} 个会话的当前分支之外还有 ${outsideRecords} 条记录${messagesPart}，` +
-          `这些记录没有进搜索索引，搜不到（首个：${firstOutsidePath}）${outsideHint ? `——${outsideHint}` : ''}`,
-      );
-      coverage?.outsideView.push(adapter.id);
-      coverage?.outsideViewStats.push({
+      // 第 679 轮：有会话回溯中断时，聚合句改说「解析视图之外」并附上中断说明——不能把
+      // 归属无法确认的记录讲成「当前分支之外」的干净旁支；`/tree` 的下一步只给至少一个
+      // 会话确认有旁支的情况（全部中断时不出现，中断说明里已写明它未必能到达）。
+      const stat: SearchOutsideView = {
         provider: adapter.id,
         sessions: outsideSessions,
         records: outsideRecords,
         messages: outsideMessages,
         ...(outsideHint ? { hint: outsideHint } : {}),
-      });
+        ...(truncatedSessions > 0
+          ? { truncatedSessions, ...(firstTruncatedNote ? { truncatedNote: firstTruncatedNote } : {}) }
+          : {}),
+      };
+      const { scale, truncated } = describeOutsideViewStat(stat);
+      warnings?.push(
+        `${scale}，这些记录没有进搜索索引，搜不到（首个：${firstOutsidePath}）${outsideHint ? `——${outsideHint}` : ''}${truncated}`,
+      );
+      coverage?.outsideView.push(adapter.id);
+      coverage?.outsideViewStats.push(stat);
     }
     if (unreadable > 0) {
       warnings?.push(`${adapter.id} 有 ${unreadable} 个会话读不出文件状态，索引未更新（首个：${firstUnreadable}）`);
