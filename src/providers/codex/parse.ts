@@ -182,6 +182,15 @@ async function parseCodexLines(
   let lineIndex = 0;
   let synthesizedInlineCalls = 0;
   let synthesizedCalls = 0;
+  // 旧版回退标记（第 679 轮）：非分页线程的回退只往 rollout 追加一条 event_msg
+  // `thread_rolled_back`、不删原文；原生恢复会话时按 `num_turns` 把标记之前最近的用户轮次移出
+  // 上下文（openai/codex 的 `thread_rollback` 与 `rollout_reconstruction`；rust ≥ v0.156.0 与
+  // 分页模式改用 thread/revert，不再产生此标记）。多条标记时原生回放以最后一条为界，
+  // 不能把各条 `num_turns` 相加说成实际移除的轮次数。Watch 线性读完整份日志，不精确圈定
+  // 被回退的范围——只计数并披露，不裁剪、不改轮次（与 Kimi 的 context.undo、OpenCode 的回退同一口径）。
+  const rollback = { markers: 0, invalid: 0, lastLine: 0, lastTurns: 0 };
+  // 活动时间线上最后一条被采纳的记录所在行：判断回退标记之后有没有新的对话。
+  const lastContentLine = { response: 0, fallback: 0 };
   for await (const line of lines) {
     lineIndex += 1;
     const trimmed = line.trim();
@@ -265,6 +274,10 @@ async function parseCodexLines(
           else pushEvent(last, ev);
         }
       }
+      // 只有真正采纳了内容（文本 / 思考 / 工具调用或结果）才算「标记之后的对话记录」：
+      // 被忽略的条目（ghost_snapshot 等）与投影为空的条目（reasoning 摘要为空）返回
+      // 空 events，不能推进这条行号（第 679 轮审查反例）。
+      if (events.length) lastContentLine.response = lineIndex;
       continue;
     }
 
@@ -288,6 +301,7 @@ async function parseCodexLines(
         const turn: UnifiedTurn = { role: 'user', text, timestamp };
         if (parsed.events.length) turn.events = parsed.events;
         turns.push(turn);
+        lastContentLine.response = lineIndex;
       } else if (role === 'assistant') {
         // 只有附件、没有文字的助手消息同样保留为终态回复：整条跳过会让
         // `unansweredUserTail()` 把这一轮讲成「用户问了没人答」。
@@ -301,6 +315,7 @@ async function parseCodexLines(
         const turn = ensureAssistant(turns, timestamp, 'codex');
         acceptAssistant(turn, text, timestamp, p);
         for (const ev of parsed.events) pushEvent(turn, ev);
+        lastContentLine.response = lineIndex;
       }
       continue;
     }
@@ -343,6 +358,7 @@ async function parseCodexLines(
         };
         if (legacy.events.length) turn.events = legacy.events;
         fallback.push(turn);
+        lastContentLine.fallback = lineIndex;
       } else if (eventType === 'agent_message') {
         if (typeof p.message !== 'string') {
           unknownEvents.set('agent_message（无法解析）', (unknownEvents.get('agent_message（无法解析）') ?? 0) + 1);
@@ -355,6 +371,7 @@ async function parseCodexLines(
           continue;
         }
         acceptAssistant(ensureAssistant(fallback, timestamp, 'codex'), text, timestamp, p);
+        lastContentLine.fallback = lineIndex;
       } else if (eventType === 'turn_aborted') {
         // 原因只有结构取值（interrupted / replaced / review_ended / budget_limited），不复制其它字段。
         const reason = typeof p.reason === 'string' && p.reason ? codexLabel(p.reason) : '未记录原因';
@@ -367,6 +384,16 @@ async function parseCodexLines(
         lastOutcome = 'error';
       } else if (eventType === 'warning' || eventType === 'guardian_warning') {
         warningEvents += 1;
+      } else if (eventType === 'thread_rolled_back') {
+        // `num_turns` 是正整数（上游 u32）；小数、0、负数与非数字都不是上游契约里的形状，
+        // 不猜它们移除了多少轮次，单独计数。
+        rollback.markers += 1;
+        rollback.lastLine = lineIndex;
+        const dropped = typeof p.num_turns === 'number' && Number.isInteger(p.num_turns) && p.num_turns > 0 && p.num_turns <= 0xffff_ffff
+          ? p.num_turns
+          : 0;
+        rollback.lastTurns = dropped;
+        if (dropped === 0) rollback.invalid += 1;
       } else if (!eventType) {
         unknownEvents.set('（缺少 type）', (unknownEvents.get('（缺少 type）') ?? 0) + 1);
       } else if (!KNOWN_CODEX_EVENT_TYPES.has(eventType)) {
@@ -432,6 +459,28 @@ async function parseCodexLines(
         { tailFailure: tailIsUser && lastOutcome ? lastOutcome : undefined },
       );
     }
+  }
+  if (rollback.markers > 0) {
+    const detail = [
+      rollback.lastTurns > 0 ? `最后一条声明移除 ${rollback.lastTurns} 个用户轮次` : '',
+      rollback.invalid > 0
+        ? `其中 ${rollback.invalid} 条没有有效的 num_turns，无法确认它们${rollback.lastTurns > 0 ? '' : '（含最后一条）'}移除了多少轮次`
+        : '',
+    ].filter(Boolean).join('；');
+    // 尾部判定只说能从日志证明的事实：Watch 采用的那条时间线上，最后一条标记之后没有任何
+    // 被采纳的记录。现代 rollout 同时写 response_item 与 event_msg，另一条时间线可能也有
+    // 标记之后的问答——所以这句必须点名时间线，不能对整份日志作全局断言（第 679 轮审查）。
+    const timeline = hasResponseMessages ? 'response_item' : 'event_msg';
+    const lastContent = hasResponseMessages ? lastContentLine.response : lastContentLine.fallback;
+    const tail = rollback.lastLine > lastContent
+      ? `，在 Watch 采用的 ${timeline} 时间线上，最后一条标记之后没有新的对话记录`
+      : '';
+    appendCodexDisclosure(
+      active,
+      `Codex 日志里有 ${rollback.markers} 条回退标记（thread_rolled_back）：${detail}${tail}。` +
+        '旧版 Codex 的回退只追加标记、不删原文，恢复会话时按回退标记把用户轮次移出上下文；' +
+        'Watch 未按回退标记裁剪，交接可能包含已被回退的轮次，不等同于 Codex 当前有效上下文；需要时请在原生 Codex 中核对',
+    );
   }
   if (unknownEvents.size) {
     const total = [...unknownEvents.values()].reduce((a, b) => a + b, 0);
@@ -571,9 +620,12 @@ type CodexItem =
  * Codex `event_msg.payload.type` 的已知类型：上游 `codex-rs/protocol/src/protocol.rs` 的
  * `EventMsg` 枚举按 snake_case 序列化（`TurnStarted` / `TurnComplete` 显式改名为
  * `task_started` / `task_complete`，旧别名 `turn_started` / `turn_complete` 一并收下）。
- * 对话（user_message / agent_message）与用量（token_count）另有读取器；失败 / 中止 / 警告类
- * 单独计数披露；其余是元数据、进度与流式增量，有意不并入对话、也不逐条披露。
- * 表外类型按 type 计数并披露（第 253 轮）——新增已知类型必须对上游枚举核对后登记。
+ * 对话（user_message / agent_message）与用量（token_count）另有读取器；失败 / 中止 / 警告类与旧版回退标记
+ * （thread_rolled_back）单独计数披露；其余是元数据、进度与流式增量，有意不并入对话、也不逐条披露。
+ * 表外类型按 type 计数并披露（第 253 轮）——新增已知类型必须对上游枚举核对后登记；
+ * 每一项都必须是逐字的类型名（第 679 轮修正 `'shutdown_complete,'` 的尾逗号笔误）。
+ * 该事件在已核对的官方持久化策略中不写入 rollout，影响限于含该类型的合成或外来日志；
+ * 回归 `tests/r679-codex-event-registry.test.ts` 对全部登记表做机械守卫。
  */
 const KNOWN_CODEX_EVENT_TYPES = new Set<string>([
   'agent_message',
@@ -643,7 +695,7 @@ const KNOWN_CODEX_EVENT_TYPES = new Set<string>([
   'request_user_input',
   'safety_buffering',
   'session_configured',
-  'shutdown_complete,',
+  'shutdown_complete',
   'stream_error',
   'sub_agent_activity',
   'task_complete',
@@ -668,13 +720,18 @@ const KNOWN_CODEX_EVENT_TYPES = new Set<string>([
 
 const IGNORED_ITEMS = new Set(['additional_tools', 'configuration_update', 'compaction_trigger', 'tool_search_call', 'tool_search_output', 'ghost_snapshot']);
 /**
- * rollout 顶层记录类型。前三种会被解析；其余是元数据与用量副本（`token_usage_record`
- * 的逐次调用用量与 `event_msg.token_count` 同源），有意不并入对话、也不披露。
+ * rollout 顶层记录类型。前三种会被解析；其余是已知辅助记录，有意不单独并入或披露。
+ * `token_usage_record` 与 `event_msg.token_count` 同源；retained_context 的问答通常也有
+ * response_item 工具结果副本，不据此保证其全部变体都已覆盖。
+ * 对账基准：openai/codex rust-v0.173.0 fcff6f6317b5 / main badc482b8163 的
+ * history/src/rollout_payload.rs。工具目录、协作触发元数据与风险评分不含对话正文；
+ * 含正文的 inter_agent_communication / realtime_item 尚未解析，继续走未知类型披露。
  * 不在表里的类型由 parseCodexSession 计数后走 `appendCodexDisclosure()`。
  */
 const KNOWN_TOP_LEVEL_TYPES = new Set([
   'response_item', 'event_msg', 'compacted',
   'session_meta', 'turn_context', 'world_state', 'retained_context', 'token_usage_record',
+  'dynamic_tools_updated', 'inter_agent_communication_metadata', 'security_risk_score',
 ]);
 const nonemptyString = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value : undefined;
 
