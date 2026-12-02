@@ -37,7 +37,8 @@ const END_REASON_LABELS: Record<string, string> = {
 
 /**
  * wire.jsonl 的持久化记录类型（协议 1.5）。上游 `packages/agent-core-v2/docs/wire-manifest.d.ts`
- * 列出 67 种（生成自 EVENT2_REGISTRY，min_protocol_version 1.5）；`metadata` 是日志头部行
+ * 稳定版 2.8.1 列出 67 种，主线 83fa7566e555 列出 68 种（增加工具基线快照 tools.settled，
+ * 自 2026-11-30 canary 写出；生成自 EVENT2_REGISTRY，min_protocol_version 1.5）；`metadata` 是日志头部行
  * （`{"type":"metadata","protocol_version",…}`），`goal.account_usage` / `goal.continuation`
  * 是协议 ≤1.3 的旧类型（v1.3→v1.4 迁移并入 `goal.update`）。
  *
@@ -76,7 +77,7 @@ const KNOWN_KIMI_TOP_LEVEL_TYPES = new Set([
   'task.started', 'task.terminated',
   'token_counting.measured', 'token_counting.rebased', 'token_counting.truncated', 'token_counting.turn_recorded',
   'tool_select.initialized', 'tool_select.tools_changed',
-  'tools.register_user_tool', 'tools.reset_active_tools', 'tools.set_active_tools',
+  'tools.register_user_tool', 'tools.reset_active_tools', 'tools.set_active_tools', 'tools.settled',
   'tools.unregister_user_tool', 'tools.update_store',
   'tower_mode.enter', 'tower_mode.exit',
   'turn.cancel', 'turn.ended', 'turn.prompt', 'turn.steer',
