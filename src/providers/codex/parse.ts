@@ -785,7 +785,8 @@ const hasText = (value: unknown): boolean => typeof value === 'string' && value.
 /**
  * 顶层协作记录的字段形状。只读固定字段，不读取正文、密文、agent 路径或工具参数。
  * 明文与密文都存在时上游模型上下文只用密文分支，所以单独成档，不能并进「仅明文」。
- * 密文按上游 Some 判定：空串和纯空白也算密文，不 trim；非字符串密文无法归类。
+ * 密文按上游 Option<String>（serde default）判定：字段缺失与 JSON null 都是 None，回退 content；
+ * Some 不 trim，空串和纯空白也算密文。其它非字符串无法按这个契约归类。
  */
 function classifyInterAgentCommunication(payload: unknown, counts: CommunicationCounts): void {
   const record = asJsonObject(payload);
@@ -793,9 +794,9 @@ function classifyInterAgentCommunication(payload: unknown, counts: Communication
     counts.unreadable += 1;
     return;
   }
-  // 上游遇到 Some(encrypted_content) 就只走密文分支，不 trim：空白串也不是明文。
-  // 非字符串的密文字段无法按这个契约归类，不能再说成「仅明文」。
-  if (record.encrypted_content !== undefined && typeof record.encrypted_content !== 'string') {
+  // render_model_input_item：Some 只走密文且不 trim；None（缺字段或 JSON null）才用 content。
+  // 数字、布尔、数组、对象反序列化不了这条记录，不能再说成「仅明文」。
+  if (record.encrypted_content != null && typeof record.encrypted_content !== 'string') {
     counts.unreadable += 1;
     return;
   }
