@@ -3,7 +3,7 @@ import { assertCommandSessionId, quoteCommandArg } from '../../core/shell-quote.
 import { describeDetectFailure, isCommandMissing, resolveCli } from '../../core/platform.js';
 import { cliOutputPreview, clipCodePoints, escapeControlChars } from '../../core/display.js';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdtemp, open, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import * as readline from 'node:readline';
@@ -46,7 +46,98 @@ import {
   parseRolloutFileName,
   preferredRolloutByThread,
   readModelProvider,
+  rolloutFilesForThread,
 } from './build.js';
+import {
+  batchLookupForThread,
+  resolveCodexCurrentRollout,
+  resolveCodexRecordedRef,
+  type CodexReadTargetDecision,
+} from './read-authority.js';
+import { lookupCodexStateThread, lookupCodexStateThreads, type CodexStateThreadsLookup } from './write-authority.js';
+import { codexHomeForSessionFile } from './home.js';
+
+/**
+ * 同一 thread 的当前 rollout（第 675 轮）：文件名去重后用状态库的 `threads.rollout_path`
+ * 再核对一次。`files` 是本次扫描集合；状态库指向扫描集合之外的路径（归档 / 另一个数据根）
+ * 时保留文件名结果，避免列表漏项。歧义只在同 thread 多份 rollout 时报告。
+ */
+async function currentRolloutsByThread(
+  root: string,
+  files: readonly { filePath: string }[],
+  preferred: Map<string, string>,
+): Promise<{ current: Map<string, string>; ambiguous: { threadId: string; reason: string; siblingCount?: number }[] }> {
+  const home = path.dirname(root);
+  const counts = new Map<string, number>();
+  for (const f of files) {
+    const id = sessionIdFromRolloutPath(f.filePath);
+    if (!id) continue;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  let batch: CodexStateThreadsLookup | null = null;
+  try {
+    batch = await lookupCodexStateThreads(home, [...preferred.keys()]);
+  } catch {
+    batch = null;
+  }
+  const scanned = new Set(files.map((f) => path.resolve(f.filePath)));
+  // CODEX_HOME 是符号链接时，状态库可能记真实路径、扫描得到别名路径；只按字符串比较会把
+  // 同一份文件判成「扫描集合之外」，列表与自动挑选就静默停在旧分片。只在字符串未命中时
+  // 补算 realpath，避免每次列表都全量解析。
+  let realScanned: Map<string, string> | null = null;
+  const scannedSpelling = async (filePath: string): Promise<string | null> => {
+    if (scanned.has(path.resolve(filePath))) return filePath;
+    if (!realScanned) {
+      realScanned = new Map();
+      for (const f of files) {
+        try {
+          realScanned.set(await realpath(f.filePath), f.filePath);
+        } catch {
+          // 读不出来（被删 / 权限）的条目本来也不会命中
+        }
+      }
+    }
+    try {
+      return realScanned.get(await realpath(filePath)) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const current = new Map<string, string>();
+  const ambiguous: { threadId: string; reason: string; siblingCount?: number }[] = [];
+  for (const [threadId, pick] of preferred) {
+    const lookup = batch
+      ? batchLookupForThread(batch, threadId)
+      : ({ kind: 'error' as const, reason: '状态库探测失败' });
+    const decision = await resolveCodexCurrentRollout(home, threadId, pick, lookup, counts.get(threadId) ?? 1);
+    const chosen = (await scannedSpelling(decision.filePath)) ?? pick;
+    current.set(threadId, chosen);
+    if (decision.ambiguous && chosen === pick) {
+      ambiguous.push({
+        threadId,
+        reason: decision.ambiguous.reason,
+        ...(decision.ambiguous.siblingCount !== undefined ? { siblingCount: decision.ambiguous.siblingCount } : {}),
+      });
+    }
+  }
+  return { current, ambiguous };
+}
+
+/** 读取侧无法核对原生当前 rollout 时的列表 / 自动挑选披露（同 thread 多份才有）。 */
+function codexAuthorityWarning(
+  ambiguous: { threadId: string; reason: string; siblingCount?: number }[],
+  subject: string,
+): string | null {
+  if (!ambiguous.length) return null;
+  const first = ambiguous[0]!;
+  const countNote =
+    first.siblingCount !== undefined && first.siblingCount > 1 ? `；同一线程有 ${first.siblingCount} 份 rollout` : '';
+  return (
+    `有 ${ambiguous.length} 个 Codex 会话无法核对原生当前 rollout（${first.reason}${countNote}），${subject}按文件名顺序选择，` +
+    `可能不是原生当前状态：${escapeControlChars(first.threadId)}；` +
+    '可先在 Codex 里打开这些会话确认，或修复原生状态库 state_*.sqlite 后重试'
+  );
+}
 import { codexLineToProcessEvents } from './events.js';
 
 const execFileAsync = promisify(execFile);
@@ -236,11 +327,13 @@ export async function findLatestCodexRollout(
   // 同一 thread 因 revert 可能留下多份 rollout（双 id 文件名）：只按原生 resume 会选中的
   // 那一份参与判断，否则新旧副本会被当成两个会话，各自带着被截断的历史。
   const preferred = preferredRolloutByThread(files.map((f) => f.filePath));
+  // 文件名顺序可能已被 `thread/revert` 取代：读取前按状态库再核对一次（第 675 轮）。
+  const { current, ambiguous } = await currentRolloutsByThread(root, files, preferred);
   let found: { ref: SessionRef; updatedAt: number } | null = null;
   for (const f of files) {
     const sessionId = sessionIdFromRolloutPath(f.filePath);
     if (!sessionId) continue;
-    if (preferred.get(sessionId) !== f.filePath) continue;
+    if (current.get(sessionId) !== f.filePath) continue;
     const { cwd: metaCwd, error: cwdError, code } = await rolloutCwdDetail(f.filePath);
     if (!metaCwd) {
       // 读不出来（EACCES 等）时它可能是本 cwd 的会话，不能当成「不属于这里」直接跳过；
@@ -256,17 +349,20 @@ export async function findLatestCodexRollout(
     break;
   }
   const incomplete = walkErrors.length + unreadCwd.length;
+  const authorityWarning = codexAuthorityWarning(ambiguous, '自动挑选');
   if (found) {
-    if (!incomplete) return found;
-    // 可读候选仍可使用，但扫描故障可能藏着更新的一条，不能把子集中的最新说成全局最新。
-    return {
-      ...found,
-      warnings: [
-        `Codex 扫描有 ${incomplete} 个位置读不出来；本次自动挑的是在能读出的会话里按修改时间最新的会话 ${escapeControlChars(found.ref.sessionId)}，` +
-          `无法确认它是否为全部会话中最新的一条：${escapeControlChars(walkErrors[0] ?? unreadCwd[0])}；` +
-          '先恢复这些位置的可访问性（权限、路径）后重试，或显式指定要使用的会话 id',
-      ],
-    };
+    const notes = [
+      ...(incomplete
+        ? [
+            `Codex 扫描有 ${incomplete} 个位置读不出来；本次自动挑的是在能读出的会话里按修改时间最新的会话 ${escapeControlChars(found.ref.sessionId)}，` +
+              `无法确认它是否为全部会话中最新的一条：${escapeControlChars(walkErrors[0] ?? unreadCwd[0])}；` +
+              '先恢复这些位置的可访问性（权限、路径）后重试，或显式指定要使用的会话 id',
+          ]
+        : []),
+      ...(authorityWarning ? [authorityWarning] : []),
+    ];
+    if (!notes.length) return found;
+    return { ...found, warnings: notes };
   }
   if (incomplete) {
     // 有位置读不出来时「这个目录没有 Codex 会话」不是结论
@@ -320,11 +416,15 @@ export async function listCodexRollouts(
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   // revert 过的 thread 会同时留下多份 rollout：会话 id 相同，只列原生 resume 会选中的最新一份。
   const preferred = preferredRolloutByThread(files.map((f) => f.filePath));
+  // 文件名顺序可能已被 `thread/revert` 取代：列表前按状态库再核对一次（第 675 轮）。
+  const { current, ambiguous } = await currentRolloutsByThread(root, files, preferred);
+  const authorityWarning = codexAuthorityWarning(ambiguous, '列表');
+  if (authorityWarning) options?.onWarning?.(authorityWarning);
   const items: { ref: SessionRef; updatedAt: number; compressed?: true }[] = [];
   for (const f of files) {
     const sessionId = sessionIdFromRolloutPath(f.filePath);
     if (!sessionId) continue;
-    if (preferred.get(sessionId) !== f.filePath) continue;
+    if (current.get(sessionId) !== f.filePath) continue;
     const compressed = isCompressedRolloutPath(f.filePath);
     const { cwd: metaCwd, error: cwdError, code, emptyFile } = await rolloutCwdDetail(f.filePath);
     if (!metaCwd) {
@@ -547,6 +647,41 @@ export async function codexUnattributableRollouts(
   };
 }
 
+/**
+ * 读取侧的路径裁决（第 675 轮）：调用方先按文件名选定一份，这里只问状态库是否明确
+ * 指向另一份当前 rollout。状态库探测失败时保持原选择——读取只披露、不阻断。
+ * 只有压缩副本的会话同样要过这一层：`thread/revert` 后旧分片仍在、文件名还更新时，
+ * 不过这一层就会把已回退的历史当成当前内容（第 675 轮复核）。
+ */
+async function pickAuthoritativeReadPath(
+  sessionId: string,
+  root: string,
+  picked: string,
+  siblingCount?: number,
+): Promise<CodexReadTargetDecision> {
+  try {
+    const home = codexHomeForSessionFile(picked) ?? path.dirname(root);
+    const lookup = await lookupCodexStateThread(home, sessionId);
+    return await resolveCodexCurrentRollout(home, sessionId, picked, lookup, siblingCount);
+  } catch {
+    // 状态库探测是附加信息；失败时按文件名结果读取
+    return { filePath: picked };
+  }
+}
+
+/** 按 id 反查时无法核对原生当前 rollout 的披露（同 thread 多份 / paginated 行不可用）。
+ * `findById` 没有 warnings 通道时这条会静默丢掉，`prompt` / 首次 `open` 就只剩旧分片。 */
+function codexReadAmbiguityWarning(
+  sessionId: string,
+  ambiguous: { reason: string; siblingCount?: number },
+): string {
+  return (
+    `无法核对 Codex 会话 ${escapeControlChars(sessionId)} 当前由哪一份 rollout 承载（${ambiguous.reason}` +
+    `${ambiguous.siblingCount !== undefined && ambiguous.siblingCount > 1 ? `；同一线程有 ${ambiguous.siblingCount} 份 rollout` : ''}）：` +
+    '本次按文件名顺序选择，可能不是原生当前状态——先在 Codex 里打开该会话确认，或修复原生状态库 state_*.sqlite 后重试'
+  );
+}
+
 /** 按原生 session id（rollout 文件名尾部 uuid）全局反查 Codex 会话；sessionsRoot 可注入供单测。
  * 活跃目录（`sessions/`）优先；没命中时再查扁平的 `<CODEX_HOME>/archived_sessions/`
  * （原生 `archive_thread.rs` 用 rename 挪进去；`resolve_current()` 默认排除归档，
@@ -554,10 +689,11 @@ export async function codexUnattributableRollouts(
 export async function findCodexSessionById(
   sessionId: string,
   sessionsRoot?: string,
-): Promise<{ ref: SessionRef; updatedAt: number } | null> {
+): Promise<{ ref: SessionRef; updatedAt: number; warnings?: string[] } | null> {
   const root = sessionsRoot ?? path.join(codexDir(), 'sessions');
   const walkErrors: string[] = [];
   const compressed: string[] = [];
+  const warnings: string[] = [];
   const filePath = await findRolloutBySessionId(root, sessionId, walkErrors, compressed);
   if (!filePath) {
     // 只有压缩副本时这个会话真实存在（名字里的 id 完全匹配），只是本版读不出内容：
@@ -566,42 +702,53 @@ export async function findCodexSessionById(
     // 同一 thread 有多份时取最新的一份，与明文反查同一顺序。
     const compressedMatch = newestRolloutForThread(compressed, sessionId);
     if (compressedMatch) {
+      // 只有压缩副本时同样按状态库裁决当前 rollout（第 675 轮复核）：文件名顺序在
+      // `thread/revert` 之后可能选中旧分片，状态库明确指向另一份时必须改读。
+      const authority = await pickAuthoritativeReadPath(sessionId, root, compressedMatch, compressed.length);
+      const readPath = authority.filePath;
+      if (authority.ambiguous) warnings.push(codexReadAmbiguityWarning(sessionId, authority.ambiguous));
+      const isCompressed = readPath.endsWith('.jsonl.zst');
+      const zeroLabel = isCompressed ? '同名压缩副本' : 'rollout 文件';
+      const readLabel = isCompressed ? '压缩副本' : 'rollout 文件';
       // 0 字节副本是「文件在、内容已丢」：不能再说「继续该会话会重新展开」——展开也拿不回内容
       let info: Awaited<ReturnType<typeof lstat>> | null = null;
       try {
-        info = await lstat(compressedMatch);
+        info = await lstat(readPath);
       } catch {
         // 读不到大小仍按「本版不读压缩格式」披露，不凭空断言内容已丢失
       }
       if (info?.isFile() && info.size === 0) {
         throw new SessionLookupFailureError(
           'found-unreadable',
-          `找到会话 ${escapeControlChars(sessionId)} 的同名压缩副本 ${escapeControlChars(compressedMatch)}，但它是 0 字节（内容已丢失，重新展开也拿不回内容）：` +
+          `找到会话 ${escapeControlChars(sessionId)} 的${zeroLabel} ${escapeControlChars(readPath)}，但它是 0 字节（内容已丢失，重新展开也拿不回内容）：` +
             'Watch 没有读取也没有改动这个文件；只能从备份恢复或重新开一次会话',
           true,
         );
       }
-      const support = compressedRolloutSupport();
-      if (!support.available) {
-        throw new SessionLookupFailureError(
-          'found-unreadable',
-          `找到会话 ${escapeControlChars(sessionId)} 的压缩副本 ${escapeControlChars(compressedMatch)}，但${support.reason}：` +
-            'Watch 没有读取也没有改动这个文件；在 Codex 里继续该会话会把它重新展开为 .jsonl，不要直接删除或改名',
-        );
+      if (isCompressed) {
+        const support = compressedRolloutSupport();
+        if (!support.available) {
+          throw new SessionLookupFailureError(
+            'found-unreadable',
+            `找到会话 ${escapeControlChars(sessionId)} 的${readLabel} ${escapeControlChars(readPath)}，但${support.reason}：` +
+              'Watch 没有读取也没有改动这个文件；在 Codex 里继续该会话会把它重新展开为 .jsonl，不要直接删除或改名',
+          );
+        }
       }
       // 解压首行成功才证明副本可读；失败时按「找到但读不出」披露，绝不静默滑成「会话不存在」。
-      const { cwd, error, emptyFile } = await rolloutCwdDetail(compressedMatch);
+      const { cwd, error, emptyFile } = await rolloutCwdDetail(readPath);
       if (!cwd) {
         throw new SessionLookupFailureError(
           'found-unreadable',
-          `找到会话 ${escapeControlChars(sessionId)} 的压缩副本 ${escapeControlChars(compressedMatch)}，但解压后读不出它的工作目录：${error ?? '原因未知'}；` +
+          `找到会话 ${escapeControlChars(sessionId)} 的${readLabel} ${escapeControlChars(readPath)}，但${isCompressed ? '解压后' : ''}读不出它的工作目录：${error ?? '原因未知'}；` +
             'Watch 没有改动这个文件',
           emptyFile,
         );
       }
       return {
-        ref: { provider: 'codex', sessionId, filePath: compressedMatch, cwd },
+        ref: { provider: 'codex', sessionId, filePath: readPath, cwd },
         updatedAt: info?.mtimeMs ?? 0,
+        ...(warnings.length ? { warnings } : {}),
       };
     }
     // 活跃目录没有：再查扁平归档目录（原生 archive_thread.rs 用 rename 挪进去；
@@ -618,18 +765,28 @@ export async function findCodexSessionById(
     }
     return null;
   }
+  // 读取侧以原生状态库为权威（第 675 轮）：文件名顺序选出的那一份可能已被
+  // `thread/revert` 取代。状态库不可用 / 行不可解析时保持原选择，不阻断读取
+  //（与写入侧 fail closed 不同：读取只披露，不改变用户会话）。
+  const authority = await pickAuthoritativeReadPath(sessionId, root, filePath);
+  const readPath = authority.filePath;
+  if (authority.ambiguous) warnings.push(codexReadAmbiguityWarning(sessionId, authority.ambiguous));
   // 文件是按名字精确命中的，读不出 cwd 不等于「会话不存在」：抛给 resolveById 记进 diagnostics，
   // 否则用户会去核对 id 或以为 Codex 没装，而不是检查这个文件的权限 / 内容
-  const { cwd, error, emptyFile } = await rolloutCwdDetail(filePath);
+  const { cwd, error, emptyFile } = await rolloutCwdDetail(readPath);
   if (!cwd) {
     throw new SessionLookupFailureError(
       'found-unreadable',
-      `找到 rollout 文件 ${escapeControlChars(filePath)}，但读不出它的工作目录：${error ?? '原因未知'}`,
+      `找到 rollout 文件 ${escapeControlChars(readPath)}，但读不出它的工作目录：${error ?? '原因未知'}`,
       emptyFile,
     );
   }
-  const fileRef: SessionRef = { provider: 'codex', sessionId, filePath, cwd };
-  return { ref: fileRef, updatedAt: (await stat(filePath).catch(() => undefined))?.mtimeMs ?? 0 };
+  const fileRef: SessionRef = { provider: 'codex', sessionId, filePath: readPath, cwd };
+  return {
+    ref: fileRef,
+    updatedAt: (await stat(readPath).catch(() => undefined))?.mtimeMs ?? 0,
+    ...(warnings.length ? { warnings } : {}),
+  };
 }
 
 /**
@@ -1239,6 +1396,16 @@ export const codexAdapter: ProviderAdapter = {
   },
 
   findById: findCodexSessionById,
+
+  // 读取链记录 / 映射记录前核对原生当前 rollout（第 675 轮）：状态库不可用时
+  // 不阻断读取，只在同 thread 多份 rollout 时披露「无法核对」。
+  resolveReadRef: async (ref) => {
+    try {
+      return await resolveCodexRecordedRef(ref);
+    } catch {
+      return undefined;
+    }
+  },
 
   acquireWriteLock: acquireCodexWriteLock,
   writeLockPlatforms: CODEX_WRITE_LOCK_PLATFORMS,

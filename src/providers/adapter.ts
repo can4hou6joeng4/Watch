@@ -318,8 +318,27 @@ export interface ProviderAdapter {
   /** 可复制的原生恢复命令；会话 id 必须引用。windows 缺省按宿主平台，true 使用 PowerShell。 */
   resumeCommand(ref: SessionRef, windows?: boolean): string;
 
-  /** 可选（`watch open` 用）：按原生 session id 全局反查会话（不限 cwd）；找不到返回 null */
-  findById?(sessionId: string): Promise<{ ref: SessionRef; updatedAt: number } | null>;
+  /**
+   * 可选（`watch open` 用）：按原生 session id 全局反查会话（不限 cwd）；找不到返回 null。
+   * `warnings` = 反查成功但降级（如 Codex 状态库读不出来、同 thread 有多份 rollout，
+   * 只能按文件名选）：`resolveById` 会把它并进 diagnostics，不能因为找到了就静默丢掉。
+   */
+  findById?(sessionId: string): Promise<{ ref: SessionRef; updatedAt: number; warnings?: string[] } | null>;
+
+  /**
+   * 可选：读取链记录 / 映射记录里的 ref 之前，核对原生权威并返回本次应读取的 ref。
+   *
+   * 目前只有 Codex 实现（`state_*.sqlite` 的 `threads.rollout_path`）：`thread/revert` 之后
+   * 旧 rollout 仍在、也能解析，只按记录路径读会把已回退掉的历史当成当前内容交接。
+   * 返回 `undefined` = 不需要核对（或没有可用的权威信息）。读取不因核对失败而阻断；
+   * 无法核对且存在歧义时用 `degraded` 说明，改读另一份文件时用 `warning` 说明来路与下一步。
+   */
+  resolveReadRef?(ref: SessionRef): Promise<{
+    ref: SessionRef;
+    superseded?: { recordedFilePath: string; resolvedFilePath: string; basis: string };
+    warning?: string;
+    degraded?: string;
+  } | undefined>;
 
   /** 可选：扫描原生文件的 token 用量（不全量 parse 时间线） */
   sessionUsage?(ref: SessionRef): Promise<TokenUsage | null>;

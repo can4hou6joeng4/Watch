@@ -1407,8 +1407,23 @@ export async function chainUsage(
       unsupported.push(adapter.id);
       continue;
     }
-    const expandedPath = await expandedCompressedSibling(boundRef.filePath);
-    const ref = expandedPath ? { ...boundRef, filePath: expandedPath } : boundRef;
+    // 链记录只说明上次写的是哪份文件；原生可能已因 `thread/revert` 改指另一份 rollout。
+    // 统计前按适配器声明的原生权威核对一次（目前只有 Codex），无法核对时保留记录路径并披露。
+    let baseRef = boundRef;
+    try {
+      const readRef = await adapter.resolveReadRef?.(baseRef);
+      if (readRef) {
+        if (readRef.warning) warnings.push(readRef.warning);
+        if (readRef.degraded) warnings.push(readRef.degraded);
+        baseRef = readRef.ref;
+      }
+    } catch (error) {
+      warnings.push(
+        `${adapter.id} 会话 ${escapeControlChars(boundRef.sessionId)} 的原生当前 rollout 核对失败：${describeReadFailureOrSelf(error)}；本次按链记录路径统计用量`,
+      );
+    }
+    const expandedPath = await expandedCompressedSibling(baseRef.filePath);
+    const ref = expandedPath ? { ...baseRef, filePath: expandedPath } : baseRef;
     if (expandedPath) {
       expandedNotes.push(
         `链上 ${adapter.id} 会话 ${escapeControlChars(boundRef.sessionId)} 的记录原本指向压缩副本 ${escapeControlChars(boundRef.filePath)}，原生已重新展开为同名明文（${escapeControlChars(expandedPath)}）；本次按明文统计用量，下一次 switch 会把链记录改指到明文`,
@@ -1835,6 +1850,23 @@ export type HandoffResult = {
 
 export type AdapterResolve = (id: string) => ProviderAdapter | undefined;
 
+/**
+ * 同一个 thread 的「无法核对原生当前 rollout」只披露一次：`collectTips` 的自动挑选警告
+ * 与链尾 / 来源的 `resolveReadRef` degraded 说的是同一事实（状态库读不出来 + 多份 rollout），
+ * 重复推送会让 `status` / `switch` 对同一个线程刷出两三条几乎同义的警告。
+ * 只有 `degraded` 这样去重；`warning`（改读另一份）是不同事实，照常保留。
+ */
+function pushAuthorityDegraded(
+  warnings: string[],
+  degraded: string | undefined,
+  sessionId: string,
+): void {
+  if (!degraded) return;
+  const id = escapeControlChars(sessionId);
+  if (warnings.some((w) => w.includes(id) && /无法核对|无法确认/.test(w))) return;
+  warnings.push(degraded);
+}
+
 export async function collectTips(
   cwd: string,
   adapters: ProviderAdapter[],
@@ -1922,6 +1954,13 @@ export async function chainStatus(
    * 不是「修好这个文件」。反查失败时不出现这个字段（warnings 里另有「无法确认」披露）。
    */
   chainTipMoved?: { recordedFilePath: string; resolvedFilePath: string };
+  /**
+   * 链尾记录的文件已被同一线程的更新 rollout 取代（Codex `thread/revert` 等）：本次按
+   * `resolvedFilePath`（原生状态库 `threads.rollout_path` 或文件名顺序）核对。
+   * 链记录还没改指，下一步是 `watch adopt codex --session <同一个 id>`；与 `chainTipMoved`
+   * 分开：那条是「旧路径不存在、按 id 找回」，这条是「旧文件还在、但已不是原生当前」。
+   */
+  chainTipSuperseded?: { recordedFilePath: string; resolvedFilePath: string; basis: string };
   /**
    * 链尾会话文件可读、parse 成功却解析出 0 轮（合法空会话 / 内容被清空只剩占位头）。
    * 文本模式在 `← 链尾` 那一行旁边标出来；与 `chainTipUnusable` 分开：文件本身没问题，
@@ -2030,6 +2069,7 @@ export async function chainStatus(
   let chainTip: ProviderTip | null = null;
   let chainTipUnusable = false;
   let chainTipMoved: { recordedFilePath: string; resolvedFilePath: string } | undefined;
+  let chainTipSuperseded: { recordedFilePath: string; resolvedFilePath: string; basis: string } | undefined;
   // 链尾文件可读、parse 成功却解析出 0 轮：`watch new codex` / `watch new grok` 建出的
   // 合法空会话与「内容被清空、只剩占位头」都是这个形状。上面四档只判「文件在不在 / 是不是
   // 普通文件 / 读不读得出来」，0 轮的一条照样被标成 `← 链尾` 推荐给用户，照抄 resume 打开
@@ -2046,10 +2086,35 @@ export async function chainStatus(
   let chainTipBadLines: BadLinesScan | undefined;
   if (history.length) {
     const last = history.at(-1)!;
+    // 链记录只说明上次写的是哪份文件；原生可能已因 `thread/revert` 改指另一份 rollout。
+    // 只读核对一次原生权威（目前只有 Codex）：改读时披露，无法核对时保留记录路径。
+    let recordedTipRef = last.toRef;
+    let tipSuperseded: { recordedFilePath: string; resolvedFilePath: string; basis: string } | undefined;
+    try {
+      const tipAdapter = adapters.find((a) => a.id === last.toProvider);
+      const readRef = await tipAdapter?.resolveReadRef?.(recordedTipRef);
+      if (readRef) {
+        if (readRef.warning) warnings.push(readRef.warning);
+        pushAuthorityDegraded(warnings, readRef.degraded, readRef.ref.sessionId);
+        recordedTipRef = readRef.ref;
+        if (readRef.superseded) tipSuperseded = readRef.superseded;
+      }
+    } catch (error) {
+      warnings.push(
+        `${last.toProvider} 会话 ${escapeControlChars(last.toRef.sessionId)} 的原生当前 rollout 核对失败：${describeReadFailureOrSelf(error)}；本次按链记录路径核对`,
+      );
+    }
     // 链记录可能是在压缩副本还在时写下的：原生继续该会话后 `.zst` 被同名明文替换，
     // 记录却不会回写。只读命令按明文核对，下一次 switch 写链记录时再改指。
-    const expandedTipPath = await expandedCompressedSibling(last.toRef.filePath);
-    const tipRef = expandedTipPath ? { ...last.toRef, filePath: expandedTipPath } : last.toRef;
+    const expandedTipPath = await expandedCompressedSibling(recordedTipRef.filePath);
+    const tipRef = expandedTipPath ? { ...recordedTipRef, filePath: expandedTipPath } : recordedTipRef;
+    if (tipSuperseded) {
+      chainTipSuperseded = {
+        recordedFilePath: tipSuperseded.recordedFilePath,
+        resolvedFilePath: tipRef.filePath,
+        basis: tipSuperseded.basis,
+      };
+    }
     chainTip = {
       provider: last.toProvider,
       ref: tipRef,
@@ -2236,7 +2301,7 @@ export async function chainStatus(
       ...(emptyFile ? { emptyFile: true } : {}),
     });
   }
-  return { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipSessionMissing, chainTipTurns, ...(chainTipMoved ? { chainTipMoved } : {}), ...(chainTipBadLines ? { chainTipBadLines } : {}), unreadable, history, historyFailed, ...(lineage ? { lineage } : {}), chain, chains, warnings };
+  return { tips, chainTip, chainTipUnusable, chainTipEmpty, chainTipSessionMissing, chainTipTurns, ...(chainTipMoved ? { chainTipMoved } : {}), ...(chainTipSuperseded ? { chainTipSuperseded } : {}), ...(chainTipBadLines ? { chainTipBadLines } : {}), unreadable, history, historyFailed, ...(lineage ? { lineage } : {}), chain, chains, warnings };
 }
 
 /** 把链尾会话转换到 targetId，落 switch_events（store 可选）；opts.forceNew 强制新建目标会话（不追加既有配对） */
@@ -2592,6 +2657,22 @@ export async function handoff(
       // provider 会话时打开到非链尾会话（用户看到的就会是“没有历史”）。
       const boundTarget = pairedRef(history, targetId);
       let resumeRef = boundTarget ?? mtimeTip.ref;
+      // 链记录只说明上次写的是哪份文件；原生可能已因 `thread/revert` 改指另一份 rollout。
+      // 只读核对原生权威（目前只有 Codex）：resume 命令只带会话 id，周到的做法是按原生
+      // 当前 rollout 核对内容与可读性，并把改读事实写进 warnings。
+      try {
+        const readRef = await target.resolveReadRef?.(resumeRef);
+        if (readRef) {
+          if (readRef.warning) warnings.push(readRef.warning);
+          pushAuthorityDegraded(warnings, readRef.degraded, readRef.ref.sessionId);
+          resumeRef = readRef.ref;
+        }
+      } catch (error) {
+        warnings.push(
+          `${targetId} 会话 ${escapeControlChars(resumeRef.sessionId)} 的原生当前 rollout 核对失败：` +
+            `${describeReadFailureOrSelf(error)}；本次按链记录路径核对`,
+        );
+      }
       // 绑定记录里的压缩副本可能已被原生重新展开：按明文核对，避免把可用的 resume
       // 讲成「文件已不存在」。只读分支不写链记录，下一次 switch 写入时才会改指。
       const expandedResumePath = await expandedCompressedSibling(resumeRef.filePath);
@@ -2808,6 +2889,23 @@ export async function handoff(
 
   const source = resolve(sourceTip.provider);
   if (!source) throw new Error(`链尾 provider 未注册: ${escapeControlChars(sourceTip.provider)}`);
+
+  // 链记录只说明上次写的是哪份文件；原生可能已因 `thread/revert` 改指另一份 rollout。
+  // 读取前按适配器声明的原生权威核对一次：改读另一份时披露并让本次切换把链记录改指过去
+  //（`recordSwitch` 用的是 sourceTip.ref）；无法核对时保留记录路径并披露歧义。
+  try {
+    const readRef = await source.resolveReadRef?.(sourceTip.ref);
+    if (readRef) {
+      if (readRef.warning) warnings.push(readRef.warning);
+      pushAuthorityDegraded(warnings, readRef.degraded, readRef.ref.sessionId);
+      sourceTip = { ...sourceTip, ref: readRef.ref };
+    }
+  } catch (error) {
+    warnings.push(
+      `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）的原生当前 rollout 核对失败：` +
+        `${describeReadFailureOrSelf(error)}；本次按链记录路径读取`,
+    );
+  }
 
   // 链记录写于压缩副本还在时，原生继续该会话后 `.zst` 会被同名明文替换；记录不会自己回写。
   // 这里不跟着按明文读，switch 会拒绝一条实际可用的来源并把人引去「让原生展开」。

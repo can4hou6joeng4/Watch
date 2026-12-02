@@ -403,8 +403,22 @@ export async function resolveById(
         continue;
       }
       if (loc && filePath && state === 'present') {
+        // 映射只说明「上次见到的路径」，原生可能已因 `thread/revert` 改指另一份 rollout
+        //（第 675 轮）。读取前按适配器声明的原生权威核对一次；核对失败只披露，不阻断打开。
+        let mappedRef: SessionRef = { provider: a.id, sessionId, filePath: loc.filePath, cwd: loc.cwd };
         try {
-          store.rememberSessionLocation(a.id, loc, Date.now());
+          const readRef = await a.resolveReadRef?.(mappedRef);
+          if (readRef) {
+            if (readRef.warning) noteMapping(readRef.warning);
+            if (readRef.degraded) noteMapping(readRef.degraded);
+            mappedRef = readRef.ref;
+          }
+        } catch (error) {
+          // 权威核对是附加信息：抛错不能把「映射命中」变成「未找到」
+          noteMapping(`${a.id} 会话 ${escapeControlChars(sessionId)} 的原生当前 rollout 核对失败：${describeSessionReadFailureReason(error)}；本次按映射记录的路径打开`);
+        }
+        try {
+          store.rememberSessionLocation(a.id, mappedRef, Date.now());
         } catch (error) {
           // 不影响本次反查，但本地库从此一直记得「很久没见」：只要写不进去就一直命中映射、
           // 也不会有任何提示。库坏了要让人知道，别等用户自己感觉到「越用越慢」
@@ -415,7 +429,7 @@ export async function resolveById(
         return {
           adapter: a,
           found: {
-            ref: { provider: a.id, sessionId, filePath: loc.filePath, cwd: loc.cwd },
+            ref: mappedRef,
             updatedAt: loc.lastSeenAt,
           },
         };
@@ -435,6 +449,9 @@ export async function resolveById(
     try {
       const found = await a.findById(sessionId);
       if (found) {
+        // 反查成功但原生权威核对不了（Codex 状态库坏 + 同 thread 多份）时，适配器把
+        // 降级事实放在 warnings；不能因为找到了就丢掉，否则 prompt / 首次 open 静默读旧分片。
+        for (const warning of found.warnings ?? []) diagnostics?.push(warning);
         // 共享存储文件（OpenCode）：filePath 是整份库，记下来既证明不了会话存在，
         // 又会让 `recent` 把库的 mtime 当会话时间——不写映射，下次仍按 id 查原生存储。
         if (store && !a.sharedSessionFile) {
