@@ -5,7 +5,7 @@ import { clipCodePoints } from '../../core/display.js';
 import { isoFromEpochMs } from '../../core/time.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 import { detectOpencodeLayout, opencodeDbPath, opencodeDbSqliteError, probeOpencodeDbFile } from './paths.js';
-import { describeOpencodeRevert, readOpencodeRevert } from './revert.js';
+import { describeOpencodeRevert, readOpencodeRevert, type OpencodeRevert } from './revert.js';
 
 type MessageRow = {
   id: string;
@@ -1522,6 +1522,22 @@ function readV2Parts(db: DatabaseSync, sessionId: string, unknown: Map<string, n
   return byMessage;
 }
 
+/**
+ * 回退披露只走事件：不改正文、不加轮次，diffTurns 的增量键不变（r63 / r677 同一条约束）。
+ * 载体与 1.x / 2.x 其他上下文披露一致：最后一条 user 或带正文的 turn；无载体时不凭空造轮。
+ */
+function appendRevertDisclosure(
+  turns: UnifiedTurn[],
+  revert: OpencodeRevert,
+  layout: 'v1' | 'v2',
+): void {
+  const carrier = [...turns].reverse().find((turn) => turn.role === 'user' || turn.text.trim());
+  if (!carrier) return;
+  const text = `${WATCH_CONTEXT_DISCLOSURE_PREFIX}${describeOpencodeRevert(revert, layout)}]`;
+  carrier.events = [...(carrier.events ?? []),
+    { kind: 'text', summary: text, detail: text, timestamp: carrier.timestamp, provider: 'opencode' }];
+}
+
 function parseOpencodeV2Turns(db: DatabaseSync, sessionId: string): UnifiedTurn[] {
   const rows = db
     .prepare(
@@ -1691,7 +1707,28 @@ export async function parseOpencodeSession(ref: SessionRef): Promise<UnifiedTurn
   }
 
   try {
-    if (v2) return parseOpencodeV2Turns(db, ref.sessionId);
+    if (v2) {
+      // 2.x 与 1.x 同一快照要求（r677）：session_message / session_part 与 session_v2.revert
+      // 必须来自同一读事务。staged 回退期间另一种顺序是：先读到待删行、原生 commit 再删行并
+      // 清空标记——那样会交出「已回退的正文」却没有任何披露。
+      db.exec('BEGIN');
+      let sealed = false;
+      try {
+        const turns = parseOpencodeV2Turns(db, ref.sessionId);
+        if (turns.length > 0) {
+          const revert = readOpencodeRevert(db, ref.sessionId, 'v2');
+          if (revert) appendRevertDisclosure(turns, revert, 'v2');
+        }
+        sealed = true;
+        return turns;
+      } finally {
+        try {
+          db.exec(sealed ? 'COMMIT' : 'ROLLBACK');
+        } catch {
+          // 连接随后会关闭；这里不掩盖解析本身的结果或错误
+        }
+      }
+    }
     // 正文与回退状态必须来自同一个读取快照：先读 message / part、再读 session.revert 之间，
     // 原生 cleanup 可能删掉回退点之后的消息并清掉 revert——那样会返回已回退的正文，却没有任何
     // 「日志含已回退内容」的披露。显式 BEGIN 让这条只读连接从第一次 SELECT 起持有同一快照
@@ -1729,14 +1766,7 @@ export async function parseOpencodeSession(ref: SessionRef): Promise<UnifiedTurn
       // 回退标记登记后、原生 cleanup 之前，库里仍保留已回退的消息。只披露，不猜当前投影；
       // 事件不改正文，避免只新增回退状态时 diffTurns 重放旧轮。空工具助手轮不能承载文本。
       const revert = readOpencodeRevert(db, ref.sessionId);
-      if (revert) {
-        const carrier = [...turns].reverse().find((turn) => turn.role === 'user' || turn.text.trim());
-        if (carrier) {
-          const text = `${WATCH_CONTEXT_DISCLOSURE_PREFIX}${describeOpencodeRevert(revert)}]`;
-          carrier.events = [...(carrier.events ?? []),
-            { kind: 'text', summary: text, detail: text, timestamp: carrier.timestamp, provider: 'opencode' }];
-        }
-      }
+      if (revert) appendRevertDisclosure(turns, revert, 'v1');
       // ignored 文本是「来源自己没送进模型上下文」的数据：不并入对话，但也不能无声消失。
       // 与 pi / kimi / claude 的上下文披露同一载体（WATCH_CONTEXT_DISCLOSURE_PREFIX 事件），
       // 进 prompt 头部「上下文完整性」、handoff warnings 与 open warnings。
