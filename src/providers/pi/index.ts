@@ -20,7 +20,9 @@ import {
 import type { TextHeadDetail } from '../../core/read-text.js';
 import { parseJsonObject } from '../../core/jsonl.js';
 import type { SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
-import { parsePiSession } from './parse.js';
+import { parsePiSession, piZeroTurnProblem } from './parse.js';
+import { addPiTreeLine, createPiTreeScan, offPathTotal, planPiTree } from './tree.js';
+import { iterateFileLines } from '../../core/read-text.js';
 import { encodePiProjectDir, importTurnsToPi, piSessionsLayout, piSessionsRoot } from './build.js';
 
 const execFileAsync = promisify(execFile);
@@ -308,6 +310,41 @@ async function piSessionUsage(ref: SessionRef): Promise<TokenUsage | null> {
   return saw ? { inputTokens, outputTokens } : null;
 }
 
+/**
+ * 第 676 轮：`parse()` 只投影当前叶路径，被 `/tree` 回退掉的旁支不在 `turns` 里。
+ * 用量合计与零增量整份重写都按 `turns` 走，等于把旁支当不存在——这里显式报出它们的规模。
+ * 读取失败不返回 null（那会被当成「没有旁支」），而是给出「无法核对」的说明。
+ */
+async function piRecordsOutsideView(
+  ref: SessionRef,
+): Promise<{ count: number; summary: string } | null> {
+  const scan = createPiTreeScan();
+  try {
+    for await (const line of iterateFileLines(ref.filePath)) addPiTreeLine(scan, line);
+  } catch (error) {
+    return {
+      count: 0,
+      summary: `无法核对 Pi 会话文件里当前分支之外的记录（${describeSessionReadFailure(ref.filePath, error)}），合计与重写可能只覆盖当前分支`,
+    };
+  }
+  const plan = planPiTree(scan);
+  if (plan.kind !== 'tree') return null;
+  const total = offPathTotal(plan.offPath);
+  if (total === 0) return null;
+  const detail = [
+    plan.offPath.messages ? `消息 ${plan.offPath.messages} 条` : '',
+    plan.offPath.summaries ? `摘要 ${plan.offPath.summaries} 条` : '',
+    plan.offPath.context ? `上下文 ${plan.offPath.context} 条` : '',
+    plan.offPath.other ? `其它 ${plan.offPath.other} 条` : '',
+  ]
+    .filter(Boolean)
+    .join('、');
+  return {
+    count: total,
+    summary: `Pi 当前分支之外还有 ${total} 条记录（${detail}），用量合计与整份重写都不会覆盖它们`,
+  };
+}
+
 export const piAdapter: ProviderAdapter = {
   id: 'pi',
   displayName: 'Pi',
@@ -334,6 +371,10 @@ export const piAdapter: ProviderAdapter = {
   findLatestSession: findLatestPiSession,
   listSessions: (cwd) => listPiSessions(cwd),
   sessionUsage: piSessionUsage,
+  // 第 676 轮：叶路径投影后，0 轮可能只是「内容都在旁支上」——不能当合法空会话。
+  zeroTurnProblem: piZeroTurnProblem,
+  // 用量合计与零增量整份重写按 parse 的视图走；旁支记录必须显式披露，不能当不存在。
+  nativeRecordsOutsideView: piRecordsOutsideView,
 
   /** nezha 式启动：预写一条占位 user 消息，让 `pi --session <id>` 进 PTY 后能直接交互 */
   async createEmptySession(cwd: string): Promise<SessionRef> {

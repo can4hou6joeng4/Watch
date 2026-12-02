@@ -172,6 +172,44 @@ export async function probeSharedContainerSession(
   }
 }
 
+/**
+ * 「解析出 0 轮，但不是合法空会话」的反证（适配器 `zeroTurnProblem` 钩子）。
+ * 调用方（usage / switch / open 的 0 轮分支）用它替换「可能已被清空」这类猜测：
+ * Pi 的内容可能都在旁支上，Codex 可能只剩压缩记录，OpenCode 的会话可能已被删除。
+ * 钩子抛错时返回「无法确认」而不是吞掉——0 轮归因不能从「无法判定」塌缩成「合法空会话」。
+ */
+export async function probeZeroTurnProblem(
+  adapter: ProviderAdapter | undefined,
+  ref: SessionRef,
+): Promise<string | null> {
+  if (!adapter?.zeroTurnProblem) return null;
+  try {
+    return (await adapter.zeroTurnProblem(ref)) ?? null;
+  } catch (error) {
+    return `无法确认它是不是合法空会话：${describeReadFailureOrSelf(error)}`;
+  }
+}
+
+/**
+ * 第 676 轮：`parse()` 的视图没有覆盖到的原生记录（Pi 的 /tree 旁支）。
+ * 读取失败也返回一条「无法核对」的说明——把它当 null 会让用量合计与整份重写
+ * 继续按「没有旁支」处理，而这正是要避免的静默丢失。
+ */
+export async function probeNativeRecordsOutsideView(
+  adapter: ProviderAdapter | undefined,
+  ref: SessionRef,
+): Promise<{ count: number; summary: string } | null> {
+  if (!adapter?.nativeRecordsOutsideView) return null;
+  try {
+    return (await adapter.nativeRecordsOutsideView(ref)) ?? null;
+  } catch (error) {
+    return {
+      count: 0,
+      summary: `无法核对原生文件里当前视图之外的记录（${describeReadFailureOrSelf(error)}），合计与重写可能只覆盖当前视图`,
+    };
+  }
+}
+
 /** `resolveMovedSessionRef()` 的结果：链记录里的路径不见了时，按 id 反查它现在在哪。 */
 export type MovedSessionRef =
   | { state: 'moved'; ref: SessionRef }
@@ -1136,6 +1174,7 @@ export async function createChainSession(
     // 起都已在说这件事。解析失败（读不出内容）走下面的 tipUnfinished，不猜轮数。
     let tipEmpty = false;
     let tipEmptyScan: BadLinesScan | null = null;
+    let tipZeroTurnProblem: string | null = null;
     if (tipAdapter) {
       try {
         const tipTurns = await tipAdapter.parse(tipRef);
@@ -1144,6 +1183,11 @@ export async function createChainSession(
           // 与 status / chain list / doctor 同档：parse 跳过坏行，0 轮也可能是文件截断；
           // parse 后文件消失也必须报「扫描未完成」，不能当合法空会话。
           tipEmptyScan = await scanUnparsableJsonLines(tipRef.filePath, { allowMissing: false });
+          // 0 轮不等于合法空会话：Pi 的内容可能都在旁支上（第 676 轮的叶路径投影），
+          // Codex 可能只剩压缩记录，OpenCode 的会话可能已被删除。反证优先于「可能已被清空」。
+          if (tipEmptyScan.count === 0 && !tipEmptyScan.error) {
+            tipZeroTurnProblem = await probeZeroTurnProblem(tipAdapter, tipRef);
+          }
         }
         tipUnfinished = describeResumeTargetUnfinished(
           tipTurns,
@@ -1179,14 +1223,17 @@ export async function createChainSession(
               const scan = tipEmptyScan ?? { count: 0 };
               const reason = describeZeroTurnReason(
                 scan,
-                '可能是刚建出来的空会话，也可能内容已被清空',
-                // 扫描没扫完时不能断言打开的是空会话；失败原因本身已给出下一步。
-                // 有坏行时同理：文件被截断仍可能解析出 0 轮，只保留恢复建议
-                zeroTurnResumeClaim(scan, '直接 resume 打开的是空会话。') +
+                // 反证（Pi 内容在旁支 / Codex 只剩压缩记录 / OpenCode 会话已删除）优先于猜测；
+                // 有反证时不能再声称「直接 resume 打开的是空会话」。
+                tipZeroTurnProblem ?? '可能是刚建出来的空会话，也可能内容已被清空',
+                (tipZeroTurnProblem ? '' : zeroTurnResumeClaim(scan, '直接 resume 打开的是空会话。')) +
                   (scan.error
                     ? ''
-                    : `如果它本该有内容，先在 ${display} 里打开它确认，或从备份恢复该文件` +
-                      `（Watch 不会替你重建历史）；要开新对话请先切到另一侧`),
+                    : tipZeroTurnProblem
+                      ? `如果它本该有内容，先在 ${display} 里按上面的提示核对，或从备份恢复该文件` +
+                        `（Watch 不会替你重建历史）；要开新对话请先切到另一侧`
+                      : `如果它本该有内容，先在 ${display} 里打开它确认，或从备份恢复该文件` +
+                        `（Watch 不会替你重建历史）；要开新对话请先切到另一侧`),
               );
               return `但这条会话解析出 0 轮（没有可继续的对话）：${reason}`;
             })()
@@ -1445,6 +1492,12 @@ export async function chainUsage(
       totalExcluded += 1;
       continue;
     }
+    // 视图投影（目前是 Pi 的叶路径）让合计只覆盖当前分支：旁支记录里的用量没有计入，
+    // 而 Pi 自己的 /stats 会把全部条目算进去。不说明就会把「旁支有真实用量」讲成「无 usage 数据」。
+    const outsideView = await probeNativeRecordsOutsideView(adapter, ref);
+    if (outsideView) {
+      warnings.push(`${adapter.id} 会话 ${escapeControlChars(ref.sessionId)}：${outsideView.summary}`);
+    }
     // null 在适配器里同时表示「这家原生没有 usage 字段」与「文件读不出」（各家的读失败被吞成 null）：
     // 再 stat 一次分开，否则 `usage` 的合计会把「链尾文件已经没了」讲成「这些会话没有用量数据」
     // 用量数据源里有坏行时，`sessionUsage` 一律 `continue` 跳过：合计静默偏少，而这份报告
@@ -1526,11 +1579,7 @@ export async function chainUsage(
       if (parsedZero) contentBad = await usageContentBadLinesDetail(adapter, ref, `${adapter.id} 会话 ${escapeControlChars(ref.sessionId)}`, { zeroTurn: true });
       let zeroTurnProblem: string | undefined;
       if (parsedZero && !badUsage && !contentBad) {
-        try {
-          zeroTurnProblem = (await adapter.zeroTurnProblem?.(ref)) ?? undefined;
-        } catch (error) {
-          zeroTurnProblem = `无法确认它是不是合法空会话：${describeReadFailureOrSelf(error)}`;
-        }
+        zeroTurnProblem = (await probeZeroTurnProblem(adapter, ref)) ?? undefined;
       }
       const emptySession = parsedZero && !badUsage && !contentBad && !zeroTurnProblem;
       if (emptySession) {
@@ -3086,7 +3135,11 @@ export async function handoff(
         // 按实际写入的内容计数，也覆盖零增量但整份重写目标的分支。
         const textLoss = describeTextEventLoss(turnsToWrite, target);
         const failureLoss = describeToolFailureLoss(turnsToWrite, target);
-        const written = await target.importTurns(turnsToWrite, cwd, into, opts);
+        // 适配器在写入过程中发现的降级事实（如 Pi 目标有旁支、追加落点按文件尾确定）也进 warnings
+        const written = await target.importTurns(turnsToWrite, cwd, into, {
+          ...opts,
+          onWarning: (message) => warnings.push(message),
+        });
         if (textLoss) warnings.push(textLoss);
         if (failureLoss) warnings.push(failureLoss);
         lossCounts.textEvents = countTextEventLoss(turnsToWrite, target);
@@ -3132,6 +3185,12 @@ export async function handoff(
     // 共享容器（OpenCode）的文件可读不等于会话还在：`parse` 对「库里没有这条会话」与
     // 「空会话」都返回 0 轮。0 轮归因先取反证，与 status / chain list / doctor / usage 同一处反查。
     const sharedSourceProbe = turns.length === 0 ? await probeSharedContainerSession(source, sourceTip.ref) : null;
+    // 0 轮的反证：Pi 的内容可能都在旁支上（第 676 轮），Codex 可能只剩压缩记录。
+    // 必须在「0 字节 / 共享容器已删除」之后、通用「可能已被清空」之前使用。
+    const sourceZeroTurnProblem =
+      turns.length === 0 && !emptiedSourceFile && sharedSourceProbe?.state !== 'missing'
+        ? await probeZeroTurnProblem(source, sourceTip.ref)
+        : null;
     // 来源会话本身是空的（`watch new` 建出来的 0 轮会话最典型），目标侧也没有可沿用的会话：
     // 没有任何内容可交接。以前这里照样往下走，把 `toProvider` 记成目标、`toRef` 记成**来源**
     // 那个会话，于是同一份结果里 `resumeCommand` 是 `claude --resume <codex 的 id>`（照抄必然失败），
@@ -3168,19 +3227,20 @@ export async function handoff(
       const zeroTurnFacts =
         sourceBadScan.count > 0
           ? `该文件里有 ${sourceBadScan.count} 行无法解析（截断或损坏），内容可能是被截断而不只是「本来就没有」`
-          : sourceBadScanFailure
-            ? `该文件的坏行无法统计，内容是否被截断无法确认`
-            : null;
+          : [sourceBadScanFailure, sourceZeroTurnProblem].filter(Boolean).join('；') || null;
       const lead = emptiedSourceFile
         ? `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）的${emptiedSourceFile}；` +
           `没有任何可交接的内容（0 轮），${tipAfter}。` +
           `如果这条会话本该有内容，先从备份恢复该文件（Watch 不会替你重建历史）再重试；`
         : `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）没有任何可交接的内容（0 轮）：` +
           `${zeroTurnFacts ? `${zeroTurnFacts}。` : ''}${tipAfter}。` +
-          // 有坏行 / 扫描未完成时不能再追加「可能已被清空」：同一句里刚说过更可能是截断
+          // 有坏行 / 扫描未完成时不能再追加「可能已被清空」：同一句里刚说过更可能是截断；
+          // 适配器已给出反证时它自带下一步，不再补「可能已被清空」这类猜测。
           (sourceBadScan.count > 0 || sourceBadScan.error
             ? `如果这条会话本该有内容，先在 ${source.displayName} 里打开它确认文件完整性，或从备份恢复该文件（Watch 不会替你重建历史）。`
-            : `如果这条会话本该有内容，先在 ${source.displayName} 里打开它确认（可能已被清空），或从备份恢复该文件（Watch 不会替你重建历史）。`);
+            : sourceZeroTurnProblem
+              ? ''
+              : `如果这条会话本该有内容，先在 ${source.displayName} 里打开它确认（可能已被清空），或从备份恢复该文件（Watch 不会替你重建历史）。`);
       throw new HandoffEmptySourceError(
         lead +
           zeroTurnNextStep({ target, targetId, store, history, historyFailed }),
@@ -3254,7 +3314,7 @@ export async function handoff(
         const subject = `来源会话 ${escapeControlChars(sourceTip.ref.sessionId)}（${source.displayName}）`;
         const reason = sourceBadScan.count > 0
           ? `文件里有 ${sourceBadScan.count} 行无法解析（截断或损坏），这些内容已被跳过——更可能是文件被截断或损坏，不能当成「刚建出来的空会话」`
-          : sourceBadScanFailure ?? '可能已被清空';
+          : sourceBadScanFailure ?? sourceZeroTurnProblem ?? '可能已被清空';
         zeroTurnDisclosure = {
           head:
             sharedSourceProbe?.state === 'missing'
@@ -3333,13 +3393,24 @@ export async function handoff(
                 `本次没有新内容需要写入，已跳过整份重写；resume 仍指向该会话，要让它重新展开为 .jsonl 需先在原生里继续一次`,
             );
           } else {
-            // 重写载荷不能是来源轮次：零增量只说明「来源是目标的子序列」，目标可能承接之后
-            // 又在原生 CLI 里继续聊过（目标独有的轮次根本不参与 diffTurns 比较）。用来源整份
-            // 覆盖会把它们静默删掉，而结果只有 `turnCount: 0`。mergeTurns 保留目标独有轮次、
-            // 并在来源过程事件更全时取来源那份——与非零增量的 replace 分支是同一份载荷。
-            await guardedWrite(dedupeCallEvents(mergeTurns(turns, destTurns)), { replace: true });
-            rewroteTarget = true;
-            addFinding(findings, 'handoff.rewrite_only', 'synthesized', 1);
+            // 解析视图只覆盖当前分支的适配器（Pi 的 /tree 旁支不在 `turns` 里）：零增量重写会用
+            // 这组轮次整份替换文件，把视图外的记录删掉（只剩单代 `.bak`）。零增量本来就说明
+            // 没有要写的内容，直接跳过重写、保留原文件。
+            const outsideView = await probeNativeRecordsOutsideView(target, into);
+            if (outsideView) {
+              warnings.push(
+                `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）：${outsideView.summary}；` +
+                  '本次没有新内容需要写入，已跳过整份重写，原生文件保持原样；resume 仍指向该会话',
+              );
+            } else {
+              // 重写载荷不能是来源轮次：零增量只说明「来源是目标的子序列」，目标可能承接之后
+              // 又在原生 CLI 里继续聊过（目标独有的轮次根本不参与 diffTurns 比较）。用来源整份
+              // 覆盖会把它们静默删掉，而结果只有 `turnCount: 0`。mergeTurns 保留目标独有轮次、
+              // 并在来源过程事件更全时取来源那份——与非零增量的 replace 分支是同一份载荷。
+              await guardedWrite(dedupeCallEvents(mergeTurns(turns, destTurns)), { replace: true });
+              rewroteTarget = true;
+              addFinding(findings, 'handoff.rewrite_only', 'synthesized', 1);
+            }
           }
         }
       } catch (error) {

@@ -14,6 +14,7 @@ import { readTextOrEmpty } from '../../core/read-text.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, piBashTimeoutFromClaude, toolInputAsRecord, userTurnTextForWrite } from '../../core/rich.js';
 import { expectAttachmentPlaceholders, verifyWrittenTurns } from '../../core/verify.js';
 import { parsePiSession } from './parse.js';
+import { addPiTreeRecord, createPiTreeScan, offPathTotal, planPiTree, type PiTreeScan } from './tree.js';
 import type { ImportTurnsOpts } from '../adapter.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 
@@ -263,38 +264,52 @@ export async function importTurnsToPi(
   // SyntaxError 让整次追加失败，合法行也被压缩格式。
   const pieces: string[] = [];
   let hasSessionHeader = false;
+  // 披露在写入成功后才发出：写入失败时「本次追加接在 X 下」「分支记录会消失」都没有发生，
+  // 不能随 ok:false 一起返回（open --to / --from 会保留失败时的 warnings）。
+  let appendScan: PiTreeScan | null = null;
+  let replaceScan: PiTreeScan | null = null;
 
   if (into && !opts?.replace) {
     const existing = await readTextOrEmpty(into.filePath);
+    const scan = createPiTreeScan();
     for (const line of existing.split('\n')) {
       if (!line.trim()) continue;
       pieces.push(line);
       const rec = parseJsonObject(line);
       if (!rec) continue;
+      addPiTreeRecord(scan, rec);
       if (rec.type === 'session') hasSessionHeader = true;
-      // 只认真正解析得出的对象 id：坏行不遮住它之前最后一条合法消息
-      if (typeof rec.id === 'string') parentId = rec.id;
+      // 与上游 `_buildIndex()` 一致：叶是最后一条**非 session** 记录，header 不进树。
+      // 只认真正解析得出的对象 id：坏行不遮住它之前最后一条合法消息。
+      else if (typeof rec.id === 'string') parentId = rec.id;
     }
     sessionId = into.sessionId;
     filePath = into.filePath;
+    appendScan = scan;
   } else if (into && opts?.replace) {
     const existing = await readTextOrEmpty(into.filePath);
+    const scan = createPiTreeScan();
+    for (const line of existing.split('\n')) {
+      const rec = parseJsonObject(line);
+      if (rec) addPiTreeRecord(scan, rec);
+    }
     // 不能用 `includes('"type":"session"')`：普通消息的文本 / 嵌套对象里出现同一子串会被误认成头
     const headerLine = existing.split('\n').find((l) => parseJsonObject(l)?.type === 'session');
     if (headerLine) {
-      const h = parseJsonObject(headerLine)!;
       pieces.push(headerLine);
       hasSessionHeader = true;
-      if (typeof h.id === 'string') parentId = h.id;
+      // header 不进 byId；重写后的首条记录从空叶起步（parentId = null）。
     }
     filePath = into.filePath;
     sessionId = into.sessionId;
+    replaceScan = scan;
   }
 
   if (!hasSessionHeader) {
     const ts = new Date().toISOString();
     pieces.push(JSON.stringify({ type: 'session', version: 3, id: sessionId, timestamp: ts, cwd }));
-    parentId = sessionId;
+    // 上游 `_appendEntry` 的 parentId 取 leafId，空会话的叶是 null；header 不是树节点。
+    parentId = null;
   }
 
   for (const turn of turns) {
@@ -359,6 +374,9 @@ export async function importTurnsToPi(
         expectToolCall: expectPiToolCall,
       }),
   });
+  // 写入已成功（rename 完成）后才披露落点与影响：失败时这些事实没有发生。
+  if (appendScan) warnPiBranchAppend(opts, sessionId, appendScan);
+  if (replaceScan) warnPiBranchReplace(opts, sessionId, replaceScan, filePath);
   return { provider: 'pi', sessionId, filePath, cwd };
 }
 
@@ -421,6 +439,63 @@ function pushMessage(
     }),
   );
   return id;
+}
+
+/**
+ * 追加落点披露（第 676 轮）：Watch 接在文件最后一条非 session 记录下——这正是 Pi 冷加载
+ * 恢复的叶（上游 `_buildIndex()`），所以不拒绝、不改写；但 Pi 运行中时叶只存在内存里，
+ * `/tree` 后没发消息不会落盘，外部无从探测。这个竞态与目标是否已有旁支**无关**：
+ * 线性文件 + Pi 开着时，Pi 的下一条会接在它内存里的旧叶上，Watch 刚追加的轮次同样成为侧分支。
+ * 所以每次向既有文件追加都发这句，旁支计数只在确实存在时补在前面。
+ */
+function warnPiBranchAppend(opts: ImportTurnsOpts | undefined, sessionId: string, scan: PiTreeScan): void {
+  // 文件不存在 / 完全是空文件（ENOENT → ''）：没有会被 Pi 打开的会话，不冒这句。
+  if (!scan.sawHeader && scan.records.length === 0) return;
+  const plan = planPiTree(scan);
+  const facts: string[] = [];
+  if (plan.kind === 'tree') {
+    const total = offPathTotal(plan.offPath);
+    if (total > 0) facts.push(`日志里有 ${total} 条记录不在文件最后一条所在的路径上`);
+  } else if (!plan.legacy) {
+    // v2+ 但树结构不完整：若文件末尾是一条没有 id 的记录，Pi 冷加载原本以它为叶；
+    // 追加接在最后一条带 id 的记录下之后，叶变成新记录，原尾部记录会退出默认视图。
+    const tail = scan.records.at(-1);
+    if (tail && tail.id === null) facts.push('日志声明了树结构但不完整，最后一条记录没有 id');
+  }
+  const leaf = plan.kind === 'tree' ? plan.leafId : lastRecordId(scan);
+  const prefix = facts.length ? `${facts.join('；')}；` : '';
+  opts?.onWarning?.(
+    `目标 Pi 会话 ${escapeControlChars(sessionId)}：${prefix}本次追加接在 ${escapeControlChars(leaf ?? '（空叶）')} 下（Pi 重新打开时的默认分支）；` +
+      '若 Pi 正开着这条会话，运行中的 Pi 下一条会接在它内存里的分支上，Watch 追加的轮次可能成为侧分支',
+  );
+}
+
+/** replace 会只保留 session 头再整份重写；目标文件里的旁支记录将不再存在，必须说明。 */
+function warnPiBranchReplace(
+  opts: ImportTurnsOpts | undefined,
+  sessionId: string,
+  scan: PiTreeScan,
+  filePath: string,
+): void {
+  const plan = planPiTree(scan);
+  if (plan.kind !== 'tree') return;
+  const total = offPathTotal(plan.offPath);
+  if (total === 0) return;
+  opts?.onWarning?.(
+    `目标 Pi 会话 ${escapeControlChars(sessionId)} 有分支：日志里有 ${total} 条记录不在文件最后一条所在的路径上；` +
+      '本次整份重写只保留 session 头与新内容，这些分支记录已从原生文件里消失；' +
+      `Watch 在写入前把原文件备份到了 ${escapeControlChars(filePath)}.bak（单代，下次写入会覆盖），需要保留时请先从那里取回；` +
+      '若 Pi 正开着这条会话，重写后它的下一条记录会接在已不存在的旧记录上，请重新打开 Pi',
+  );
+}
+
+/** 追加分支实际使用的父记录：最后一条带字符串 id 的非 session 记录。 */
+function lastRecordId(scan: PiTreeScan): string | null {
+  for (let i = scan.records.length - 1; i >= 0; i -= 1) {
+    const id = scan.records[i]!.id;
+    if (id !== null) return id;
+  }
+  return null;
 }
 
 function isoFileStamp(): string {

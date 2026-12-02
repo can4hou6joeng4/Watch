@@ -18,12 +18,20 @@ import {
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 import { isoFromEpochMs } from '../../core/time.js';
 import { createPiFailureCounts, piFailureDisclosure, readPiStopReason, type PiFailureCounts } from './failure.js';
+import {
+  addPiTreeLine,
+  createPiTreeScan,
+  offPathTotal,
+  planPiTree,
+  type PiTreePlan,
+} from './tree.js';
 
 /**
- * Pi v1.5.2 会话 JSONL 的顶层类型（上游 `packages/coding-agent/src/core/session-manager.ts`
- * 的 `FileEntry` / `SessionEntry` 联合）。前七种是纯元数据：不进模型上下文，Watch 也不解析；
- * 后五种才可能有内容语义，已有各自的分支。上游读取器并不校验 `type`，联合之外的记录仍可能为
- * 未来格式或第三方写入器产生，所以不能只因为「不认识」就无声跳过。
+ * Pi 1.7.0（会话格式 version 3）会话 JSONL 的顶层类型（上游
+ * `packages/coding-agent/src/core/session-manager.ts` 的 `FileEntry` / `SessionEntry` 联合）。
+ * 前七种是纯元数据：不进模型上下文，Watch 也不解析；后五种才可能有内容语义，已有各自的分支。
+ * 上游读取器并不校验 `type`，联合之外的记录仍可能为未来格式或第三方写入器产生，
+ * 所以不能只因为「不认识」就无声跳过。
  */
 const KNOWN_PI_TOP_LEVEL_TYPES = new Set([
   'session',
@@ -86,8 +94,18 @@ export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
   // Pi; count it here instead of dropping it silently.
   const unparsedMessages = new Map<string, number>();
 
+  // 第 676 轮：Pi 是单文件 append-only 树，叶不持久化（上游 `_buildIndex()` 把叶定为
+  // 文件最后一条非 session 记录）。先做一遍只留 id / parentId 的轻量扫描算出当前叶路径
+  // （`planPiTree`），主循环只解析路径上的记录。两遍都流式读取：不把整份日志读进内存，
+  // 也不保留正文副本；路径外记录在 pass 1 已按类别计数，结尾统一披露。
+  const scan = createPiTreeScan();
+  for await (const line of iterateFileLines(ref.filePath)) addPiTreeLine(scan, line);
+  const tree = planPiTree(scan);
   // 逐行流式读取：本机会话最大 62 MB，整份 `readFile` 在超过 V8 字符串上限（约 512 MB）时
-  // 会抛 `Invalid string length`，把完好的大会话讲成「读不出来」
+  // 会抛 `Invalid string length`，把完好的大会话讲成「读不出来」。
+  // pass 2 按「非 session 对象记录」的下标与 pass 1 对齐（`pathIndices`），并统计条数：
+  // 两遍之间文件若被 Pi 追加 / 改写，差值要披露，不能静默只解析其中一份快照。
+  let pass2Records = 0;
   for await (const line of iterateFileLines(ref.filePath)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -103,6 +121,14 @@ export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
     if (!r) continue;
     const rawTypeValue = r.type;
     const rawType = typeof rawTypeValue === 'string' ? rawTypeValue : '';
+    if (rawType !== 'session') pass2Records += 1;
+    // 树投影：pass 1 已按上游判据算好当前叶路径；被 /tree 回退掉的旁支与第二棵根之前的
+    // 记录不参与任何解析或计数（它们不是 Pi 当前发给模型的上下文），统一在结尾披露。
+    // header（type: session）不是树节点，照旧忽略。用下标而不是 id 判定：重复 id 时
+    // 只有上游 byId 命中的那一条在路径上。
+    if (tree.kind === 'tree' && rawType !== 'session') {
+      if (!tree.pathIndices.has(pass2Records - 1)) continue;
+    }
     if (!KNOWN_PI_TOP_LEVEL_TYPES.has(rawType)) {
       // 缺 type 与 type 不是字符串是两种不同形状，分开点名，避免把人引向错误的核对方向。
       const label =
@@ -115,8 +141,10 @@ export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
 
     // pi 把压缩 / 分支摘要写成独立条目（`sessionEntryToContextMessages()` 会把它们注入上下文），
     // 以前只认 `type: 'message'`，整段摘要连同「上下文被压缩过」这件事一起消失。还原成一轮
-    // 带来源前缀的用户消息：前缀既防目标助手把机器总结当成用户指令，也是 `--since-compact`
-    // 认边界的痕迹。摘要为空时仍留下声明，不把这次压缩吞掉。
+    // 带来源前缀的用户消息：前缀既防目标助手把机器总结当成用户指令，也标明来源。只有
+    // `PI_COMPACTION_SUMMARY_PREFIX` 是 `--since-compact` 的边界痕迹（与 Pi 的
+    // `buildContextEntries` 只认 compaction 一致）；branch_summary 总结的是另一条分支，
+    // 不能当裁剪边界。摘要为空时仍留下声明，不把这次压缩吞掉。
     if (r.type === 'compaction' || r.type === 'branch_summary') {
       const summary = typeof r.summary === 'string' ? r.summary.trim() : '';
       const prefix = r.type === 'compaction' ? PI_COMPACTION_SUMMARY_PREFIX : PI_BRANCH_SUMMARY_PREFIX;
@@ -130,9 +158,10 @@ export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
       continue;
     }
 
-    // `context_edit` / `custom_message` 会改变 Pi 当前发给模型的上下文，但 Watch 没有做
-    // 分支选择与压缩窗口投影，不能安全地应用它们（见 rich.ts 的 `WATCH_CONTEXT_DISCLOSURE_PREFIX`）。
-    // 这里只按整个日志计数，循环结束后把一条披露事件挂到最后一条已解析轮次上。
+    // `context_edit` / `custom_message` 会改变 Pi 当前发给模型的上下文，但 Watch 没有应用
+    // 压缩窗口与 context_edit 的投影，不能安全地照搬（见 rich.ts 的
+    // `WATCH_CONTEXT_DISCLOSURE_PREFIX`）。这里只按当前分支计数，循环结束后把一条披露
+    // 事件挂到最后一条已解析轮次上。
     if (r.type === 'context_edit') {
       const replacement = r.replacement;
       if (replacement === null) contextEntries.removed += 1;
@@ -334,7 +363,108 @@ export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
       provider: 'pi',
     });
   }
+  // 两遍之间文件增长 / 缩短：树投影按 pass 1 的叶路径过滤，pass 2 才出现的记录会被跳过，
+  // 必须把「本次只解析到某一刻」说出来（线性模式增长时 pass 2 会照常解析，不算丢失）。
+  const drift = pass2Records - scan.records.length;
+  const driftNote =
+    drift > 0
+      ? tree.kind === 'tree'
+        ? `读取期间文件又多了 ${drift} 条记录（Pi 可能正在写入），本次没有并入`
+        : ''
+      : drift < 0
+        ? `读取期间文件少了 ${-drift} 条记录（可能被改写或截断），本次解析可能不完整`
+        : '';
+  const treeText = describePiTreePlan(tree);
+  const treeNote = [treeText, driftNote].filter(Boolean).join('；');
+  if (treeNote && stripped.length > 0) {
+    const last = stripped.at(-1)!;
+    const text = `${WATCH_CONTEXT_DISCLOSURE_PREFIX}${treeNote}]`;
+    pushEvent(last, {
+      kind: 'text',
+      summary: clipCodePoints(text, 120).text,
+      detail: text,
+      timestamp: last.timestamp,
+      provider: 'pi',
+    });
+  }
   return stripped;
+}
+
+/**
+ * 分支投影的披露文案。只说能从文件证明的事实（叶 = 文件最后一条、路径外记录计数），
+ * 不猜「用户现在还在不在那条分支上」——Pi 的叶是内存态，不落盘，文件里没有权威指针。
+ * 不改任何轮次正文，避免旧轮次的 turnKey 漂移。
+ */
+function describePiTreePlan(plan: PiTreePlan): string {
+  if (plan.kind === 'linear') {
+    if (plan.legacy) return '';
+    return (
+      `${plan.reason}：Watch 无法确认 Pi 重新打开时的当前分支，按文件顺序线性解析，` +
+      '可能把已回退或已切换掉的分支内容也并入交接；需要以 Pi 当前分支为准时请在原生 Pi 里核对'
+    );
+  }
+  const total = offPathTotal(plan.offPath);
+  if (total === 0) {
+    if (!plan.truncated) return '';
+    // 回溯中断时已访问的记录全在路径上（先 add 再判父链），一条都没被排除：
+    // 不能声称「更早的记录没有并入」，只能说树结构异常、上游重新打开时可能还原不完整。
+    return (
+      `Pi 会话日志的分支树从文件最后一条记录向上回溯时中断（${plan.truncated}），` +
+      '文件里的记录已全部并入交接，但树结构异常，Pi 重新打开时可能无法还原完整上下文；需要时请在原生 Pi 里核对'
+    );
+  }
+  const details: string[] = [];
+  if (plan.offPath.messages) details.push(`消息 ${plan.offPath.messages} 条`);
+  if (plan.offPath.summaries) details.push(`压缩或分支摘要 ${plan.offPath.summaries} 条`);
+  if (plan.offPath.context) details.push(`上下文记录 ${plan.offPath.context} 条`);
+  if (plan.offPath.other) details.push(`其它记录 ${plan.offPath.other} 条`);
+  let text =
+    'Pi 会话日志是一棵分支树：Watch 按 Pi 重新打开时的当前分支解析（从文件最后一条记录沿 parentId 回溯），' +
+    `另有 ${total} 条记录不在该分支上（${details.join('、')}），没有并入交接`;
+  if (plan.truncated) {
+    text += `；回溯时中断（${plan.truncated}），更早的记录也无法确认属于当前分支`;
+  }
+  return `${text}；它们仍在原生文件里，可在 Pi 里用 /tree 切回查看`;
+}
+
+/**
+ * 「解析出 0 轮，但不是合法空会话」的反证（适配器 `zeroTurnProblem` 钩子，第 676 轮）。
+ *
+ * 合法空会话是只有 session 头、没有记录的文件（原生刚新建）或 Watch 写出的占位用户轮
+ * （parse 会得到 1 轮）。文件里有记录却解析出 0 轮时，内容可能在别的分支上、也可能
+ * 只有助手 / 工具记录：两种都不是「本来就没有内容」，usage / switch / open 的
+ * 0 轮文案不能把它们讲成「可能已被清空」。返回 null 才是合法空会话。
+ */
+export async function piZeroTurnProblem(ref: SessionRef): Promise<string | null> {
+  const scan = createPiTreeScan();
+  for await (const line of iterateFileLines(ref.filePath)) addPiTreeLine(scan, line);
+  if (scan.records.length === 0) return null;
+  const plan = planPiTree(scan);
+  const messages = scan.records.filter((record) => record.type === 'message').length;
+  if (plan.kind === 'tree') {
+    const total = offPathTotal(plan.offPath);
+    if (total > 0) {
+      return (
+        `文件里有 ${scan.records.length} 条记录，但当前分支（文件最后一条记录沿 parentId 回溯）上没有可交接的对话内容；` +
+        `另有 ${total} 条记录不在该分支上——内容可能还在 Pi 的其它分支里，先在原生 Pi 里用 /tree 切到有对话的分支确认，再重试`
+      );
+    }
+    return (
+      `文件里有 ${scan.records.length} 条记录，但当前分支上没有可交接的对话内容` +
+      `${messages === 0 ? '（没有对话消息，只有元数据或上下文记录）' : '（可能只记录了助手或工具内容）'}——` +
+      '先在原生 Pi 里打开这条会话确认'
+    );
+  }
+  if (!plan.legacy) {
+    return (
+      `文件里有 ${scan.records.length} 条记录，但${plan.reason}，无法确认 Pi 重新打开时的当前分支，` +
+      '也没有解析出可交接的对话内容——先在原生 Pi 里打开这条会话确认'
+    );
+  }
+  return (
+    `文件里有 ${scan.records.length} 条记录，但没有可交接的对话内容` +
+    `${messages === 0 ? '（没有对话消息）' : '（可能只有助手或工具内容）'}——先在原生 Pi 里打开这条会话确认`
+  );
 }
 
 type PiContextEntryCounts = {
@@ -365,8 +495,9 @@ function countImageBlocks(content: unknown): number {
 }
 
 /**
- * 披露文案：只说「日志里有多少条」，不说「当前分支生效多少条」——没有做叶路径投影，
- * 前者是能证明的事实，后者只是猜测。编辑与扩展消息的正文、图片 base64、details 都不复制。
+ * 披露文案：计数是当前叶路径上的条目（第 676 轮起旁支已在主循环前过滤，不进任何计数）；
+ * 只说「这些条目存在、Watch 没有应用」，不声称能还原 Pi 应用编辑后的最终上下文——
+ * 编辑与扩展消息的正文、图片 base64、details 都不复制。
  */
 /** 入参无法解析为 JSON 对象的工具调用计数（pi-ai ToolCall.argumentsError）。 */
 type PiToolArgumentErrorCounts = { count: number; tools: Map<string, number> };

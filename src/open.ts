@@ -1,7 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { resolve as pathResolve } from 'node:path';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
-import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeSharedContainerSession, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
+import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeNativeRecordsOutsideView, probeSharedContainerSession, probeZeroTurnProblem, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
 import { contentLossField, contentLossOf, contextDisclosuresField, sourceContextDisclosuresOnly, type ContextDisclosures, type ContextDisclosuresField, emptySessionsField, sourceEmptySessionOnly, type EmptySessions, type EmptySessionsField, sourceUnfinishedField, type SourceUnfinished, type SourceUnfinishedField, targetUnfinishedField, type TargetUnfinished, type TargetUnfinishedField, countAttachmentLoss, countBashControlLoss, countTextEventLoss, countToolFailureLoss, type ContentLoss, type ContentLossField, describeAttachmentLoss, describeBashControlLoss, describeTextEventLoss, describeToolFailureLoss, describeDanglingToolCalls, describeUnansweredTail, describeResumeTargetUnfinished, dedupeCallEvents, findContextDisclosure, countPairedTurnsMissingEvents } from './core/rich.js';
 import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure, peekIndexedSessionsUnderCwd, type IndexedSessionRecord } from './core/store.js';
 import { clipCodePoints } from './core/display.js';
@@ -1074,6 +1074,13 @@ export async function openSession(
             `来源 ${source.adapter.displayName} 用量 in=${sourceUsage.inputTokens} out=${sourceUsage.outputTokens}（已在对账中携带）`,
           );
         }
+        // 视图投影（Pi 的叶路径）让这份用量只覆盖当前分支；旁支里的真实用量不能被讲成「没有」。
+        const sourceOutsideView = await probeNativeRecordsOutsideView(source.adapter, source.found.ref);
+        if (sourceOutsideView) {
+          warnings.push(
+            `来源 ${source.adapter.displayName} 会话 ${escapeControlChars(source.found.ref.sessionId)}：${sourceOutsideView.summary}`,
+          );
+        }
         // 合计里少算了坏行那一部分：不说明的话，这个数会被当成来源的真实用量
         const badUsage = await usageBadLinesReason(
           source.adapter,
@@ -1169,7 +1176,11 @@ export async function openSession(
       // 解析出 0 轮、文件却不是 0 字节：合法空会话（`watch new` 建出的 / 刚在原生里新建的）与
       // 「内容被清空、只剩占位头」两种形状都长这样。0 字节档从 283 轮起已有警告，这一档在
       // 零增量时却会被写成「内容已全部包含」——来源什么都没并入，与「来源 0 轮必须披露」相悖。
+      // 适配器的 zeroTurnProblem 反证优先于「可能已被清空」（Pi 内容可能都在旁支上）。
       const sourceZeroTurns = srcTurns.length === 0 && !sourceZeroByte;
+      const sourceZeroProblem = sourceZeroTurns ? await probeZeroTurnProblem(source.adapter, source.found.ref) : null;
+      const targetZeroProblem =
+        dstTurns.length === 0 && !targetZeroByte ? await probeZeroTurnProblem(target.adapter, target.found.ref) : null;
       // 与下面几句警告同一处判定：读到时（写入之前）哪一侧是空的
       emptyField = emptySessionsField(
         sourceZeroByte ? 'zero-byte' : sourceZeroTurns ? 'zero-turns' : null,
@@ -1193,8 +1204,8 @@ export async function openSession(
           warnings.push(
             `来源会话 ${escapeControlChars(source.found.ref.sessionId)}（${source.adapter.displayName}）解析出 0 轮，没有可并入的内容：` +
               // 与 switch / prompt / --to 同一判据：parse 跳过坏行后截断文件同样是 0 轮，
-              // 只说「可能已被清空」会和同一屏的坏行警告互相矛盾
-              `${describeZeroTurnReason(srcBadScan, '可能是刚建出来的空会话，也可能内容已被清空')}；` +
+              // 只说「可能已被清空」会和同一屏的坏行警告互相矛盾；适配器反证优先。
+              `${describeZeroTurnReason(srcBadScan, sourceZeroProblem ?? '可能是刚建出来的空会话，也可能内容已被清空')}；` +
               `本次未写入任何内容，目标会话 ${escapeControlChars(targetId)}（${target.adapter.displayName}）未被改动——` +
               `如果这条会话本该有内容，先在 ${source.adapter.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）；` +
               `如果只是挑错了会话，核对 --from 的会话 id 是否真的要并进来`,
@@ -1263,18 +1274,19 @@ export async function openSession(
         // 空会话。单独 `open <id>` 对同一条会话会说，这里以前只说来源那一侧——目标的状态无人提及。
         if (dstTurns.length === 0 && !targetZeroByte) {
           const dstZeroConsequence =
-            zeroTurnResumeClaim(dstBadScan, `下面这条 resume 命令打开的是空会话——`) +
+            (targetZeroProblem ? '' : zeroTurnResumeClaim(dstBadScan, `下面这条 resume 命令打开的是空会话——`)) +
             `如果它本该有历史，先在 ${target.adapter.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）`;
           warnings.push(
             `目标会话 ${escapeControlChars(targetId)}（${target.adapter.displayName}）解析出 0 轮（没有可继续的对话），这次也没有并入任何内容：` +
-              // 干净的空目标保留原口径；只有坏行或扫描失败时才改说文件事实，避免把「没扫完」讲成合法空会话
+              // 干净的空目标保留原口径；只有坏行或扫描失败时才改说文件事实，避免把「没扫完」讲成合法空会话；
+              // 适配器反证（Pi 内容在旁支 / Codex 只剩压缩记录）优先于「可能已被清空」。
               (dstBadScan.count > 0 || dstBadScan.error
                 ? describeZeroTurnReason(
                     dstBadScan,
-                    '可能是刚建出来的空会话，也可能内容已被清空',
+                    targetZeroProblem ?? '可能是刚建出来的空会话，也可能内容已被清空',
                     dstBadScan.error ? '' : dstZeroConsequence,
                   )
-                : dstZeroConsequence),
+                : `${targetZeroProblem ? `${targetZeroProblem}；` : ''}${dstZeroConsequence}`),
           );
         }
         notes.push(
@@ -1298,7 +1310,9 @@ export async function openSession(
           await assertTargetUnchanged(target.adapter, target.found.ref, dstDigest, '并入');
           const textLoss = describeTextEventLoss(dedup, target.adapter);
           const failureLoss = describeToolFailureLoss(dedup, target.adapter);
-          const newRef = await target.adapter.importTurns(dedup, target.found.ref.cwd, target.found.ref);
+          const newRef = await target.adapter.importTurns(dedup, target.found.ref.cwd, target.found.ref, {
+            onWarning: (message) => warnings.push(message),
+          });
           if (textLoss) warnings.push(textLoss);
           if (failureLoss) warnings.push(failureLoss);
           // provider 生成的新 ID 只有写入后才知道；不能等到末端 resumeCommand 才拒绝。
@@ -1437,16 +1451,21 @@ export async function openSession(
         } else {
           // 文件可读、parse 也成功，却 0 轮：`watch new` 建出的合法空会话、内容被清空只剩占位头，
           // 以及末尾被截断的 JSONL（parse 跳过坏行）都长这样；显式扫一次坏行，按事实分档。
+          // 适配器的 zeroTurnProblem 反证优先于「可能已被清空」（Pi 内容可能都在旁支上）。
           const zeroScan = await scanUnparsableJsonLines(target.found.ref.filePath, { allowMissing: false });
           badLines = unparsableLinesField(null, zeroScan);
+          const zeroProblem =
+            zeroScan.count === 0 && !zeroScan.error
+              ? await probeZeroTurnProblem(target.adapter, target.found.ref)
+              : null;
           warnings.push(
             `会话 ${escapeControlChars(target.found.ref.sessionId)}（${target.adapter.displayName}）解析出 0 轮（没有可继续的对话）：` +
               describeZeroTurnReason(
                 zeroScan,
-                '可能是刚建出来的空会话，也可能内容已被清空',
+                zeroProblem ?? '可能是刚建出来的空会话，也可能内容已被清空',
                 zeroScan.error
                   ? ''
-                  : zeroTurnResumeClaim(zeroScan, `下面这条 resume 命令打开的是空会话——`) +
+                  : (zeroProblem ? '' : zeroTurnResumeClaim(zeroScan, `下面这条 resume 命令打开的是空会话——`)) +
                     `如果它本该有历史，先在 ${target.adapter.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）`,
               ),
           );
@@ -1837,11 +1856,13 @@ async function planOpenInProvider(
           // 或末尾损坏；显式扫一次坏行后再分档。`--check` 也吃这份 diagnostics，预检会提前说。
           const ownZeroScan = await scanUnparsableJsonLines(sourceRef.filePath, { allowMissing: false });
           resumeBadLines = unparsableLinesField(null, ownZeroScan);
+          const ownZeroProblem =
+            ownZeroScan.count === 0 && !ownZeroScan.error ? await probeZeroTurnProblem(source.adapter, sourceRef) : null;
           diagnostics?.push(
             `目标会话 ${escapeControlChars(sourceRef.sessionId)}（${target.displayName}）解析出 0 轮（没有可继续的对话）：` +
               describeZeroTurnReason(
                 ownZeroScan,
-                '可能是刚建出来的空会话，也可能内容已被清空',
+                ownZeroProblem ?? '可能是刚建出来的空会话，也可能内容已被清空',
                 ownZeroScan.error
                   ? ''
                   : `这次要 resume 的就是它——如果它本该有历史，先在 ${target.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）`,
@@ -1928,9 +1949,12 @@ async function planOpenInProvider(
     // 状态从 284 轮起已经会说「0 字节，内容已丢失」+ 两条可照抄的路径。
     const empty = await zeroByteSessionReason(sourceRef);
     // 坏行已经扫过（`sourceBadScan`）：0 轮时复用那份结果，既拿到坏行计数也不重复扫描。
+    // 扫描干净时再问一次适配器反证（Pi 内容可能都在旁支上 / Codex 只剩压缩记录）。
+    const zeroProblem =
+      badSourceScan.count === 0 && !badSourceScan.error ? await probeZeroTurnProblem(source.adapter, sourceRef) : null;
     const zeroReason = describeZeroTurnReason(
       badSourceScan,
-      '可能是刚建出来的空会话，也可能内容已被清空',
+      zeroProblem ?? '可能是刚建出来的空会话，也可能内容已被清空',
     );
     const lead = empty
       ? `来源会话 ${escapeControlChars(sourceId)}（${source.adapter.displayName}）的${empty}；没有可转入的内容（0 轮）。` +
@@ -2284,7 +2308,7 @@ async function guardedImport(
   const guard = lock?.guard;
   try {
     if (ref) await assertTargetUnchanged(adapter, ref, snapshot, '转入');
-    return await adapter.importTurns(turns, cwd, ref);
+    return await adapter.importTurns(turns, cwd, ref, { onWarning: (message) => warnings.push(message) });
   } finally {
     await guard?.release();
   }
@@ -2384,6 +2408,13 @@ export async function openInProvider(
       if (sourceUsage) {
         notes.push(
           `来源 ${source.displayName} 用量 in=${sourceUsage.inputTokens} out=${sourceUsage.outputTokens}（已在对账中携带）`,
+        );
+      }
+      // 视图投影（Pi 的叶路径）让这份用量只覆盖当前分支；与 `--to` 的来源侧同一句。
+      const sourceOutsideView = await probeNativeRecordsOutsideView(source, sourceRef);
+      if (sourceOutsideView) {
+        warnings.push(
+          `来源 ${source.displayName} 会话 ${escapeControlChars(sourceRef.sessionId)}：${sourceOutsideView.summary}`,
         );
       }
       // 坏行被跳过时这个合计数同样偏少：与 `--to` 的来源侧同一句

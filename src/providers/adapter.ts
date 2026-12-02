@@ -2,7 +2,15 @@ import type { FileDigest } from '../core/atomic.js';
 import type { BadLinesScan } from '../core/jsonl.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../core/types.js';
 
-export type ImportTurnsOpts = { replace?: boolean };
+export type ImportTurnsOpts = {
+  replace?: boolean;
+  /**
+   * 写入过程中发现的、用户需要知道的降级事实（例如 Pi 目标会话有旁支、追加落点只能按
+   * 文件最后一条确定）。与 `ListSessionsOptions.onWarning` 同口径：调用方决定放进
+   * warnings，适配器不直接拼 CLI 输出。
+   */
+  onWarning?: (message: string) => void;
+};
 
 /** `preflight` 的目标上下文：告诉适配器即将写入哪个会话（无 ref = 新建/未知目标）。
  *  `writeExpected === false` 表示这次操作不会写目标文件（例如零增量切换只会打印 resume），
@@ -368,6 +376,21 @@ export interface ProviderAdapter {
    * 不能与 `watch new codex` 建出的空会话混为一谈。
    */
   zeroTurnProblem?(ref: SessionRef): Promise<string | null>;
+
+  /**
+   * 可选：原生文件里有多少记录**不在** `parse()` 的视图（`turns`）里，并给出一句完整说明。
+   *
+   * 目前只有 Pi 实现：会话是单文件树，`parse()` 只投影当前叶路径，被 `/tree` 回退掉的
+   * 旁支记录不在 `turns` 里。调用方据此披露两件事，而不是把它们当不存在：
+   * - `watch usage` / `open`：用量合计只覆盖当前分支，视图外记录里的用量没有计入
+   *   （Pi 自己的 `/stats` 会把全部条目算进去）；
+   * - 零增量切换的整份重写：重写用视图内的轮次替换整个文件，视图外的记录会被删掉
+   *   （只剩单代 `.bak`）。没有新内容要写时应跳过重写、保留原文件。
+   *
+   * 返回 null = 没有这类记录，或这家没有视图投影。**读取失败不得返回 null**：
+   * 返回 summary 说明「无法核对」，调用方仍会据此避免丢数据。
+   */
+  nativeRecordsOutsideView?(ref: SessionRef): Promise<{ count: number; summary: string } | null>;
 
   /**
    * 可选：这家原生记录里的逐轮时间戳**不是真实时间**时，用一句中文说清它是怎么来的。
