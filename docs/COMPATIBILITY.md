@@ -178,6 +178,8 @@ Grok 的桌面卡片曾因 `resume` 打开不正常而被移除。2026-09-14 定
 
 **点击前预检**：`watch open <id> --to <provider> --check --json` 只读解析转入会落到哪种目标（`resume` / `chain` / `reuse` / `new`）并跑一次目标级保护探测，返回 `writable` 与 `blocked`，**不写目标会话文件**（回归里用指纹与目录清单断言零写入；命中本地映射时仅刷新 `session_locations.lastSeenAt`，属于本地库缓存）。桌面端在（来源会话 + 目标 Agent）变化后去抖调用它，在目标卡片下显示「可写入：将并入既有会话 <id>」「暂不可写入：… · <hint> · 占用者 PID x codex」；预检不可用时只提示不影响转入。
 
+**Pi 会话树与当前分支（2026-12-02，v0.1.586，固定上游源码 + 隔离合成检查）**：上游 [`session-manager.ts` c61040c](https://github.com/earendil-works/pi/blob/c61040c273f36951e1df3fdd4338d6fc41239427/packages/coding-agent/src/core/session-manager.ts)（包 1.7.0，`CURRENT_SESSION_VERSION = 3`）的 `_buildIndex()` 按文件顺序把 `leafId` 定为最后一条非 `session` 记录，`buildSessionPath()` 从叶沿 `parentId` 回溯到 `null`；`branch()` / `resetLeaf()` 只改内存，`branchWithSummary()` 追加 `branch_summary`（父为导航目标），`/fork` / `/clone` 写新文件，v1 / 无 version 的文件由 `migrateV1ToV2` 迁成顺序链。据此 Watch 只在「header version ≥ 2 且每条非 session 记录都有 string id 与 parentId」时把读取投影到当前叶路径，路径外记录按消息 / 摘要 / 上下文 / 其它计数并用 `[Watch 交接披露：…]` 披露；无 header / v1 / 完全没有 id 的文件保持线性且不披露（与迁移后的顺序链一致），字段不完整或父链断裂时线性读取并披露。写侧追加接文件最后一条非 session 记录（与冷加载叶一致），新建与 replace 的首条 `parentId` 为 `null`；目标有旁支或 replace 会丢弃旁支时经 warnings 披露，树结构不完整且尾部记录没有 id 时披露「默认视图可能改变」（追加后叶变成新记录，原尾部记录退出默认分支）。**不能推出**：Pi 运行中（内存叶 ≠ 文件尾）的行为未经原生验收——Pi 无文件 watch、无重读、无可探测锁，Watch 只能披露「文件有旁支」，不能裁决运行中的当前分支；本条不构成 Pi 原生验收。视图投影只覆盖当前分支，因此 `watch usage` 的合计与零增量切换的整份重写也不覆盖旁支：前者经适配器 `nativeRecordsOutsideView()` 在 warnings 里说明「旁支记录里的用量没有计入」（Pi 自己的 `/stats`、footer 按全部条目聚合，数字可能更大）；后者在目标文件仍有视图外记录时跳过整份重写、保留原生文件（不再用视图内的轮次替换整个文件后只留单代 `.bak`）。
+
 ## 4. 只读本机预检记录
 
 以下是开发环境观察，不是安装要求，也不是版本兼容范围：
