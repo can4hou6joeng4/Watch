@@ -638,6 +638,10 @@ type CodexItem =
  * 每一项都必须是逐字的类型名（第 679 轮修正 `'shutdown_complete,'` 的尾逗号笔误）。
  * 该事件在已核对的官方持久化策略中不写入 rollout，影响限于含该类型的合成或外来日志；
  * 回归 `tests/r679-codex-event-registry.test.ts` 对全部登记表做机械守卫。
+ * started / realtime / closed 在引入提交 6817f0be8aaa 就返回 None；sdp 与
+ * list_voices_response 在 rust-v0.173.0 与固定主线 21e643d32e5d 也返回 None。
+ * 两份 policy.rs 只差 EventMsg 从元组变成带 metadata 的结构。含正文的持久副本是顶层
+ * realtime_item。不要把这五条移出已知表，也不要为健康 rollout 补披露。
  */
 const KNOWN_CODEX_EVENT_TYPES = new Set<string>([
   'agent_message',
