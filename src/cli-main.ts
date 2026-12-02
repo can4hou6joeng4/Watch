@@ -4467,7 +4467,7 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
     if (ephemeralDb) {
       warnings.push(ephemeralStoreWarning('搜索索引建在这份临时库里，命令结束就没了（每次 search 都要重新全量索引）'));
     }
-    const coverage: SearchCoverage = { capped: [], incomplete: [] };
+    const coverage: SearchCoverage = { capped: [], incomplete: [], outsideView: [], outsideViewStats: [] };
     await reindexCwd(cwd, listAdapters(), store, warnings, unavailable, emptied, coverage, { includeCompressed });
     // 0 字节会话（进程被杀 / 只写了一半 / 磁盘满）索引里一行内容都没有，命中永远为零。
     // 只回「没有匹配」会被读成「那句话没聊过」，而它可能正躺在一条内容已丢失的会话里。
@@ -4533,6 +4533,7 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
         ...unavailable,
         ...coverage.capped,
         ...coverage.incomplete,
+        ...coverage.outsideView,
         ...unattributableStats.map((s) => s.provider),
         ...emptied.map((r) => r.provider),
       ]);
@@ -4567,6 +4568,15 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
           `本次没有命中，但 ${coverage.incomplete.join(' / ')} 有会话未能完整写入搜索索引（原因见上方警告），这部分内容本次没有覆盖到——不代表这个目录里没聊过；按上方提示处理后重跑 search 即可`,
         );
       }
+      // 视图外记录（第 678 轮）：内容确实在原生文件里，只是 parse 的视图（Pi 当前分支）之外。
+      // 零命中时必须给一句「这部分没搜」，否则「本目录没有匹配」会被读成「没聊过」。
+      for (const stat of coverage.outsideViewStats) {
+        const messagesPart = stat.messages > 0 ? `（消息 ${stat.messages} 条）` : '';
+        notes.push(
+          `${stat.provider} 有 ${stat.sessions} 个会话的当前分支之外还有 ${stat.records} 条记录${messagesPart}没有进搜索索引，` +
+            `本次没有搜到它们${stat.hint ? `；${stat.hint}` : ''}`,
+        );
+      }
       const unattrNote = unattributableSearchNote(unattributableStats);
       if (unattrNote) notes.push(unattrNote);
       const emptiedNote = emptiedSearchNote(emptied);
@@ -4581,6 +4591,7 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
         ...(coverage.sessions !== undefined ? { sessions: coverage.sessions } : {}),
         ...(coverage.capped.length ? { capped: coverage.capped } : {}),
         ...(coverage.incomplete.length ? { incomplete: coverage.incomplete } : {}),
+        ...(coverage.outsideView.length ? { outsideView: coverage.outsideView } : {}),
       };
       console.log(JSON.stringify({
         ok: true,
@@ -4610,6 +4621,8 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
               })
             : hits,
         ...(Object.keys(coverageJson).length ? { coverage: coverageJson } : {}),
+        // 视图外记录的规模：脚本不用解析中文 warnings 也能知道「这次搜索少收了什么」
+        ...(coverage.outsideViewStats.length ? { outsideView: coverage.outsideViewStats } : {}),
         ...(truncated ? { truncated: true } : {}),
         ...(perSessionCapped ? { perSessionCapped: true } : {}),
         ...(idPrefixCapped ? { idPrefixCapped: true } : {}),
@@ -4628,6 +4641,7 @@ async function cmdSearch(cwd: string, json: boolean, query: string, resetIndex =
       unavailable.length > 0 ||
       coverage.capped.length > 0 ||
       coverage.incomplete.length > 0 ||
+      coverage.outsideView.length > 0 ||
       emptied.length > 0 ||
       unattributableStats.length > 0;
     for (const warning of warnings) console.error(`警告: ${escapeControlChars(warning)}`);

@@ -85,8 +85,20 @@ export function chainsSameDirectoryHint(rows: ChainsElsewhere[]): string {
 }
 
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const REQUIRED_TABLES = ['sessions', 'turns', 'switch_events', 'turn_events', 'chains', 'messages_fts', 'search_index'] as const;
+
+/**
+ * 搜索游标里记录的「`parse()` 视图之外还有多少原生记录」（第 678 轮）。
+ * `records` 是视图外的记录总数，`messages` 是其中的消息条数；`hint` 是给用户的一句下一步
+ * （如 Pi 的 `/tree`），随游标复用，避免「文件没变」时披露只剩前半句。
+ */
+export type IndexedOutsideView = {
+  records: number;
+  messages: number;
+  hint?: string;
+};
+
 const FTS_TEXT_LIMIT = 8192;
 /** 搜索返回的命中上限；单个会话最多占 MAX_PER_SESSION 条，避免一场对话淹没其它会话 */
 const MAX_HITS = 40;
@@ -517,6 +529,7 @@ export class Store {
       4: () => this.migrateV5(),
       5: () => this.migrateV6(),
       6: () => this.migrateV7(),
+      7: () => this.migrateV8(),
     };
     while (version < SCHEMA_VERSION) {
       const step = steps[version];
@@ -665,6 +678,28 @@ export class Store {
     // 会话永远复用 0，坏行披露（v7 的全部意义）对这批会话永久失效。清空派生缓存让下一轮重建一次。
     // 迁移步骤只会执行一次；中途崩溃重跑时再清一次也无副作用（search_index 是可重建的缓存）。
     this.db.exec('DELETE FROM search_index');
+  }
+
+  private migrateV8(): void {
+    // v8: 记录 `parse()` 的视图之外还有多少原生记录没有进搜索索引（第 678 轮；目前是 Pi 的
+    // `/tree` 旁支）。与 bad_lines 同因：核对只在本轮重新解析时做一次，文件没变就复用游标，
+    // 不落在游标上会让披露只在「恰好重建索引」的那一次出现。`hint` 是给用户的一句话下一步
+    // （如 Pi 的 `/tree`），由适配器给、随游标一起复用。
+    const cols = this.db.prepare('PRAGMA table_info(search_index)').all() as { name: string }[];
+    if (!cols.some((c) => c.name === 'outside_view')) {
+      this.db.exec('ALTER TABLE search_index ADD COLUMN outside_view INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.some((c) => c.name === 'outside_view_messages')) {
+      this.db.exec('ALTER TABLE search_index ADD COLUMN outside_view_messages INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.some((c) => c.name === 'outside_view_hint')) {
+      this.db.exec("ALTER TABLE search_index ADD COLUMN outside_view_hint TEXT NOT NULL DEFAULT ''");
+    }
+    // 与 migrateV7 同理，但只清 Pi 的游标：旧游标没有这项信息，保留会让升级前已索引、
+    // 文件又没变的 Pi 会话永远复用 0，视图外披露对这批会话永久失效。目前只有 Pi 会报告
+    // 视图外记录（`parse()` 的 onStats）；其它 provider 的游标与这项信息无关，不必重建。
+    // search_index 是可重建的派生缓存，清多次也无副作用。
+    this.db.exec("DELETE FROM search_index WHERE provider = 'pi'");
   }
 
   private migrateV3(): void {
@@ -822,6 +857,8 @@ export class Store {
     size?: number;
     /** 原生文件里有几行无法解析（这些行的内容不在索引里）；只在写游标时记录 */
     badLines?: number;
+    /** `parse()` 的视图之外还有多少原生记录（这些记录没有进索引）；只在写游标时记录 */
+    outsideView?: IndexedOutsideView;
   }): void {
     opts = { ...opts, cwd: normalizePath(opts.cwd) };
     // 先删后插：磁盘满 / 库只读时插到一半失败，旧索引已被删掉、游标也没更新，
@@ -847,6 +884,7 @@ export class Store {
           opts.mtimeMs,
           opts.size,
           opts.badLines ?? 0,
+          opts.outsideView,
         );
       }
       this.db.exec('COMMIT');
@@ -939,38 +977,79 @@ export class Store {
     mtimeMs: number,
     size: number,
     badLines = 0,
+    outsideView?: IndexedOutsideView,
   ): void {
     this.db
       .prepare(
-        `INSERT INTO search_index (cwd, provider, session_id, file_path, mtime_ms, size, bad_lines)
-         VALUES (?,?,?,?,?,?,?)
+        `INSERT INTO search_index
+           (cwd, provider, session_id, file_path, mtime_ms, size, bad_lines,
+            outside_view, outside_view_messages, outside_view_hint)
+         VALUES (?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(cwd, provider, session_id) DO UPDATE SET
            file_path = excluded.file_path,
            mtime_ms = excluded.mtime_ms,
            size = excluded.size,
-           bad_lines = excluded.bad_lines`,
+           bad_lines = excluded.bad_lines,
+           outside_view = excluded.outside_view,
+           outside_view_messages = excluded.outside_view_messages,
+           outside_view_hint = excluded.outside_view_hint`,
       )
-      .run(this.normCwd(cwd), provider, sessionId, filePath, mtimeMs, size, badLines);
+      .run(
+        this.normCwd(cwd),
+        provider,
+        sessionId,
+        filePath,
+        mtimeMs,
+        size,
+        badLines,
+        outsideView?.records ?? 0,
+        outsideView?.messages ?? 0,
+        outsideView?.hint ?? '',
+      );
   }
 
   /** 某 provider/cwd 的索引游标，按 session id 索引 */
   indexedStats(
     cwd: string,
     provider: string,
-  ): Map<string, { filePath: string; mtimeMs: number; size: number; badLines: number }> {
+  ): Map<
+    string,
+    { filePath: string; mtimeMs: number; size: number; badLines: number; outsideView?: IndexedOutsideView }
+  > {
     const rows = this.db
-      .prepare('SELECT session_id, file_path, mtime_ms, size, bad_lines FROM search_index WHERE cwd=? AND provider=?')
+      .prepare(
+        `SELECT session_id, file_path, mtime_ms, size, bad_lines,
+                outside_view, outside_view_messages, outside_view_hint
+         FROM search_index WHERE cwd=? AND provider=?`,
+      )
       .all(this.normCwd(cwd), provider) as {
-        session_id: string;
-        file_path: string;
-        mtime_ms: number;
-        size: number;
-        bad_lines: number;
-      }[];
+      session_id: string;
+      file_path: string;
+      mtime_ms: number;
+      size: number;
+      bad_lines: number;
+      outside_view: number;
+      outside_view_messages: number;
+      outside_view_hint: string;
+    }[];
     return new Map(
       rows.map((row) => [
         row.session_id,
-        { filePath: row.file_path, mtimeMs: row.mtime_ms, size: row.size, badLines: row.bad_lines },
+        {
+          filePath: row.file_path,
+          mtimeMs: row.mtime_ms,
+          size: row.size,
+          badLines: row.bad_lines,
+          ...(row.outside_view > 0
+            ? {
+                outsideView: {
+                  records: row.outside_view,
+                  messages: row.outside_view_messages,
+                  ...(row.outside_view_hint ? { hint: row.outside_view_hint } : {}),
+                },
+              }
+            : {}),
+        },
       ]),
     );
   }

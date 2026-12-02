@@ -2,6 +2,30 @@ import type { FileDigest } from '../core/atomic.js';
 import type { BadLinesScan } from '../core/jsonl.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../core/types.js';
 
+/**
+ * `parse()` 顺带能给出的完整性事实（第 678 轮）。
+ *
+ * 存在的理由：`nativeRecordsOutsideView()` 要再读一遍整个文件；而 Pi 的 `parse()` 在 pass 1
+ * 已经算出当前叶路径与路径外计数，搜索索引重建时没必要把它重算一遍（本机会话最大 62 MB）。
+ * 只报告事实、不改 `turns`；未实现 / 不报告的适配器当作「这家没有视图投影」。
+ */
+export type ParseStats = {
+  /**
+   * `parse()` 的视图之外还有多少原生记录（不在 `turns` 里，`watch search` 也就搜不到）。
+   * null = 这家没有视图投影（线性读取 / 旧格式），或线性读取下无法给出结论。
+   */
+  outsideView: number | null;
+  /** 视图外记录里的消息条数 */
+  outsideViewMessages?: number;
+  /** 给用户的一句下一步（如 Pi 的 `/tree`）；只在确有视图外记录时给 */
+  outsideViewHint?: string;
+};
+
+export type ParseOptions = {
+  /** 解析期间同步报告完整性事实；调用方仅在 `parse()` 成功返回后采纳 */
+  onStats?: (stats: ParseStats) => void;
+};
+
 export type ImportTurnsOpts = {
   replace?: boolean;
   /**
@@ -170,8 +194,12 @@ export interface ProviderAdapter {
   /** 本机 CLI 已安装且已登录？ */
   detect(): Promise<boolean>;
 
-  /** 原生会话 → 统一时间线（Rich：user + assistant 最终回复 + thinking/tools） */
-  parse(ref: SessionRef): Promise<UnifiedTurn[]>;
+  /**
+   * 原生会话 → 统一时间线（Rich：user + assistant 最终回复 + thinking/tools）。
+   * `opts.onStats` 可选：能零成本给出完整性事实的适配器（目前是 Pi 的视图外记录数）报告它，
+   * 搜索索引据此披露「这些原生记录没有进索引」；其余适配器忽略即可。
+   */
+  parse(ref: SessionRef, opts?: ParseOptions): Promise<UnifiedTurn[]>;
 
   /**
    * 统一时间线 → 原生会话。
@@ -388,7 +416,7 @@ export interface ProviderAdapter {
    *   （只剩单代 `.bak`）。没有新内容要写时应跳过重写、保留原文件。
    *
    * 返回 null = 没有这类记录，或这家没有视图投影。**读取失败不得返回 null**：
-   * 返回 summary 说明「无法核对」，调用方仍会据此避免丢数据。
+   * 返回 `count: 0` + summary 说明「无法核对」，调用方仍会据此避免丢数据。
    */
   nativeRecordsOutsideView?(ref: SessionRef): Promise<{ count: number; summary: string } | null>;
 

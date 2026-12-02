@@ -16,6 +16,7 @@ import {
   WATCH_CONTEXT_DISCLOSURE_PREFIX,
 } from '../../core/rich.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
+import type { ParseOptions } from '../adapter.js';
 import { isoFromEpochMs } from '../../core/time.js';
 import { createPiFailureCounts, piFailureDisclosure, readPiStopReason, type PiFailureCounts } from './failure.js';
 import {
@@ -66,7 +67,10 @@ function unparsedMessageNote(unknown: Map<string, number>): string {
   );
 }
 
-export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
+/** 给用户的下一步（第 678 轮）：Pi 的 `/tree` 只改内存叶，切回后即可在原生里继续查看 */
+export const PI_OUTSIDE_VIEW_HINT = '可在 Pi 里用 /tree 切到那条分支后查看';
+
+export async function parsePiSession(ref: SessionRef, opts?: ParseOptions): Promise<UnifiedTurn[]> {
   const turns: UnifiedTurn[] = [];
   const pairing = new ToolResultPairing(turns, 'pi', 'Pi');
   let sawUser = false;
@@ -101,6 +105,19 @@ export async function parsePiSession(ref: SessionRef): Promise<UnifiedTurn[]> {
   const scan = createPiTreeScan();
   for await (const line of iterateFileLines(ref.filePath)) addPiTreeLine(scan, line);
   const tree = planPiTree(scan);
+  // 第 678 轮：把「当前分支之外还有多少记录」交给调用方（搜索索引据此披露「这些内容没进
+  // 索引」，不让「搜不到」被读成「没聊过」）。计数来自 pass 1 的规划，零额外 I/O；
+  // parse 若在 pass 2 失败，调用方按既有 parse 失败处置，不会把这份计数写进游标。
+  if (tree.kind === 'tree') {
+    const outside = offPathTotal(tree.offPath);
+    opts?.onStats?.({
+      outsideView: outside,
+      outsideViewMessages: tree.offPath.messages,
+      ...(outside > 0 ? { outsideViewHint: PI_OUTSIDE_VIEW_HINT } : {}),
+    });
+  } else {
+    opts?.onStats?.({ outsideView: null });
+  }
   // 逐行流式读取：本机会话最大 62 MB，整份 `readFile` 在超过 V8 字符串上限（约 512 MB）时
   // 会抛 `Invalid string length`，把完好的大会话讲成「读不出来」。
   // pass 2 按「非 session 对象记录」的下标与 pass 1 对齐（`pathIndices`），并统计条数：

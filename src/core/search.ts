@@ -3,7 +3,7 @@ import { resolve as pathResolve } from 'node:path';
 import type { SearchHit, Store } from './store.js';
 import { describeStoreErrorReason } from './store.js';
 import type { UnifiedTurn } from './types.js';
-import type { ProviderAdapter } from '../providers/adapter.js';
+import type { ParseStats, ProviderAdapter } from '../providers/adapter.js';
 import type { EmptiedSession } from './session-coverage.js';
 import { escapeControlChars } from './display.js';
 import { scanUnparsableJsonLines } from './jsonl.js';
@@ -51,6 +51,19 @@ export function indexTexts(turns: UnifiedTurn[]): string[] {
   return out;
 }
 
+/** 视图外记录的规模，按 provider 聚合（第 678 轮；目前只有 Pi 的 `/tree` 旁支会产生） */
+export type SearchOutsideView = {
+  provider: string;
+  /** 有视图外记录的会话数 */
+  sessions: number;
+  /** 这些会话的视图外记录总数 */
+  records: number;
+  /** 其中的消息条数 */
+  messages: number;
+  /** 给用户的一句下一步（如 Pi 的 `/tree`） */
+  hint?: string;
+};
+
 export type SearchCoverage = {
   /** 本次命中列表上限的 provider id（更早的会话根本没枚举到） */
   capped: string[];
@@ -62,6 +75,13 @@ export type SearchCoverage = {
    * 前者才谈得上「`--cwd` 的写法不对」。
    */
   sessions?: number;
+  /**
+   * 本次有会话的 `parse()` 视图没有覆盖全部原生记录（目前是 Pi 的 /tree 旁支）的 provider id。
+   * 这些记录**没有进搜索索引**：搜不到不等于没聊过（第 678 轮）。
+   */
+  outsideView: string[];
+  /** 视图外记录的规模（只含有已核对出记录的 provider）；`--json` 的顶层 `outsideView` 直接用它 */
+  outsideViewStats: SearchOutsideView[];
 };
 
 export async function reindexCwd(
@@ -114,6 +134,13 @@ export async function reindexCwd(
     // 不能因为 `bad === 0` 就把这一轮当作完整索引
     let badScanFailed = 0;
     let firstBadScanError = '';
+    // 第 678 轮：`parse()` 的视图没有覆盖到的原生记录（Pi 的 /tree 旁支）同样不进索引。
+    // 计数由 `parse()` 的 onStats 顺带报告；没报告（线性读取 / 适配器不支持）就是没有这类记录。
+    let outsideSessions = 0;
+    let outsideRecords = 0;
+    let outsideMessages = 0;
+    let firstOutsidePath = '';
+    let outsideHint = '';
     let unreadable = 0;
     let firstUnreadable = '';
     let occupied = 0;
@@ -155,10 +182,36 @@ export async function reindexCwd(
           badLines += cached.badLines;
           firstBadLines ||= escapeControlChars(s.ref.filePath);
         }
+        // 视图外记录数与坏行同理记在游标上：文件没变时不再核对，但披露不能消失
+        if (cached.outsideView) {
+          outsideSessions += 1;
+          outsideRecords += cached.outsideView.records;
+          outsideMessages += cached.outsideView.messages;
+          firstOutsidePath ||= escapeControlChars(s.ref.filePath);
+          outsideHint ||= cached.outsideView.hint ?? '';
+        }
         continue;
       }
       try {
-        const turns = await adapter.parse(s.ref);
+        // 解析成功只说明「视图内」的内容齐全；Pi 这类树形会话的旁支留在文件里、不在 turns 里。
+        // 规模由 `parse()` 的 pass 1 顺带报告（第 678 轮）：零额外 I/O。先缓冲、parse 成功返回
+        // 后再提交——pass 2 若抛错，走下面的 catch（不写游标、下轮重试），不能让 half-parsed
+        // 会话的计数混进本轮披露。
+        let stats: ParseStats | undefined;
+        const turns = await adapter.parse(s.ref, { onStats: (value) => { stats = value; } });
+        let outsideView: { records: number; messages: number; hint?: string } | undefined;
+        if (stats && stats.outsideView !== null && stats.outsideView > 0) {
+          outsideView = {
+            records: stats.outsideView,
+            messages: stats.outsideViewMessages ?? 0,
+            ...(stats.outsideViewHint ? { hint: stats.outsideViewHint } : {}),
+          };
+          outsideSessions += 1;
+          outsideRecords += stats.outsideView;
+          outsideMessages += stats.outsideViewMessages ?? 0;
+          firstOutsidePath ||= escapeControlChars(s.ref.filePath);
+          outsideHint ||= stats.outsideViewHint ?? '';
+        }
         // `parse` 成功不代表内容齐全：半行 / 坏行被逐行跳过，这些轮次不进索引，搜不到。
         // 判据与 `prompt` / `usage` 同源（默认 `scanUnparsableJsonLines()`；Codex 的压缩
         // 副本走适配器的 `scanBadLines()` 流式解压，opencode 是 SQLite，返回 0）
@@ -187,6 +240,7 @@ export async function reindexCwd(
             mtimeMs: st.mtimeMs,
             size: st.size,
             badLines: bad,
+            ...(outsideView ? { outsideView } : {}),
           });
         } catch (error) {
           writeFailed += 1;
@@ -235,6 +289,23 @@ export async function reindexCwd(
           `（首个：${firstBadScanError}）——先确认这些文件可读，修好后重新 search`,
       );
     }
+    if (outsideSessions > 0) {
+      // 视图外的记录还在原生文件里，但 `parse()` 没把它们交进索引：搜不到 ≠ 没聊过。
+      // 说清规模与下一步（hint 由适配器给：Pi 是 /tree），不把它们当「已删除」。
+      const messagesPart = outsideMessages > 0 ? `（其中消息 ${outsideMessages} 条）` : '';
+      warnings?.push(
+        `${adapter.id} 有 ${outsideSessions} 个会话的当前分支之外还有 ${outsideRecords} 条记录${messagesPart}，` +
+          `这些记录没有进搜索索引，搜不到（首个：${firstOutsidePath}）${outsideHint ? `——${outsideHint}` : ''}`,
+      );
+      coverage?.outsideView.push(adapter.id);
+      coverage?.outsideViewStats.push({
+        provider: adapter.id,
+        sessions: outsideSessions,
+        records: outsideRecords,
+        messages: outsideMessages,
+        ...(outsideHint ? { hint: outsideHint } : {}),
+      });
+    }
     if (unreadable > 0) {
       warnings?.push(`${adapter.id} 有 ${unreadable} 个会话读不出文件状态，索引未更新（首个：${firstUnreadable}）`);
     }
@@ -243,7 +314,14 @@ export async function reindexCwd(
         `${adapter.id} 有 ${occupied} 个会话路径不是普通文件（被同名目录或设备文件占住了），本次未更新其索引（首个：${firstOccupied}）`,
       );
     }
-    if (failed > 0 || writeFailed > 0 || badLineSessions > 0 || badScanFailed > 0 || unreadable > 0 || occupied > 0) {
+    if (
+      failed > 0 ||
+      writeFailed > 0 ||
+      badLineSessions > 0 ||
+      badScanFailed > 0 ||
+      unreadable > 0 ||
+      occupied > 0
+    ) {
       coverage?.incomplete.push(adapter.id);
     }
     let keepFailed = 0;
