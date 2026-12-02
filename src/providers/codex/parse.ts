@@ -191,6 +191,7 @@ async function parseCodexLines(
   const rollback = { markers: 0, invalid: 0, lastLine: 0, lastTurns: 0 };
   // 活动时间线上最后一条被采纳的记录所在行：判断回退标记之后有没有新的对话。
   const lastContentLine = { response: 0, fallback: 0 };
+  const contentRecords = { communication: emptyCommunicationCounts(), realtime: emptyRealtimeCounts() };
   for await (const line of lines) {
     lineIndex += 1;
     const trimmed = line.trim();
@@ -200,6 +201,10 @@ async function parseCodexLines(
     const recordType = typeof r.type === 'string' ? r.type : '';
     if (recordType && !KNOWN_TOP_LEVEL_TYPES.has(recordType)) {
       unknownTopLevel.set(recordType, (unknownTopLevel.get(recordType) ?? 0) + 1);
+      // 这两类已核实含正文，但与 canonical response_item 的重复关系未闭合：
+      // 只在通用未知计数之外再按字段形状分档，不复制 payload、不造轮次。
+      if (recordType === 'inter_agent_communication') classifyInterAgentCommunication(r.payload, contentRecords.communication);
+      else if (recordType === 'realtime_item') classifyRealtimeItem(r.payload, contentRecords.realtime);
       continue;
     }
     const timestamp = typeof r.timestamp === 'string' ? r.timestamp : '';
@@ -488,8 +493,15 @@ async function parseCodexLines(
   }
   if (unknownTopLevel.size) {
     const total = [...unknownTopLevel.values()].reduce((a, b) => a + b, 0);
-    appendCodexDisclosure(active, `Codex 有 ${total} 条未识别的顶层记录（${codexTypeCounts(unknownTopLevel)}），Watch 暂不解析：无法确认其中是否包含对话内容，这些记录没有并入交接，请在来源核对。`);
+    const recognizedContent = (unknownTopLevel.get('inter_agent_communication') ?? 0)
+      + (unknownTopLevel.get('realtime_item') ?? 0);
+    const uncertain = recognizedContent === total
+      ? ''
+      : '无法确认其中是否包含对话内容，';
+    appendCodexDisclosure(active, `Codex 有 ${total} 条未识别的顶层记录（${codexTypeCounts(unknownTopLevel)}），Watch 暂不解析：${uncertain}这些记录没有并入交接，请在来源核对。`);
   }
+  const contentDisclosure = describeRecognizedContentRecords(contentRecords);
+  if (contentDisclosure) appendCodexDisclosure(active, contentDisclosure);
   const placeholders = [
     outputCounts.images ? `工具输出图片 ${outputCounts.images} 项` : '',
     outputCounts.audio ? `工具输出音频 ${outputCounts.audio} 项` : '',
@@ -723,9 +735,11 @@ const IGNORED_ITEMS = new Set(['additional_tools', 'configuration_update', 'comp
  * rollout 顶层记录类型。前三种会被解析；其余是已知辅助记录，有意不单独并入或披露。
  * `token_usage_record` 与 `event_msg.token_count` 同源；retained_context 的问答通常也有
  * response_item 工具结果副本，不据此保证其全部变体都已覆盖。
- * 对账基准：openai/codex rust-v0.173.0 fcff6f6317b5 / main badc482b8163 的
- * history/src/rollout_payload.rs。工具目录、协作触发元数据与风险评分不含对话正文；
- * 含正文的 inter_agent_communication / realtime_item 尚未解析，继续走未知类型披露。
+ * 对账基准：openai/codex rust-v0.173.0 fcff6f6317b5 / 固定主线 21e643d32e5d 的
+ * history/src/rollout_payload.rs（相关文件 blob 与核对时的 main 0d17a47212ee 相同）。
+ * 工具目录、协作触发元数据与风险评分不含对话正文；含正文的
+ * inter_agent_communication / realtime_item 不进这张表，仍计未知顶层总数，
+ * 另由 classifyInterAgentCommunication / classifyRealtimeItem 按字段形状专项计数。
  * 不在表里的类型由 parseCodexSession 计数后走 `appendCodexDisclosure()`。
  */
 const KNOWN_TOP_LEVEL_TYPES = new Set([
@@ -734,6 +748,177 @@ const KNOWN_TOP_LEVEL_TYPES = new Set([
   'dynamic_tools_updated', 'inter_agent_communication_metadata', 'security_risk_score',
 ]);
 const nonemptyString = (value: unknown): string | undefined => typeof value === 'string' && value.trim() ? value : undefined;
+
+type CommunicationCounts = {
+  plaintext: number;
+  encrypted: number;
+  both: number;
+  empty: number;
+  unreadable: number;
+  withMetadata: number;
+};
+type RealtimeCounts = {
+  frameText: number;
+  frameEmpty: number;
+  transcriptText: number;
+  transcriptEmpty: number;
+  turnInputText: number;
+  turnInputEmpty: number;
+  sessionEndText: number;
+  sessionEndEmpty: number;
+  chunkText: number;
+  chunkEmpty: number;
+  lifecycle: number;
+  unknown: number;
+  unrecognizedShape: number;
+  unrecognizedReason: number;
+  unreadable: number;
+};
+const emptyCommunicationCounts = (): CommunicationCounts => ({ plaintext: 0, encrypted: 0, both: 0, empty: 0, unreadable: 0, withMetadata: 0 });
+const emptyRealtimeCounts = (): RealtimeCounts => ({
+  frameText: 0, frameEmpty: 0, transcriptText: 0, transcriptEmpty: 0,
+  turnInputText: 0, turnInputEmpty: 0, sessionEndText: 0, sessionEndEmpty: 0,
+  chunkText: 0, chunkEmpty: 0, lifecycle: 0, unknown: 0, unrecognizedShape: 0, unrecognizedReason: 0, unreadable: 0,
+});
+const hasText = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0;
+
+/**
+ * 顶层协作记录的字段形状。只读固定字段，不读取正文、密文、agent 路径或工具参数。
+ * 明文与密文都存在时上游模型上下文只用密文分支，所以单独成档，不能并进「仅明文」。
+ * 密文按上游 Some 判定：空串和纯空白也算密文，不 trim；非字符串密文无法归类。
+ */
+function classifyInterAgentCommunication(payload: unknown, counts: CommunicationCounts): void {
+  const record = asJsonObject(payload);
+  if (!record || typeof record.author !== 'string' || typeof record.content !== 'string') {
+    counts.unreadable += 1;
+    return;
+  }
+  // 上游遇到 Some(encrypted_content) 就只走密文分支，不 trim：空白串也不是明文。
+  // 非字符串的密文字段无法按这个契约归类，不能再说成「仅明文」。
+  if (record.encrypted_content !== undefined && typeof record.encrypted_content !== 'string') {
+    counts.unreadable += 1;
+    return;
+  }
+  const encrypted = typeof record.encrypted_content === 'string';
+  const plaintext = hasText(record.content);
+  if (encrypted && plaintext) counts.both += 1;
+  else if (encrypted) counts.encrypted += 1;
+  else if (plaintext) counts.plaintext += 1;
+  else counts.empty += 1;
+  if (asJsonObject(record.internal_chat_message_metadata_passthrough)) counts.withMetadata += 1;
+}
+
+const REALTIME_LIFECYCLE = new Set(['realtime_session_started', 'realtime_session_closed', 'bem_item_promoted']);
+
+/** 顶层实时记录的子类型形状。未知子类型只计数，原始子类型名可能含控制字符或正文，不进入披露。 */
+function classifyRealtimeItem(payload: unknown, counts: RealtimeCounts): void {
+  const record = asJsonObject(payload);
+  const subtype = typeof record?.type === 'string' ? record.type : '';
+  if (!record || !subtype) {
+    counts.unreadable += 1;
+    return;
+  }
+  if (REALTIME_LIFECYCLE.has(subtype)) {
+    counts.lifecycle += 1;
+    return;
+  }
+  if (subtype === 'frame') {
+    const channels = asJsonObject(record.channels);
+    const transcript = asJsonObject(channels?.voice_transcript);
+    if (!channels || !transcript) {
+      counts.unrecognizedShape += 1;
+      return;
+    }
+    if (typeof transcript.text !== 'string') counts.unreadable += 1;
+    else if (hasText(transcript.text)) counts.frameText += 1;
+    else counts.frameEmpty += 1;
+    return;
+  }
+  if (subtype === 'transcript_segment') {
+    if (typeof record.text !== 'string') counts.unreadable += 1;
+    else if (hasText(record.text)) counts.transcriptText += 1;
+    else counts.transcriptEmpty += 1;
+    return;
+  }
+  if (subtype === 'turn_input_accepted') {
+    if (typeof record.input !== 'string') counts.unreadable += 1;
+    else if (hasText(record.input)) counts.turnInputText += 1;
+    else counts.turnInputEmpty += 1;
+    return;
+  }
+  if (subtype === 'session_input_saved') {
+    if (record.reason !== 'session_end' && record.reason !== 'chunk') {
+      counts.unrecognizedReason += 1;
+      return;
+    }
+    if (typeof record.input !== 'string') {
+      counts.unreadable += 1;
+      return;
+    }
+    const filled = hasText(record.input);
+    if (record.reason === 'session_end') counts[filled ? 'sessionEndText' : 'sessionEndEmpty'] += 1;
+    else counts[filled ? 'chunkText' : 'chunkEmpty'] += 1;
+    return;
+  }
+  counts.unknown += 1;
+}
+
+function countParts(parts: Array<[number, string]>): string {
+  return parts.filter(([count]) => count > 0).map(([count, label]) => `${label}${count}`).join('、');
+}
+
+/**
+ * 已核实的两类顶层记录说明。计数来自字段形状，不代表 Watch 已还原上游当前上下文：
+ * 旧版协作记录可能与 response_item 的 agent_message 重复；实时输入的 turn_input_accepted
+ * 与 chunk 是 canonical response_item 的投影，只有 session_end 没有这份副本。
+ */
+function describeRecognizedContentRecords(records: { communication: CommunicationCounts; realtime: RealtimeCounts }): string {
+  const communication = records.communication;
+  const communicationTotal = communication.plaintext + communication.encrypted + communication.both + communication.empty + communication.unreadable;
+  const realtime = records.realtime;
+  const realtimeText = countParts([
+    [realtime.frameText, 'frame '],
+    [realtime.transcriptText, 'transcript_segment '],
+    [realtime.turnInputText, 'turn_input_accepted '],
+    [realtime.sessionEndText, 'session_input_saved（session_end）'],
+    [realtime.chunkText, 'session_input_saved（chunk）'],
+  ]);
+  const realtimeEmpty = countParts([
+    [realtime.frameEmpty, 'frame '],
+    [realtime.transcriptEmpty, 'transcript_segment '],
+    [realtime.turnInputEmpty, 'turn_input_accepted '],
+    [realtime.sessionEndEmpty, 'session_input_saved（session_end）'],
+    [realtime.chunkEmpty, 'session_input_saved（chunk）'],
+  ]);
+  const realtimeTextTotal = realtime.frameText + realtime.transcriptText + realtime.turnInputText
+    + realtime.sessionEndText + realtime.chunkText;
+  const realtimeEmptyTotal = realtime.frameEmpty + realtime.transcriptEmpty + realtime.turnInputEmpty
+    + realtime.sessionEndEmpty + realtime.chunkEmpty;
+  const realtimeTotal = realtimeTextTotal + realtimeEmptyTotal + realtime.lifecycle + realtime.unknown
+    + realtime.unrecognizedShape + realtime.unrecognizedReason + realtime.unreadable;
+  const sections = [
+    communicationTotal ? `inter_agent_communication ${communicationTotal} 条（${countParts([
+      [communication.plaintext, '仅明文 '],
+      [communication.encrypted, '仅密文 '],
+      [communication.both, '明文与密文都有 '],
+      [communication.empty, '正文为空 '],
+      [communication.unreadable, 'payload 不可解析 '],
+    ])}${communication.withMetadata ? `；另有 ${communication.withMetadata} 条带协作元数据` : ''}）` : '',
+    realtimeTotal ? `realtime_item ${realtimeTotal} 条（${[
+      realtimeText ? `含正文 ${realtimeTextTotal}：${realtimeText}` : '',
+      realtimeEmpty ? `正文为空 ${realtimeEmptyTotal}：${realtimeEmpty}` : '',
+      realtime.lifecycle ? `仅生命周期或展示 ${realtime.lifecycle}` : '',
+      realtime.unknown ? `未知子类型 ${realtime.unknown}` : '',
+      realtime.unrecognizedShape ? `已知子类型但形状无法归类 ${realtime.unrecognizedShape}` : '',
+      realtime.unrecognizedReason ? `未识别的保存原因 ${realtime.unrecognizedReason}` : '',
+      realtime.unreadable ? `payload 不可解析 ${realtime.unreadable}` : '',
+    ].filter(Boolean).join('；')}）` : '',
+  ].filter(Boolean);
+  if (!sections.length) return '';
+  return `其中 ${sections.join('；')}。这些顶层记录本身没有并入交接：` +
+    '旧版协作记录可能与 response_item 的 agent_message 重复，实时输入里的 turn_input_accepted 与 session_input_saved（chunk）是 canonical response_item 的投影；' +
+    '只有 session_input_saved（session_end）没有这份副本。同内容若已有 response_item，仍按既有逻辑处理，不能据此认为正文一定丢失或已完整进入当前上下文。';
+}
 
 function processItem(p: Record<string, unknown>, timestamp: string): CodexItem {
   const base = { timestamp, provider: 'codex' as const };
