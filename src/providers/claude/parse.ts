@@ -55,7 +55,10 @@ const KNOWN_TOP_LEVEL_TYPES = new Set([
   'summary',
   // 会话状态 / 标题 / 队列与恢复指针。
   'queue-operation', 'last-prompt', 'ai-title', 'custom-title', 'agent-name', 'pr-link',
-  'mode', 'permission-mode', 'atis-latch',
+  'mode', 'permission-mode',
+  // 代码模式开关：本机 2.1.325 / 2.1.332 / 2.1.333 都以 always 写入会话文件。
+  // 已核对的字段是布尔 replMode、可选 cloudsOnly 与 typedEvents，不含对话正文。
+  'repl-mode', 'atis-latch',
   // 文件检查点（Claude Code 自己的回退状态）。
   'file-history-snapshot', 'file-history-delta',
   // 请求遥测：params / message 是已由 user / assistant 记录承载的请求副本，不重复并入。
