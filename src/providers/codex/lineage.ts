@@ -10,7 +10,7 @@ import {
   isMissingPathError,
 } from '../../core/read-text.js';
 import { parseRolloutFileName } from './build.js';
-import { iterateRolloutLines } from './compressed.js';
+import { iterateRolloutLines, iterateRolloutLinesWithOffsets } from './compressed.js';
 
 /**
  * Codex 的 paginated 分片历史（`history_mode: "paginated"`）。
@@ -52,6 +52,7 @@ export type CodexLineageIssueKind =
   | 'unreadable-parent'
   | 'cycle'
   | 'parent-short'
+  | 'parent-cutoff-inside-line'
   | 'unreadable-segment'
   | 'unreadable-leaf'
   | 'scan-failed'
@@ -225,7 +226,8 @@ function lineageKindLabel(kind: CodexLineageIssueKind): string {
     case 'missing-parent': return '找不到更早的分片';
     case 'unreadable-parent': return '更早的分片读不出来';
     case 'cycle': return '分片引用成环';
-    case 'parent-short': return '更早的分片比记录的截止点短';
+    case 'parent-short': return '更早的分片未完整覆盖截止点';
+    case 'parent-cutoff-inside-line': return '更早的分片存在行内截止点';
     case 'unreadable-segment': return '更早的分片读到一半失败';
     case 'unreadable-leaf': return '当前分片的 session_meta 读不出来';
     case 'scan-failed': return '扫描 Codex 会话目录时有不完整';
@@ -499,52 +501,50 @@ export class CodexLineageReader {
     }
     let bytes = 0;
     let lastOrdinal: number | null = null;
-    let stoppedAtCutoff = false;
-    for await (const line of iterateRolloutLines(segment.filePath)) {
+    let jumpedToCutoff = false;
+    let stoppedInsideLine = false;
+    for await (const { line, endByteOffset } of iterateRolloutLinesWithOffsets(segment.filePath)) {
       const trimmed = line.trim();
-      if (!trimmed) {
-        yield line;
-        continue;
-      }
-      const record = parseJsonObject(trimmed);
-      const ordinal = finiteNonNegativeInteger(record?.ordinal);
+      const ordinal = trimmed ? finiteNonNegativeInteger(parseJsonObject(trimmed)?.ordinal) : null;
       if (ordinal !== null) {
         if (ordinal >= cutoff.endOrdinalExclusive) {
-          stoppedAtCutoff = true;
+          jumpedToCutoff = true;
           break;
         }
         lastOrdinal = ordinal;
-        yield line;
-        continue;
-      }
-      const next = bytes + Buffer.byteLength(line, 'utf8') + 1;
-      if (next > cutoff.endByteOffset) {
-        stoppedAtCutoff = true;
+      } else if (endByteOffset > cutoff.endByteOffset) {
+        if (!stoppedInsideLine && bytes < cutoff.endByteOffset) {
+          stoppedInsideLine = true;
+          this.issues.push({
+            kind: 'parent-cutoff-inside-line',
+            detail: `第 ${cutoff.endByteOffset} 字节的截止点落在无编号行内，没有并入该行`,
+            filePath: segment.filePath,
+          });
+        }
+        // 尚未覆盖编号截止点时，要继续找编号，但截止点外的无编号行不进入投影。
+        if ((lastOrdinal ?? -1) + 1 < cutoff.endOrdinalExclusive) continue;
         break;
       }
-      bytes = next;
+      bytes = endByteOffset;
       yield line;
     }
     if (isLeaf) return;
     const covered = lastOrdinal !== null
-      ? cutoff.endOrdinalExclusive === 0 || lastOrdinal + 1 >= cutoff.endOrdinalExclusive
-      : bytes >= cutoff.endByteOffset;
+      ? lastOrdinal + 1 >= cutoff.endOrdinalExclusive
+      : stoppedInsideLine || bytes >= cutoff.endByteOffset;
     if (covered) return;
     const detail = lastOrdinal !== null
-      ? (stoppedAtCutoff
-          ? `更早的分片在 ordinal ${lastOrdinal} 之后直接跳到截止点 ${cutoff.endOrdinalExclusive} 之后，中间有缺口`
+      ? (jumpedToCutoff
+          ? `更早的分片在 ordinal ${lastOrdinal} 之后直接跳到保留范围之外，未覆盖到截止点 ${cutoff.endOrdinalExclusive}`
           : `更早的分片只到 ordinal ${lastOrdinal}，没有覆盖到截止点 ${cutoff.endOrdinalExclusive}（应保留到该 ordinal 之前）`)
-      : (stoppedAtCutoff
-          ? `更早的分片只覆盖到第 ${bytes} 字节，截止点是第 ${cutoff.endByteOffset} 字节，中间有缺口`
-          : `更早的分片只有第 ${bytes} 字节，没有覆盖到截止点第 ${cutoff.endByteOffset} 字节（文件可能被截断）`);
+      : `更早的分片只读到第 ${bytes} 字节，没有覆盖到截止点第 ${cutoff.endByteOffset} 字节（文件可能被截断）`;
     this.issues.push({ kind: 'parent-short', detail, filePath: segment.filePath });
   }
 }
 
 /** 坏行统计按整条分片链扫描；祖先读不出来时返回 error（调用方披露为「统计可能偏少」）。 */
 export async function scanCodexLineageBadLines(filePath: string): Promise<BadLinesScan> {
-  // 这里**刻意独立开流**，不复用 parse 的 `scanCodexRolloutHeader` 剩余流：
-  // 扫描是诊断路径，独立快照才能发现「parse 之后文件被删 / 被换掉」。
+  // 独立重读，以便发现解析后发生的读取故障；不保证两次读取来自同一快照。
   const lineage = await resolveCodexLineage(filePath);
   if (lineage.segments.length === 1 && lineage.issues.length === 0) {
     return scanUnparsableLines(iterateRolloutLines(filePath), filePath);

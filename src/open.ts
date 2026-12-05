@@ -1707,12 +1707,11 @@ function warnResumeTargetUnfinished(
 }
 
 /**
- * 来源会话的坏行扫描：压缩 Codex 副本必须走 adapter-aware 的解压+分页投影，
- * 只认 `.jsonl` 的 `scanUnparsableJsonLines()` 会把 `.jsonl.zst` 恒判成 0 行。
- * 目标侧走各自原有的扫描（见 `warnTargetBadLines`），这里只替换三个来源入口。
+ * 来源会话的坏行扫描优先由适配器完成：明文 Codex 链尾也可能引用更早的分片。
+ * 目标侧仍走原有扫描（见 `warnTargetBadLines`）。
  */
 async function scanSourceBadLines(ref: SessionRef, adapter: ProviderAdapter): Promise<BadLinesScan> {
-  if (isCompressedSessionPath(ref.filePath) && adapter.scanBadLines) {
+  if (adapter.scanBadLines) {
     return adapter.scanBadLines(ref);
   }
   return scanUnparsableJsonLines(ref.filePath, { allowMissing: false });

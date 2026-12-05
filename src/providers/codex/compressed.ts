@@ -1,4 +1,4 @@
-import { StringDecoder } from 'node:string_decoder';
+import { createReadStream } from 'node:fs';
 import type { Transform } from 'node:stream';
 import * as zlib from 'node:zlib';
 import { escapeControlChars } from '../../core/display.js';
@@ -59,34 +59,96 @@ function wrapDecompressError(filePath: string, error: unknown): Error {
   );
 }
 
-async function* iterateCompressedLines(filePath: string): AsyncGenerator<string> {
+type RolloutLinePosition = {
+  line: string;
+  /** 从文件开头（压缩输入从解压后的开头）起计，包含该行实际存在的换行。 */
+  endByteOffset: number;
+};
+
+function decodeLine(bytes: Buffer): string {
+  const end = bytes.at(-1) === 0x0d ? bytes.length - 1 : bytes.length;
+  return bytes.toString('utf8', 0, end);
+}
+
+async function* linesWithOffsets(chunks: AsyncIterable<Buffer>, acceptBareCr = false): AsyncGenerator<RolloutLinePosition> {
+  let chunkOffset = 0;
+  let pending: Buffer[] = [];
+  let pendingBytes = 0;
+  let lineBeforeTrailingCr: string | undefined;
+  function takeLine(tail: Buffer): string {
+    // 先拼完整行的字节，再解码；UTF-8 字符可能跨读块或 zstd 帧。
+    if (pendingBytes === 0) return decodeLine(tail);
+    pending.push(tail);
+    const line = decodeLine(Buffer.concat(pending, pendingBytes + tail.length));
+    pending = [];
+    pendingBytes = 0;
+    return line;
+  }
+  for await (const chunk of chunks) {
+    if (chunk.length === 0) continue;
+    let start = 0;
+    // 明文原先用 readline，除 LF 和 CRLF 外也支持裸 CR。块尾 CR 要等下个字节才能确定长度。
+    if (lineBeforeTrailingCr !== undefined) {
+      if (chunk[0] === 0x0a) start = 1;
+      yield { line: lineBeforeTrailingCr, endByteOffset: chunkOffset + start };
+      lineBeforeTrailingCr = undefined;
+    }
+    let lf = chunk.indexOf(0x0a, start);
+    let cr = acceptBareCr ? chunk.indexOf(0x0d, start) : -1;
+    while (lf !== -1 || cr !== -1) {
+      const atCr = cr !== -1 && (lf === -1 || cr < lf);
+      const delimiter = atCr ? cr : lf;
+      // CR 也放进解码范围，让 decodeLine 只剥掉作为行尾的那一个 CR。
+      const line = takeLine(chunk.subarray(start, delimiter + Number(atCr)));
+      start = delimiter + 1;
+      if (atCr && start === chunk.length) {
+        lineBeforeTrailingCr = line;
+        break;
+      }
+      if (atCr && chunk[start] === 0x0a) start++;
+      yield { line, endByteOffset: chunkOffset + start };
+      if (lf !== -1 && lf < start) lf = chunk.indexOf(0x0a, start);
+      if (cr !== -1 && cr < start) cr = chunk.indexOf(0x0d, start);
+    }
+    if (start < chunk.length) {
+      pending.push(chunk.subarray(start));
+      pendingBytes += chunk.length - start;
+    }
+    chunkOffset += chunk.length;
+  }
+  if (lineBeforeTrailingCr !== undefined) {
+    yield { line: lineBeforeTrailingCr, endByteOffset: chunkOffset };
+  } else if (pendingBytes > 0) {
+    yield { line: decodeLine(Buffer.concat(pending, pendingBytes)), endByteOffset: chunkOffset };
+  }
+}
+
+/** 按实际字节位置读取祖先；不会从已解码的字符串反推源文件长度。 */
+export async function* iterateRolloutLinesWithOffsets(filePath: string): AsyncGenerator<RolloutLinePosition> {
+  if (!isCompressedRolloutPath(filePath)) {
+    const stream = createReadStream(filePath);
+    try {
+      yield* linesWithOffsets(stream, true);
+    } finally {
+      stream.destroy();
+    }
+    return;
+  }
   const factory = zstdDecompressorFactory();
   if (!factory) {
     throw new CodexCompressedReadError(
       `无法读取 Codex 压缩会话 ${escapeControlChars(filePath)}：${compressedRolloutSupport().reason}`,
     );
   }
-  // 逐帧遍历 + 逐帧解压（第 674 轮）：Node 24.22 之前只解第一帧且不报错，24.20 之前
-  // 帧被截断时还会静默返回半份输出。分行自己用 StringDecoder 处理跨 chunk 的多字节
-  // 字符；readline 对输入流错误的转发依赖监听器，换成生成器后错误会直接抛给调用方。
   try {
-    const decoder = new StringDecoder('utf8');
-    let buffer = '';
-    for await (const chunk of decodeZstdFrames(filePath, factory)) {
-      buffer += decoder.write(chunk);
-      let index = buffer.indexOf('\n');
-      while (index >= 0) {
-        const line = buffer.slice(0, index);
-        buffer = buffer.slice(index + 1);
-        yield line.endsWith('\r') ? line.slice(0, -1) : line;
-        index = buffer.indexOf('\n');
-      }
-    }
-    buffer += decoder.end();
-    if (buffer.length > 0) yield buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+    yield* linesWithOffsets(decodeZstdFrames(filePath, factory));
   } catch (error) {
     throw wrapDecompressError(filePath, error);
   }
+}
+
+async function* iterateCompressedLines(filePath: string): AsyncGenerator<string> {
+  for await (const { line } of iterateRolloutLinesWithOffsets(filePath)) yield line;
 }
 
 /** 逐行读取 rollout：普通 `.jsonl` 仍走公共流式实现，`.jsonl.zst` 流式解压，不整份读入内存。 */

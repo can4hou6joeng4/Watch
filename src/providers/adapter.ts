@@ -398,9 +398,9 @@ export interface ProviderAdapter {
    * 可选：统计这份会话里有多少非空行不是合法 JSON 对象。
    *
    * 缺省由调用方走 `scanUnparsableJsonLines(ref.filePath)`，只处理明文 `.jsonl`。
-   * 容器不是明文 JSONL 的适配器（目前是 Codex 的 `.jsonl.zst`）必须自己实现：
-   * 流式解压后交给 `scanUnparsableLines()`，不得返回 0 冒充「没有坏行」。
-   * 搜索索引据此披露「这些内容没有进索引」，与 `prompt` / `usage` 同一判据。
+   * 实际读取范围不是单个明文 JSONL 文件时须自己实现：Codex 按分页祖先的保留前缀投影，
+   * 遇 `.jsonl.zst` 则流式解压。扫描不完整时返回原因和已确认的计数，不得把未知报成 0 行。
+   * 搜索、交接与 `prompt` 据此披露解析时跳过的内容。
    */
   scanBadLines?(ref: SessionRef): Promise<BadLinesScan>;
 

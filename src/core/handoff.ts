@@ -3072,10 +3072,9 @@ export async function handoff(
   }
   // 各家 parse 对坏行一律跳过：跳过的内容既不在 turns 里，也不会被 round-trip 查出（两边都按解析结果比），
   // 不主动扫一遍就会把「少了几轮」当成完整交接。
-  // `.jsonl.zst` 不能按明文逐行扫：核心扫描器只处理 `.jsonl`，会安静返回 0，把「没数过」当成
-  // 「没有坏行」。适配器声明了 `scanBadLines` 的（Codex 走流式解压）就用它，其余路径仍走原扫描。
+  // 来源由适配器决定实际扫描范围：明文链尾也可能引用更早的 Codex 分片。
   const sourceBadScan =
-    isCompressedSessionPath(sourceTip.ref.filePath) && source.scanBadLines
+    source.scanBadLines
       ? await source.scanBadLines(sourceTip.ref)
       : await scanUnparsableJsonLines(sourceTip.ref.filePath, { allowMissing: false });
   if (sourceBadScan.count > 0) {
