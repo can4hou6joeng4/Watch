@@ -501,21 +501,48 @@ export class CodexLineageReader {
     }
     let bytes = 0;
     let lastOrdinal: number | null = null;
-    let jumpedToCutoff = false;
     let stoppedInsideLine = false;
     let sawOrdinal = false;
+    let coveredByOrdinal = false;
+    // 覆盖判断按“去重后已见编号是否填满 [起始编号, 截止点)”来做：只看最大编号 +1
+    // 会把 0、2、1 这类乱序序列误判成已覆盖，从而丢掉仍在范围内的记录。
+    const seenOrdinals = new Set<number>();
+    let ordinalCoverageStart: number | null = segment.header.firstOrdinal;
     let stoppedForByteCutoff = false;
+    // 只有「首行声明了起始编号、此前编号严格递增且去重后连续」时，才能把
+    // 「覆盖完成 + 读满字节前缀」当作停止依据：Codex 的顺序写入保证越界编号之后
+    // 不会再有范围内记录。首行没有 ordinal，或已读到重复 / 更低编号 / 越界编号时，
+    // 分片已经不符合那个前提，改为只按编号过滤扫描到末尾，避免静默丢掉仍在范围内的记录。
+    let ordinalTrusted = segment.header.firstOrdinal !== null;
     for await (const { line, endByteOffset } of iterateRolloutLinesWithOffsets(segment.filePath)) {
       const trimmed = line.trim();
       const ordinal = trimmed ? finiteNonNegativeInteger(parseJsonObject(trimmed)?.ordinal) : null;
       if (ordinal !== null) {
+        // 编号与字节前缀都读满后才能停：字节前缀内还可能有乱序 / 重复的合法编号。
+        if (ordinalTrusted && coveredByOrdinal && bytes >= cutoff.endByteOffset) break;
         if (ordinal >= cutoff.endOrdinalExclusive) {
-          if (sawOrdinal) jumpedToCutoff = true;
-          break;
+          // 可信序列在编号与字节前缀都读满后遇到越界编号即可停；否则说明这份分片
+          // 与顺序写入的形状不符，改全量扫描（后续仍可能有范围内的编号）。
+          if (ordinalTrusted && coveredByOrdinal && bytes >= cutoff.endByteOffset) break;
+          ordinalTrusted = false;
+          continue;
         }
         sawOrdinal = true;
         lastOrdinal = ordinal;
+        // 首行没有顶层 ordinal 时（旧样本），以本段实际出现的第一个编号为起点；
+        // 否则以文件声明的编号起点为准，避免把缺失的起始编号当成已覆盖。
+        if (ordinalCoverageStart === null) {
+          ordinalCoverageStart = ordinal;
+        } else if (ordinal < ordinalCoverageStart) {
+          ordinalCoverageStart = ordinal;
+          ordinalTrusted = false;
+        }
+        if (seenOrdinals.has(ordinal)) ordinalTrusted = false;
+        seenOrdinals.add(ordinal);
+        coveredByOrdinal =
+          seenOrdinals.size >= cutoff.endOrdinalExclusive - ordinalCoverageStart;
       } else if (endByteOffset > cutoff.endByteOffset) {
+        // 行内截止是诊断事实：即使之前已见过有效 ordinal，也要披露这一行没有并入。
         if (!stoppedInsideLine && bytes < cutoff.endByteOffset) {
           stoppedInsideLine = true;
           this.issues.push({
@@ -524,31 +551,33 @@ export class CodexLineageReader {
             filePath: segment.filePath,
           });
         }
-        // 前缀已按完整行读完且从未见到编号时，字节截止点就是这一段的完整边界；
-        // 读到此处即可停，不应再解压被舍弃的尾部。若截止落在无编号行内（bytes 尚未
-        // 覆盖到截止点），仍要继续找后续编号，不能被前面的无编号坏行挡住。
-        if (!sawOrdinal && bytes >= cutoff.endByteOffset) {
+        // 有编号时以 ordinal 为准；字节截止只是诊断线索，避免无编号坏行挡住后续编号。
+        // 可信序列覆盖完成就停，别再解压尾部；否则继续找范围内的编号。
+        if (sawOrdinal) {
+          if (ordinalTrusted && coveredByOrdinal) break;
+          continue;
+        }
+        // 纯字节祖先读满完整行前缀后，字节截止就是这一段的有效边界，不再解压舍弃尾部；
+        // 截止落在无编号行内时仍继续找编号，不能把「行内」误当成「已读满」。
+        if (bytes >= cutoff.endByteOffset) {
           stoppedForByteCutoff = true;
           break;
         }
-        // 已见到编号时字节截止只是诊断线索：混合分片仍须继续找编号，否则前面的
-        // 无编号坏行会挡住本应保留的后续记录；此时字节溢出只作披露，不当作完成。
-        if (endByteOffset > cutoff.endByteOffset && (lastOrdinal ?? -1) + 1 < cutoff.endOrdinalExclusive) continue;
-        break;
+        continue;
       }
       bytes = endByteOffset;
       yield line;
+      // 编号范围与字节前缀都已读满、且序列仍可信时才停：否则可能丢掉仍在范围内的记录，
+      // 也会让行内截止披露失去依据。
+      if (ordinalTrusted && coveredByOrdinal && bytes >= cutoff.endByteOffset) break;
     }
     if (isLeaf) return;
-    if (stoppedForByteCutoff) return;
-    const covered = lastOrdinal !== null
-      ? lastOrdinal + 1 >= cutoff.endOrdinalExclusive
-      : stoppedInsideLine || bytes >= cutoff.endByteOffset;
-    if (covered) return;
+    if (stoppedForByteCutoff || coveredByOrdinal) return;
+    // 见过编号后就不能再用「最大编号 +1」兜底：覆盖集合已判定不完整时，
+    // 0、2 缺 1 这类缺口必须披露 parent-short，不能被末条编号掩盖。
+    if (lastOrdinal === null && (stoppedInsideLine || bytes >= cutoff.endByteOffset)) return;
     const detail = lastOrdinal !== null
-      ? (jumpedToCutoff
-          ? `更早的分片在 ordinal ${lastOrdinal} 之后直接跳到保留范围之外，未覆盖到截止点 ${cutoff.endOrdinalExclusive}`
-          : `更早的分片只到 ordinal ${lastOrdinal}，没有覆盖到截止点 ${cutoff.endOrdinalExclusive}（应保留到该 ordinal 之前）`)
+      ? `更早的分片只到 ordinal ${lastOrdinal}，没有覆盖到截止点 ${cutoff.endOrdinalExclusive}（应保留到该 ordinal 之前）`
       : `更早的分片只读到第 ${bytes} 字节，没有覆盖到截止点第 ${cutoff.endByteOffset} 字节（文件可能被截断）`;
     this.issues.push({ kind: 'parent-short', detail, filePath: segment.filePath });
   }
