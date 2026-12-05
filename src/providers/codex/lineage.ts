@@ -503,14 +503,17 @@ export class CodexLineageReader {
     let lastOrdinal: number | null = null;
     let jumpedToCutoff = false;
     let stoppedInsideLine = false;
+    let sawOrdinal = false;
+    let stoppedForByteCutoff = false;
     for await (const { line, endByteOffset } of iterateRolloutLinesWithOffsets(segment.filePath)) {
       const trimmed = line.trim();
       const ordinal = trimmed ? finiteNonNegativeInteger(parseJsonObject(trimmed)?.ordinal) : null;
       if (ordinal !== null) {
         if (ordinal >= cutoff.endOrdinalExclusive) {
-          jumpedToCutoff = true;
+          if (sawOrdinal) jumpedToCutoff = true;
           break;
         }
+        sawOrdinal = true;
         lastOrdinal = ordinal;
       } else if (endByteOffset > cutoff.endByteOffset) {
         if (!stoppedInsideLine && bytes < cutoff.endByteOffset) {
@@ -521,14 +524,23 @@ export class CodexLineageReader {
             filePath: segment.filePath,
           });
         }
-        // 尚未覆盖编号截止点时，要继续找编号，但截止点外的无编号行不进入投影。
-        if ((lastOrdinal ?? -1) + 1 < cutoff.endOrdinalExclusive) continue;
+        // 前缀已按完整行读完且从未见到编号时，字节截止点就是这一段的完整边界；
+        // 读到此处即可停，不应再解压被舍弃的尾部。若截止落在无编号行内（bytes 尚未
+        // 覆盖到截止点），仍要继续找后续编号，不能被前面的无编号坏行挡住。
+        if (!sawOrdinal && bytes >= cutoff.endByteOffset) {
+          stoppedForByteCutoff = true;
+          break;
+        }
+        // 已见到编号时字节截止只是诊断线索：混合分片仍须继续找编号，否则前面的
+        // 无编号坏行会挡住本应保留的后续记录；此时字节溢出只作披露，不当作完成。
+        if (endByteOffset > cutoff.endByteOffset && (lastOrdinal ?? -1) + 1 < cutoff.endOrdinalExclusive) continue;
         break;
       }
       bytes = endByteOffset;
       yield line;
     }
     if (isLeaf) return;
+    if (stoppedForByteCutoff) return;
     const covered = lastOrdinal !== null
       ? lastOrdinal + 1 >= cutoff.endOrdinalExclusive
       : stoppedInsideLine || bytes >= cutoff.endByteOffset;
