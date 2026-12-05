@@ -454,13 +454,13 @@ for (const { page, html } of renderedPages) {
 const notFound = Object.entries(publishedLocales).map(([locale, meta]) => { const t = content[locale]; return `<section lang="${meta.hreflang}"><span class="eyebrow">404 / NOT FOUND</span><h1>${t.notFound}</h1><p>${t.notFoundText}</p><a href="${meta.path}" class="primary-button">${t.back}${icon('arrow-right')}</a></section>`; }).join('');
 writeIfChanged(path.join(site, '404.html'), `<!DOCTYPE html><html lang="${publishedLocales.zh.hreflang}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>404 · Watch</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.ico" sizes="any"></head><body class="not-found"><a class="brand" href="/"><img class="brand-mark" src="/watch-mark.svg" alt="" width="30" height="15">Watch</a><main>${notFound}</main></body></html>`);
 writeIfChanged(path.join(site, 'sitemap.xml'), sitemap);
-function generateLlmsFull({ guides, siteUrl, maintainer, siteDate }) {
+function generateLlmsFull({ guides, siteUrl, maintainer, siteDate, packageVersion }) {
   const lines = [
     '# Watch · 值更 (AgentRelay) — Full Context for AI Search & LLMs',
     '',
     `> Canonical Site: ${siteUrl}/ (zh-CN) | ${siteUrl}/en/ (en)`,
     `> Author: ${maintainer.name} (${maintainer.url})`,
-    `> Generated: ${siteDate}. License: MIT`,
+    `Version: ${packageVersion}. Generated: ${siteDate}. License: MIT`,
     '',
     '---',
     '',
@@ -521,7 +521,7 @@ function generateLlmsFull({ guides, siteUrl, maintainer, siteDate }) {
 
 // 版本、日期由构建注入；两个 AI 阅读入口共用同一份接力路径决策表。
 writeIfChanged(path.join(site, 'llms.txt'), llmsText);
-writeIfChanged(path.join(site, 'llms-full.txt'), generateLlmsFull({ guides, siteUrl, maintainer, siteDate }));
+writeIfChanged(path.join(site, 'llms-full.txt'), generateLlmsFull({ guides, siteUrl, maintainer, siteDate, packageVersion }));
 const headers = fs.readFileSync(path.join(site, '_headers'), 'utf8').split(/\n(?=\/)/).filter((block) => !/^\/[a-z-]+\/\*\n  ! Content-Language/.test(block)).join('\n').trimEnd();
 writeIfChanged(path.join(site, '_headers'), `${headers}\n${Object.entries(publishedLocales).filter(([locale]) => publishedLocales[locale].path !== '/').map(([, meta]) => `\n${meta.path}*\n  ! Content-Language\n  Content-Language: ${meta.hreflang}`).join('')}\n`);
 console.log(`Generated ${pageManifest.length} canonical pages, sitemap, 404, llms-full.txt, shared CSS, Lucide sprites and provider assets.`);

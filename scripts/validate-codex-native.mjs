@@ -9,6 +9,9 @@ import { parseArgs } from 'node:util';
 import path from 'node:path';
 import { createIsolatedEnvironment } from './lib/isolated-environment.mjs';
 import { directoryDigest } from './lib/directory-digest.mjs';
+import { escapeControlChars } from '../src/core/display.ts';
+import { clipCodePoints } from '../src/core/display.ts';
+import { createCredentialCollector, maskCredentials } from '../src/core/credential-mask.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const { values, positionals } = parseArgs({
@@ -56,12 +59,22 @@ function desktopProcessRunning() {
 }
 report.desktopProcessRunningAtStart = desktopProcessRunning();
 
+function diagnosticDetail(value, limit = 8000) {
+  if (value == null) return '';
+  // 诊断会写进 docs/evidence/*.json 并打印到终端：先按码点截断、编码JSON单一行，
+  // 再掩码固定格式的凭据并替换临时根，最后转义控制字符；不能把原始 stderr 原样落盘。
+  const normalized = JSON.stringify(String(value)).replaceAll(isolated.root, '<temporary>').trim();
+  const masked = maskCredentials(normalized, createCredentialCollector());
+  return escapeControlChars(clipCodePoints(masked, limit).text);
+}
+
 async function runWatch(args, env) {
   const processGroup = process.platform !== 'win32';
   const cli = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'import-codex', ...args, '--json'], {
     cwd: repo, env, detached: processGroup, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
+  let cliStderr = '';
   let timedOut = false;
   const stop = (signal) => {
     try {
@@ -75,16 +88,32 @@ async function runWatch(args, env) {
     stdout += chunk.toString();
     if (stdout.length > 1024 * 1024) stop('SIGTERM');
   });
-  cli.stderr.resume();
+  cli.stderr.on('data', (chunk) => { cliStderr = (cliStderr + chunk.toString()).slice(-8000); });
+  // 原生验收的退出状态属于证据，不因为某一步非零就丢弃 CLI 的结构化结果：
+  // 调用点还要核对 confirm 被写前守卫拦下时 status 仍是 prepared、目录摘要不变。
+  const withCliDiagnostics = (message) => {
+    const detail = diagnosticDetail(cliStderr);
+    return detail ? `${message}\nWatch CLI stderr: ${detail}` : message;
+  };
+  const fail = (reason) => {
+    throw new Error(withCliDiagnostics(reason));
+  };
   try {
     const code = await new Promise((resolve, reject) => {
-      cli.once('error', () => reject(new Error('Cannot start the Watch CLI')));
+      cli.once('error', () => reject(new Error(withCliDiagnostics('Cannot start the Watch CLI'))));
       cli.once('close', (code) => resolve(code));
     });
-    assert.ok(!timedOut, 'Watch CLI timed out; its import outcome is uncertain');
+    assert.ok(!timedOut, withCliDiagnostics('Watch CLI timed out; its import outcome is uncertain'));
     const output = stdout.trim().split('\n');
-    assert.equal(output.length, 1, 'Expected one CLI JSON response');
-    return { code, result: JSON.parse(output[0]) };
+    if (output.length !== 1) fail('Expected one CLI JSON response');
+    let result;
+    try {
+      result = JSON.parse(output[0]);
+    } catch {
+      fail('Watch CLI returned invalid JSON');
+    }
+    if (typeof result !== 'object' || result === null || Array.isArray(result)) fail('Watch CLI JSON response must be an object');
+    return { code, result };
   } finally {
     clearTimeout(timer);
     clearTimeout(forceKill);
@@ -224,7 +253,13 @@ try {
       implementation.update(file).update('\0').update(await readFile(path.join(repo, file)));
     }
     report.implementationSha256 = implementation.digest('hex');
-    report.watchCommit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).stdout.trim();
+    const commit = spawnSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repo, env: { ...isolated.env, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', timeout: 10_000,
+    });
+    assert.equal(commit.status, 0, `Cannot read Watch commit: ${diagnosticDetail(commit.error?.message ?? commit.stderr, 500) || 'git rev-parse failed'}`);
+    const watchCommit = commit.stdout.trim();
+    assert.match(watchCommit, /^[0-9a-f]{40}$/, 'Watch commit must be a 40-character lowercase hex SHA');
+    report.watchCommit = watchCommit;
     report.codexDataExclusions = ['tmp'];
     const before = await directoryDigest(codexHome, report.codexDataExclusions);
     const configBefore = await readFile(path.join(codexHome, 'config.toml'), 'utf8');
@@ -447,9 +482,11 @@ try {
   }
 } catch (error) {
   report.acceptance = blockedByGuard ? 'blocked-write-guard' : 'failed';
-  report.error = (error instanceof Error ? error.message : String(error)).replaceAll(isolated.root, '<temporary>');
-  report.nativeDiagnostics = diagnostics.split('\n').filter((line) => /rollout|deserializ|failed/i.test(line))
-    .join('\n').replaceAll(isolated.root, '<temporary>').slice(0, 2500);
+  report.error = diagnosticDetail(error instanceof Error ? error.message : String(error), 8000);
+  report.nativeDiagnostics = diagnosticDetail(
+    diagnostics.split('\n').filter((line) => /rollout|deserializ|failed/i.test(line)).join('\n'),
+    2500,
+  );
   process.exitCode = 1;
 } finally {
   for (const request of pending.values()) request.reject(new Error('Probe stopped'));

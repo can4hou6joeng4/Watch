@@ -115,9 +115,13 @@ function validateImportArgs(args: string[]): void {
     const name = flag.replace(/^-+/, '');
     if (IMPORT_VALUE_FLAGS.has(name)) {
       const value = inline ?? args[i + 1];
+      // `--cwd=` / `--project=` 或独立空 token 都算「缺少取值」：空串既不是绝对路径，也不是 UUID。
+      if (value === undefined || value === '') {
+        const suffix = inline === undefined ? '' : `（写成 ${escapeControlChars(flag)} <取值>）`;
+        throw new Error(`${escapeControlChars(flag)} 缺少取值${suffix}；可用: ${IMPORT_USAGE_HINT}`);
+      }
       if (inline === undefined) {
         // 下一个 token 仍是 flag：说明取值漏了，别把它吞成值
-        if (value === undefined) throw new Error(`${escapeControlChars(flag)} 缺少取值；可用: ${IMPORT_USAGE_HINT}`);
         if (value.startsWith('-')) {
           throw new Error(`${escapeControlChars(flag)} 缺少取值（后面跟着 ${escapeControlChars(value)}）；可用: ${IMPORT_USAGE_HINT}`);
         }
@@ -205,9 +209,9 @@ export async function runImportCodex(args: string[]): Promise<void> {
           `list 不接受位置参数，多给了: ${escapeControlChars(positionals.slice(1).join(' '))}；列出全部计划用 watch import-codex list，只查一份计划请用 watch import-codex status <plan-id>`,
         );
       }
-      if (values.cwd) throw new Error('list 不接受 --cwd（它只读执行日志，不绑定目录）；去掉 --cwd 重跑：watch import-codex list');
+      if (values.cwd !== undefined) throw new Error('list 不接受 --cwd（它只读执行日志，不绑定目录）；去掉 --cwd 重跑：watch import-codex list');
       if (values['desktop-project']) throw new Error('list 不接受 --desktop-project（它只读执行日志）；去掉它重跑：watch import-codex list');
-      if (project) throw new Error('list 不接受 --project（它只读执行日志）；去掉 --project 重跑：watch import-codex list');
+      if (project !== undefined) throw new Error('list 不接受 --project（它只读执行日志）；去掉 --project 重跑：watch import-codex list');
       const listing = await createOfficialCodexImport().list();
       if (json) console.log(JSON.stringify({ ok: true, ...listing }));
       else {
@@ -281,11 +285,11 @@ export async function runImportCodex(args: string[]): Promise<void> {
       const missing: string[] = [];
       if (!values.experimental) missing.push('--experimental（写操作必须显式确认）');
       if (action === 'project-prepare') {
-        if (!project) missing.push('--project <UUID>');
-      } else if (!values.cwd || !path.isAbsolute(values.cwd)) {
-        missing.push(
-          values.cwd ? `--cwd 需要绝对路径，收到: ${escapeControlChars(values.cwd)}` : '--cwd <绝对路径>',
-        );
+        if (project === undefined) missing.push('--project <UUID>');
+      } else if (values.cwd === undefined) {
+        missing.push('--cwd <绝对路径>');
+      } else if (!path.isAbsolute(values.cwd)) {
+        missing.push(`--cwd 需要绝对路径，收到: ${escapeControlChars(values.cwd)}`);
       }
       if (missing.length) {
         const example = action === 'prepare'
@@ -303,7 +307,7 @@ export async function runImportCodex(args: string[]): Promise<void> {
     // 参数用错子命令时说「参数用错」，不能说计划状态：`status` 是只读的，连计划都还没找到，
     // 旧文案「已确认的计划已经绑定工作目录，不要再覆盖」把用户的注意力引去查导入日志 / 目标锁。
     // 每条都指名「哪个子命令不接受哪个参数」并给出可照抄的下一步。
-    if (action !== 'prepare' && values.cwd) {
+    if (action !== 'prepare' && values.cwd !== undefined) {
       throw new Error(
         `import-codex ${action} 不接受 --cwd（只有 prepare 用它绑定工作目录，其他子命令的计划在 prepare 时就已确定目录）；去掉 --cwd 重跑：watch import-codex ${action} ${escapeControlChars(id)}`,
       );
@@ -313,7 +317,7 @@ export async function runImportCodex(args: string[]): Promise<void> {
         `import-codex ${action} 不接受 --desktop-project（只有 prepare 接受）；去掉它重跑：watch import-codex ${action} ${escapeControlChars(id)}`,
       );
     }
-    if (action !== 'project-prepare' && project) {
+    if (action !== 'project-prepare' && project !== undefined) {
       throw new Error(
         `import-codex ${action} 不接受 --project（只有 project-prepare 接受）；要按项目导入请改用 watch import-codex project-prepare ${escapeControlChars(id)} --project <UUID> --experimental，否则去掉 --project 重跑`,
       );

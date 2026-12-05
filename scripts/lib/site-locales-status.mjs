@@ -52,7 +52,9 @@ export function collectEnglishStrings(contentEn, guideList) {
 export function guideVersionHistoryIssues(guideList) {
   const issues = [];
   for (const guide of guideList) {
-    for (const [locale, value] of Object.entries(guide.locales ?? {})) {
+    for (const locale of ['zh', 'en']) {
+      const value = guide.locales?.[locale];
+      if (!value) continue;
       const strings = new Set();
       collectStrings(value, strings);
       for (const text of strings) {

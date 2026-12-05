@@ -32,7 +32,7 @@ cargo test  --manifest-path desktop/src-tauri/Cargo.toml   # Rust 桥接单测
 
 构建后运行 `npm run site:preview`，可在 `http://127.0.0.1:4173` 检查中英文首页和指南。预览从 `site/` 读取产物，目录地址会打开其中的 `index.html`。
 
-官网部署入口 `npm run site:deploy` 会在 Wrangler 子进程中固定 `WRANGLER_SEND_METRICS=false`，覆盖继承环境及 `~/.env` 中的同名设置，仅关闭该入口的 Wrangler 使用情况遥测发送。Cloudflare 凭据仍沿用原有加载与优先级；部署本身需要联网，Wrangler 仍可能维护本地指标缓存。
+官网部署入口 `npm run site:deploy` 会在 Wrangler 子进程中固定 `WRANGLER_SEND_METRICS=false`，覆盖继承环境及 `~/.env` 中的同名设置，仅关闭该入口的 Wrangler 使用情况遥测发送。读取 `~/.env` 时只接受顶层旧式 `KEY=VALUE` 或 `[Cloudflare]` 段中的 `CLOUDFLARE_*` / `CF_*` / `WRANGLER_*` 配置；其它服务段落与非白名单 key 不会由 `~/.env` 进入 Wrangler 子进程（父进程已经导出的同名变量仍按其原有优先级继承）。Cloudflare 凭据仍沿用原有加载与优先级；部署本身需要联网，Wrangler 仍可能维护本地指标缓存。
 
 ## 目录结构
 

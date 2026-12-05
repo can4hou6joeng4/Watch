@@ -152,22 +152,46 @@ async function startAppServer() {
   return { child, rpc, withTimeout, initialized };
 }
 
+// 辅助子进程失败必须能看见原因：空 holders / 'error' 会被当成「没有锁」或「正常的忙/失败」，
+// 静默吞掉后 record detail 一片干净。只记命令名、中文原因和退出元数据，env 只传入不输出。
+function helperFailure(helper, reason, error) {
+  const failure = { helper, reason };
+  if (error && typeof error === 'object') {
+    if (error.code !== undefined && error.code !== null) failure.code = error.code;
+    if (error.signal !== undefined && error.signal !== null) failure.signal = error.signal;
+  }
+  return failure;
+}
+
+const helperFailureDetail = (failure) => (failure ? ` helperError=${JSON.stringify(failure)}` : '');
+
 async function lsofHolders(lockPath) {
   try {
-    const { stdout } = await execFileAsync('lsof', ['-Fpc', '--', lockPath], { timeout: 10_000 });
-    return stdout
-      .split('\n')
-      .filter((line) => line.startsWith('p'))
-      .map((line) => Number(line.slice(1)));
-  } catch {
-    return [];
+    const { stdout } = await execFileAsync('lsof', ['-Fpc', '--', lockPath], {
+      timeout: 10_000,
+      env: codexEnvironment,
+    });
+    return {
+      holders: stdout
+        .split('\n')
+        .filter((line) => line.startsWith('p'))
+        .map((line) => Number(line.slice(1))),
+    };
+  } catch (error) {
+    return { holders: [], error: helperFailure('lsof', 'lsof 读取原生 writer 锁持有者失败', error) };
   }
 }
 
 async function flockProbe(lockPath) {
-  return execFileAsync('python3', ['-I', '-c', FLOCK_PROBE, lockPath], { timeout: 10_000 })
-    .then((result) => result.stdout.trim())
-    .catch(() => 'error');
+  try {
+    const { stdout } = await execFileAsync('python3', ['-I', '-c', FLOCK_PROBE, lockPath], {
+      timeout: 10_000,
+      env: codexEnvironment,
+    });
+    return { probe: stdout.trim() };
+  } catch (error) {
+    return { probe: 'error', error: helperFailure('python3', 'python3 协作锁 flock 探测失败', error) };
+  }
 }
 
 let appServer;
@@ -190,11 +214,16 @@ try {
   );
 
   let holders = [];
+  let holderError;
   for (let attempt = 0; attempt < 20 && holders.length === 0; attempt++) {
-    holders = await lsofHolders(lockPath);
+    ({ holders, error: holderError } = await lsofHolders(lockPath));
     if (!holders.length) await sleep(500);
   }
-  record('2 原生 writer 锁被真实进程持有', holders.length > 0, `holders=${JSON.stringify(holders)}`);
+  record(
+    '2 原生 writer 锁被真实进程持有',
+    holders.length > 0,
+    `holders=${JSON.stringify(holders)}` + helperFailureDetail(holderError),
+  );
 
   const blocked = await openSession(target.sessionId, { from: source.sessionId });
   const after = await codexAdapter.contentFingerprint(target);
@@ -240,18 +269,25 @@ try {
     );
   } else {
     try {
-      const guardianHolders = await lsofHolders(lockPath);
+      const guardian = await lsofHolders(lockPath);
+      const guardianHolders = guardian.holders;
       const competing = await flockProbe(lockPath);
       record(
         '7 协作锁原子互斥（Watch 持锁 → 竞争 flock 失败）',
-        competing === 'busy' && guardianHolders.includes(guard.holderPid),
-        `probe=${competing} holders=${JSON.stringify(guardianHolders)} watchPid=${guard.holderPid}`,
+        competing.probe === 'busy' && guardianHolders.includes(guard.holderPid),
+        `probe=${competing.probe} holders=${JSON.stringify(guardianHolders)} watchPid=${guard.holderPid}` +
+          helperFailureDetail(guardian.error) +
+          helperFailureDetail(competing.error),
       );
     } finally {
       await guard.release();
     }
     const afterRelease = await flockProbe(lockPath);
-    record('8 释放后可再次取锁', afterRelease === 'acquired', `probe=${afterRelease}`);
+    record(
+      '8 释放后可再次取锁',
+      afterRelease.probe === 'acquired',
+      `probe=${afterRelease.probe}` + helperFailureDetail(afterRelease.error),
+    );
   }
 
   // 9) 协作锁语义与原生一致：Watch 持锁期间真实 app-server 必须被拒（active writer）

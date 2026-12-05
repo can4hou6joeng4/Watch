@@ -11,12 +11,23 @@ const envVars = { ...process.env };
 
 if (fs.existsSync(envFile)) {
   const content = fs.readFileSync(envFile, 'utf8');
+  // ~/.env 在本机按 INI 分节使用：部署只需要 Cloudflare / Wrangler 相关配置。
+  // 顶层旧式 KEY=VALUE 与 [Cloudflare] 段都要认，其它段的 key 一律跳过；
+  // 即便在允许的段里，也只注入白名单前缀，避免把 Resend / GitHub 等凭据透传给 Wrangler。
+  let section = null;
+  const allowedKey = (key) => /^(CLOUDFLARE_|CF_|WRANGLER_)/.test(key);
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      section = trimmed.slice(1, -1).trim().toLowerCase();
+      continue;
+    }
+    if (section !== null && section !== 'cloudflare') continue;
     const eqIdx = trimmed.indexOf('=');
     if (eqIdx > 0) {
       const key = trimmed.slice(0, eqIdx).trim();
+      if (!allowedKey(key)) continue;
       let val = trimmed.slice(eqIdx + 1).trim();
       if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith('\'') && val.endsWith('\''))) {
         val = val.slice(1, -1);

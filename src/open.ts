@@ -1124,7 +1124,7 @@ export async function openSession(
       if (contextDisclosure) warnings.push(contextDisclosure.summary);
       // 目标那一侧还没读：先记来源，后面读目标失败时这一半也不会丢
       contextField = contextDisclosuresField(srcTurns, null);
-      const srcBadScan = await scanUnparsableJsonLines(source.found.ref.filePath, { allowMissing: false });
+      const srcBadScan = await scanSourceBadLines(source.found.ref, source.adapter);
       // 目标那一侧还没扫：先记来源，后面读目标失败时这一半也不会丢
       badLines = unparsableLinesField(srcBadScan, null);
       if (srcBadScan.count > 0) {
@@ -1707,6 +1707,18 @@ function warnResumeTargetUnfinished(
 }
 
 /**
+ * 来源会话的坏行扫描：压缩 Codex 副本必须走 adapter-aware 的解压+分页投影，
+ * 只认 `.jsonl` 的 `scanUnparsableJsonLines()` 会把 `.jsonl.zst` 恒判成 0 行。
+ * 目标侧走各自原有的扫描（见 `warnTargetBadLines`），这里只替换三个来源入口。
+ */
+async function scanSourceBadLines(ref: SessionRef, adapter: ProviderAdapter): Promise<BadLinesScan> {
+  if (isCompressedSessionPath(ref.filePath) && adapter.scanBadLines) {
+    return adapter.scanBadLines(ref);
+  }
+  return scanUnparsableJsonLines(ref.filePath, { allowMissing: false });
+}
+
+/**
  * 目标会话里的坏行会被 parse 跳过，于是 `diffTurns(来源, 目标)` 把「已有但解析不出」的内容
  * 当成缺失、再追加一遍；round-trip 也查不出来（比对的是解析结果）。只能在这里主动披露。
  */
@@ -1854,7 +1866,7 @@ async function planOpenInProvider(
         } else {
           // 与 `open <id>` 单独打开同一档：可读、parse 成功却 0 轮，可能刚建出来，也可能内容已被清空
           // 或末尾损坏；显式扫一次坏行后再分档。`--check` 也吃这份 diagnostics，预检会提前说。
-          const ownZeroScan = await scanUnparsableJsonLines(sourceRef.filePath, { allowMissing: false });
+          const ownZeroScan = await scanSourceBadLines(sourceRef, source.adapter);
           resumeBadLines = unparsableLinesField(null, ownZeroScan);
           const ownZeroProblem =
             ownZeroScan.count === 0 && !ownZeroScan.error ? await probeZeroTurnProblem(source.adapter, sourceRef) : null;
@@ -1923,7 +1935,7 @@ async function planOpenInProvider(
   const contextDisclosure = findContextDisclosure(turns);
   if (contextDisclosure) diagnostics?.push(contextDisclosure.summary);
   // parse 跳过坏行不会报错，round-trip 也比的是解析结果：不扫一遍就会把「少了几轮」当完整转入
-  const badSourceScan = await scanUnparsableJsonLines(sourceRef.filePath, { allowMissing: false });
+  const badSourceScan = await scanSourceBadLines(sourceRef, source.adapter);
   if (badSourceScan.count > 0) {
     diagnostics?.push(
       `来源会话 ${escapeControlChars(sourceId)} 有 ${badSourceScan.count} 行无法解析（截断或损坏），已跳过；转入内容可能不完整`,

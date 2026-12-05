@@ -584,6 +584,17 @@ export async function assertCodexAppendTarget(ref: SessionRef): Promise<void> {
   const compressed: string[] = [];
   const scanned = await rolloutFilesForThread(path.join(home, 'sessions'), threadId, scanErrors, compressed);
 
+  // 目录扫描不完整时，scanned 可能只是「能读到的那几份」，不能拿它当同 thread 的完整候选集：
+  // 被普通文件占住的日期路径或读不出来的目录里可能有更新的 rollout，继续按文件名顺序放行
+  // 会写进原生 resume 看不到的旧分片。收集点已经转义过路径，这里只做码点与条数裁剪。
+  if (scanErrors.length) {
+    const shown = scanErrors.slice(0, 3).map((error) => clipCodePointsToWidth(error, 160)).join('；');
+    unverifiable(
+      `无法完整扫描同一线程的 rollout 候选（${scanErrors.length} 处读不出来：${shown}${scanErrors.length > 3 ? `；另有 ${scanErrors.length - 3} 处` : ''}）`,
+      '先修复 Codex 会话目录的可读性、恢复被普通文件占住的日期路径，再重试',
+    );
+  }
+
   if (lookup.kind === 'unsupported' || lookup.kind === 'error') {
     const dbLabel =
       lookup.kind === 'unsupported'

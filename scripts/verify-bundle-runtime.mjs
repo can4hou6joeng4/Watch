@@ -22,14 +22,22 @@ function expectedEsbuildPackage(platform, arch) {
   return keys[`${platform} ${arch}`] ?? null;
 }
 
-const target = process.argv[3] ?? process.platform + '/' + process.arch;
-const [platform, arch] = target.split('/');
-const wanted = expectedEsbuildPackage(platform, arch);// 允许传安装包资源根（含 watch-core）或直接传 watch-core / 仓库根两种布局。
+const rawTarget = process.argv[3] ?? process.platform + '/' + process.arch;
+const targetParts = rawTarget.split('/');
+// 显式 target 必须是恰好两段、去掉首尾空白后都非空；整段或某一段带空白、重复斜杠都不能
+// 落到「未登记平台」的 note 分支静默通过。日志与报告保留原文，便于看出用户输入了什么。
+const validTarget = targetParts.length === 2 && targetParts.every((part) => part.trim().length > 0) &&
+  targetParts.every((part) => part === part.trim());
+const [platform, arch] = validTarget ? targetParts : [];
+const wanted = validTarget ? expectedEsbuildPackage(platform, arch) : null;
 const inner = path.join(root, 'watch-core');
 const core = await exists(path.join(inner, 'node_modules')) ? inner : root;
 const esbuildRoot = path.join(core, 'node_modules', 'esbuild');
 const optionalRoot = path.join(core, 'node_modules', '@esbuild');
 const problems = [];
+if (!validTarget) {
+  problems.push(`target 格式错误：${JSON.stringify(rawTarget)}；应为 platform/arch（如 darwin/arm64、linux/x64），两段都不能有空白`);
+}
 const facts = {};
 
 async function exists(p) {
@@ -79,13 +87,13 @@ try {
   }
   const downloaded = (await readdir(path.join(esbuildRoot, 'lib')).catch(() => [])).filter((name) => name.startsWith('downloaded-'));
   facts.downloadedFallbacks = downloaded;
-  if (!wanted && downloaded.length === 0) {
-    facts.note = `未登记平台 ${target}：只记录现有包，无法判断运行期可执行文件`;
+  if (validTarget && !wanted && downloaded.length === 0) {
+    facts.note = `未登记平台 ${rawTarget}：只记录现有包，无法判断运行期可执行文件`;
   }
 } catch (error) {
   problems.push(`读取 esbuild 运行期依赖失败：${error instanceof Error ? error.message : String(error)}`);
 }
 
-const report = { target, expectedPackage: wanted, ...facts, problems };
+const report = { target: rawTarget, expectedPackage: wanted, ...facts, problems };
 console.log(JSON.stringify(report, null, 2));
 if (problems.length) process.exit(1);
