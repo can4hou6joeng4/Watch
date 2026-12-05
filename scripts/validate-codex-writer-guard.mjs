@@ -15,11 +15,12 @@
  * 退出码 0 = 全部通过；1 = 任一项失败（失败原因打印在 stderr）。
  */
 import { execFile, spawn } from 'node:child_process';
+import { mkdir } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+
+import { createIsolatedEnvironment } from './lib/isolated-environment.mjs';
 
 const execFileAsync = promisify(execFile);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -39,12 +40,22 @@ const FLOCK_PROBE = [
   "    print('busy')",
 ].join('\n');
 
-const root = await realpath(await mkdtemp(path.join(tmpdir(), 'watch-codex-writer-guard-')));
+const isolated = await createIsolatedEnvironment('watch-codex-writer-guard-');
+const root = isolated.root;
 const home = path.join(root, 'home');
 const codexHome = path.join(home, '.codex');
 const cwd = path.join(root, 'proj');
 await mkdir(codexHome, { recursive: true });
 await mkdir(cwd, { recursive: true });
+const codexEnvironment = {
+  ...isolated.env,
+  HOME: home,
+  USERPROFILE: home,
+  CODEX_HOME: codexHome,
+  WATCH_DB: path.join(root, 'watch.db'),
+  WATCH_OPENCODE_DB: path.join(root, 'opencode.db'),
+  XDG_DATA_HOME: path.join(home, '.local', 'share'),
+};
 process.env.HOME = home;
 process.env.USERPROFILE = home;
 process.env.CODEX_HOME = codexHome;
@@ -72,7 +83,7 @@ async function startAppServer() {
   const child = spawn(
     'codex',
     ['-c', 'analytics.enabled=false', '-c', 'feedback.enabled=false', 'app-server', '--listen', 'stdio://'],
-    { cwd, env: { ...process.env, HOME: home, CODEX_HOME: codexHome }, stdio: ['pipe', 'pipe', 'pipe'] },
+    { cwd, env: codexEnvironment, stdio: ['pipe', 'pipe', 'pipe'] },
   );
   child.stderr.resume();
   let nextId = 0;
@@ -287,7 +298,7 @@ try {
   record('运行', false, error instanceof Error ? error.message : String(error));
 } finally {
   appServer?.child.kill('SIGKILL');
-  await rm(root, { recursive: true, force: true });
+  await isolated.cleanup();
 }
 
 const failed = checks.filter((check) => !check.passed);
