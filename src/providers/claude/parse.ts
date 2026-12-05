@@ -61,8 +61,8 @@ const KNOWN_TOP_LEVEL_TYPES = new Set([
   'repl-mode', 'atis-latch',
   // 文件检查点（Claude Code 自己的回退状态）。
   'file-history-snapshot', 'file-history-delta',
-  // 请求遥测：params / message / requestFields 是已由 user / assistant 记录承载的请求副本，不重复并入。
-  // api-request-resumed 自 2.1.332 起随暂停请求恢复写入（2.1.325 无），恢复读取表把它标为 ignored。
+  // 请求回放记录不并入对话；不保证 params / message 与 user / assistant 记录逐项等价。
+  // 已核对 2.1.332 / 2.1.333 的 api-request-resumed 只含请求引用 / 状态，恢复读取表标为 ignored；2.1.325 未检出。
   'api-request', 'api-request-blob', 'api-request-shape', 'api-request-resumed',
   // 子代理 / 远程任务记账：正文属于各自的会话或旁路记录，主时间线只读 conversation。
   'started', 'launched', 'result', 'tools-used', 'cost-state',
