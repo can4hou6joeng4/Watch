@@ -31,7 +31,7 @@ const validTarget = targetParts.length === 2 && targetParts.every((part) => part
 const [platform, arch] = validTarget ? targetParts : [];
 const wanted = validTarget ? expectedEsbuildPackage(platform, arch) : null;
 const inner = path.join(root, 'watch-core');
-const core = await exists(path.join(inner, 'node_modules')) ? inner : root;
+const core = await existsDirectory(path.join(inner, 'node_modules')) ? inner : root;
 const esbuildRoot = path.join(core, 'node_modules', 'esbuild');
 const optionalRoot = path.join(core, 'node_modules', '@esbuild');
 const problems = [];
@@ -40,12 +40,18 @@ if (!validTarget) {
 }
 const facts = {};
 
-async function exists(p) {
-  try { await stat(p); return true; } catch { return false; }
+async function existsDirectory(p) {
+  try { return (await stat(p)).isDirectory(); } catch { return false; }
 }
+
+function hasVersion(value) {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 try {
-  const version = JSON.parse(await readFile(path.join(esbuildRoot, 'package.json'), 'utf8')).version;
-  facts.esbuildVersion = version;
+  const version = JSON.parse(await readFile(path.join(esbuildRoot, 'package.json'), 'utf8'))?.version;
+  facts.esbuildVersion = hasVersion(version) ? version : null;
+  if (!facts.esbuildVersion) problems.push('esbuild/package.json 缺少有效的 version 字段');
   // `watch --version` / `doctor` 经 src/core/watch-version.ts 读 watch-core/package.json；
   // 打包资源漏了它，安装包就只能报「未知版本」（0.1.26 修复）。
   try {
@@ -78,16 +84,41 @@ try {
   // esbuild 的 lib/main.js 在运行期解析 @esbuild/<platform>/bin/esbuild，
   // 但 npm 装依赖时按安装机架构选择；交叉构建必须显式补装目标包。
   if (wanted) {
-    if (!packages.includes(wanted.replace('@esbuild/', ''))) {
+    const shortName = wanted.replace('@esbuild/', '');
+    const platformRoot = path.join(optionalRoot, shortName);
+    if (!packages.includes(shortName)) {
       problems.push(`缺少目标架构依赖 ${wanted}（存在: ${facts.optionalPackages.join(', ') || '无'}）`);
-    } else if (!(await exists(path.join(optionalRoot, wanted.replace('@esbuild/', ''), 'bin', 'esbuild'))) &&
-               !(await exists(path.join(optionalRoot, wanted.replace('@esbuild/', ''), 'esbuild.exe')))) {
-      problems.push(`${wanted} 目录存在但缺少可执行文件`);
+    } else {
+      const executable = platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild';
+      facts.esbuildExecutable = null;
+      try {
+        const info = await stat(path.join(platformRoot, executable));
+        if (!info.isFile() || info.size === 0) {
+          problems.push(`${wanted}/${executable} 不是非空普通文件`);
+        } else {
+          facts.esbuildExecutable = executable;
+        }
+      } catch (error) {
+        const reason = error.code === 'ENOENT' ? '缺少可执行文件' : '无法检查可执行文件';
+        problems.push(`${wanted} ${reason}（${executable}；${error.code ?? '未知错误'}）`);
+      }
+      // 交叉构建补装的平台包必须与 esbuild 的 JS 主包版本一致。
+      try {
+        const platformVersion = JSON.parse(await readFile(path.join(platformRoot, 'package.json'), 'utf8'))?.version;
+        facts.esbuildPlatformVersion = hasVersion(platformVersion) ? platformVersion : null;
+        if (!facts.esbuildPlatformVersion) {
+          problems.push(`${wanted}/package.json 缺少有效的 version 字段`);
+        } else if (facts.esbuildVersion && platformVersion !== version) {
+          problems.push(`${wanted} 版本 ${JSON.stringify(platformVersion)} 与 esbuild ${JSON.stringify(version)} 不一致`);
+        }
+      } catch (error) {
+        problems.push(`${wanted} 缺少或无法读取平台包 package.json：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   }
   const downloaded = (await readdir(path.join(esbuildRoot, 'lib')).catch(() => [])).filter((name) => name.startsWith('downloaded-'));
   facts.downloadedFallbacks = downloaded;
-  if (validTarget && !wanted && downloaded.length === 0) {
+  if (validTarget && !wanted) {
     facts.note = `未登记平台 ${rawTarget}：只记录现有包，无法判断运行期可执行文件`;
   }
 } catch (error) {
