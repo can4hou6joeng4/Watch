@@ -71,7 +71,8 @@ try {
 
 const result = spawnSync(process.execPath, [wranglerBin, 'deploy'], {
   cwd: process.cwd(),
-  env: envVars,
+  // 仅对此子进程关闭使用情况遥测，覆盖继承环境与 ~/.env 中的开启值。
+  env: { ...envVars, WRANGLER_SEND_METRICS: 'false' },
   stdio: 'inherit'
 });
 
