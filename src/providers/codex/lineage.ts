@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import path from 'node:path';
-import { escapeControlChars } from '../../core/display.js';
+import { clipCodePoints, escapeControlChars } from '../../core/display.js';
 import { asJsonObject, parseJsonObject, scanUnparsableLines, type BadLinesScan } from '../../core/jsonl.js';
 import {
   describePathReadFailureReason,
@@ -405,7 +405,8 @@ export async function resolveCodexLineage(filePath: string, leafHeader?: CodexRo
     if (candidates.length === 0) {
       issues.push({
         kind: 'missing-parent',
-        detail: `找不到引用的更早分片 ${base.rolloutId}（sessions/ 或 archived_sessions/ 里没有这个 rollout 文件名）`,
+        detail: `找不到引用的更早分片 ${escapeControlChars(clipCodePoints(base.rolloutId, 80).text)}` +
+          `（sessions/ 或 archived_sessions/ 里没有这个 rollout 文件名）`,
         filePath: child.filePath,
       });
       break;
@@ -415,7 +416,7 @@ export async function resolveCodexLineage(filePath: string, leafHeader?: CodexRo
     if (chosenParts && seenRollouts.has(chosenParts.rolloutId.toLowerCase())) {
       issues.push({
         kind: 'cycle',
-        detail: `历史分片引用成环（rollout ${chosenParts.rolloutId} 已经出现在这条链里）`,
+        detail: `历史分片引用成环（rollout ${escapeControlChars(clipCodePoints(chosenParts.rolloutId, 80).text)} 已经出现在这条链里）`,
         filePath: chosen,
       });
       break;
@@ -426,6 +427,14 @@ export async function resolveCodexLineage(filePath: string, leafHeader?: CodexRo
     if (header.error) {
       issues.push({ kind: 'unreadable-parent', detail: `更早的分片读不出来：${header.error}`, filePath: chosen });
       break;
+    }
+    if (header.historyMode === 'unknown') {
+      // 与链尾同一口径：祖先的模式取值不认识时，它自己的 history_base 也可能没读全。
+      issues.push({
+        kind: 'unknown-mode',
+        detail: `更早的分片 session_meta.history_mode 不是 Watch 认识的 legacy / paginated，Watch 按单份文件读取，可能漏掉分片历史`,
+        filePath: chosen,
+      });
     }
     const segment: CodexLineageSegment = { filePath: chosen, header, cutoff: base };
     if (header.historyBaseProblem) {
@@ -459,11 +468,34 @@ export class CodexLineageReader {
   readonly issues: CodexLineageIssue[];
   private readonly lineage: CodexLineage;
   private readonly leaf: CodexLeafSource | null;
+  /**
+   * 最近一条祖先分片候选行的编号状态，仅供预览早停时判断缺口。
+   * 不在每行预计算：`seenOrdinals` 在逆序前缀下不保证都小于当前编号，
+   * `size - 1` 会把真实缺口抵消成 0；消费方在候选处停下时再按集合精确计数。
+   */
+  private lastGapProbe: { ordinal: number; start: number; seen: ReadonlySet<number> } | null = null;
 
   constructor(lineage: CodexLineage, leaf?: CodexLeafSource) {
     this.lineage = lineage;
     this.issues = [...lineage.issues];
     this.leaf = leaf ?? null;
+  }
+
+  /**
+   * 预览在首条用户消息处早停时，祖先分片的 parent-short 还没走到循环末尾，
+   * `issues` 里看不到。这里返回候选之前当场就能确认的编号缺口，避免列表
+   * 把「从中间开始」的预览当成正常首条消息。
+   */
+  previewGapBeforeLastLine(): string | null {
+    const probe = this.lastGapProbe;
+    if (!probe) return null;
+    let below = 0;
+    for (const seen of probe.seen) {
+      if (seen >= probe.start && seen < probe.ordinal) below += 1;
+    }
+    const missing = probe.ordinal - probe.start - below;
+    if (missing <= 0) return null;
+    return `Codex 分片历史在预览候选之前已有编号缺口（更早的分片在 ordinal ${probe.ordinal} 之前缺少 ${missing} 个编号），预览可能从中间开始`;
   }
 
   async *lines(): AsyncGenerator<string> {
@@ -474,6 +506,7 @@ export class CodexLineageReader {
         const isLeaf = index === segments.length - 1;
         try {
           if (isLeaf && this.leaf) {
+            this.lastGapProbe = null;
             yield* this.leaf.lines;
           } else {
             yield* this.segmentLines(segment, isLeaf);
@@ -496,9 +529,11 @@ export class CodexLineageReader {
   private async *segmentLines(segment: CodexLineageSegment, isLeaf: boolean): AsyncGenerator<string> {
     const cutoff = segment.cutoff;
     if (!cutoff) {
+      this.lastGapProbe = null;
       yield* iterateRolloutLines(segment.filePath);
       return;
     }
+    this.lastGapProbe = null;
     let bytes = 0;
     let lastOrdinal: number | null = null;
     let stoppedInsideLine = false;
@@ -514,7 +549,12 @@ export class CodexLineageReader {
     // 不会再有范围内记录。首行没有 ordinal，或已读到重复 / 更低编号 / 越界编号时，
     // 分片已经不符合那个前提，改为只按编号过滤扫描到末尾，避免静默丢掉仍在范围内的记录。
     let ordinalTrusted = segment.header.firstOrdinal !== null;
+    // 物理读取位置：与 `bytes`（已并入前缀）分开。越界编号行不会并入，却真实占用字节，
+    // 行内截止判断必须看它，否则截止点正好落在被跳过行的末尾时会被误报成「行内」。
+    let position = 0;
     for await (const { line, endByteOffset } of iterateRolloutLinesWithOffsets(segment.filePath)) {
+      const lineStart = position;
+      position = endByteOffset;
       const trimmed = line.trim();
       const ordinal = trimmed ? finiteNonNegativeInteger(parseJsonObject(trimmed)?.ordinal) : null;
       if (ordinal !== null) {
@@ -528,7 +568,11 @@ export class CodexLineageReader {
           continue;
         }
         sawOrdinal = true;
+        const previousOrdinal = lastOrdinal;
         lastOrdinal = ordinal;
+        // 首行声明起点时，「可信」还要求此前编号严格递增：前缀内出现 0、2、1
+        // 这类逆序同样说明文件不是顺序写入，不能靠覆盖完成就早停。
+        if (previousOrdinal !== null && ordinal < previousOrdinal) ordinalTrusted = false;
         // 首行没有顶层 ordinal 时（旧样本），以本段实际出现的第一个编号为起点；
         // 否则以文件声明的编号起点为准，避免把缺失的起始编号当成已覆盖。
         if (ordinalCoverageStart === null) {
@@ -543,7 +587,8 @@ export class CodexLineageReader {
           seenOrdinals.size >= cutoff.endOrdinalExclusive - ordinalCoverageStart;
       } else if (endByteOffset > cutoff.endByteOffset) {
         // 行内截止是诊断事实：即使之前已见过有效 ordinal，也要披露这一行没有并入。
-        if (!stoppedInsideLine && bytes < cutoff.endByteOffset) {
+        // 截止点正好在行边界（行首或行尾）不算行内。
+        if (!stoppedInsideLine && lineStart < cutoff.endByteOffset) {
           stoppedInsideLine = true;
           this.issues.push({
             kind: 'parent-cutoff-inside-line',
@@ -566,19 +611,40 @@ export class CodexLineageReader {
         continue;
       }
       bytes = endByteOffset;
+      this.lastGapProbe = ordinal !== null && ordinalCoverageStart !== null
+        ? { ordinal, start: ordinalCoverageStart, seen: seenOrdinals }
+        : null;
       yield line;
       // 编号范围与字节前缀都已读满、且序列仍可信时才停：否则可能丢掉仍在范围内的记录，
       // 也会让行内截止披露失去依据。
       if (ordinalTrusted && coveredByOrdinal && bytes >= cutoff.endByteOffset) break;
     }
     if (isLeaf) return;
-    if (stoppedForByteCutoff || coveredByOrdinal) return;
+    const firstOrdinal = segment.header.firstOrdinal;
+    if (lastOrdinal === null && firstOrdinal !== null && firstOrdinal > cutoff.endOrdinalExclusive) {
+      // 祖先自己的编号起点已经超过子分片要求的截止点：没有可并入的编号前缀，
+      // 原因是 history_base 与分片编号不一致，不是文件被截断。必须排在字节前缀
+      // 判断之前：无编号记录可以把 bytes 推到截止点，却改变不了编号事实。
+      this.issues.push({
+        kind: 'parent-short',
+        detail: `更早的分片从 ordinal ${firstOrdinal} 开始，超过截止点 ${cutoff.endOrdinalExclusive}` +
+          `（history_base 与分片编号不一致），没有可并入的编号前缀` +
+          (bytes > 0 ? `；已按字节前缀并入 ${bytes} 字节的无编号记录，归属无法确认` : ''),
+        filePath: segment.filePath,
+      });
+      return;
+    }
+    if (stoppedForByteCutoff) return;
+    // 编号覆盖不能单独证明祖先已读完：声明前缀里可能还有无编号记录，
+    // 文件在读完它们之前就结束时同样要披露 parent-short。
+    if (coveredByOrdinal && (bytes >= cutoff.endByteOffset || stoppedInsideLine)) return;
     // 见过编号后就不能再用「最大编号 +1」兜底：覆盖集合已判定不完整时，
     // 0、2 缺 1 这类缺口必须披露 parent-short，不能被末条编号掩盖。
     if (lastOrdinal === null && (stoppedInsideLine || bytes >= cutoff.endByteOffset)) return;
-    const detail = lastOrdinal !== null
+    const detail = lastOrdinal !== null && !coveredByOrdinal
       ? `更早的分片只到 ordinal ${lastOrdinal}，没有覆盖到截止点 ${cutoff.endOrdinalExclusive}（应保留到该 ordinal 之前）`
-      : `更早的分片只读到第 ${bytes} 字节，没有覆盖到截止点第 ${cutoff.endByteOffset} 字节（文件可能被截断）`;
+      : `更早的分片只并入第 ${bytes} 字节，没有覆盖到截止点第 ${cutoff.endByteOffset} 字节` +
+        `（文件可能被截断，或 history_base 与分片内容不一致）`;
     this.issues.push({ kind: 'parent-short', detail, filePath: segment.filePath });
   }
 }

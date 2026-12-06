@@ -2286,17 +2286,30 @@ export async function chainStatus(
                 // 与 warnings 同一次扫描：坏行数和扫描失败原因都按 `unparsableLinesField` 的
                 // 同一口径输出，干净文件不给出字段（0 轮不等于文件损坏）
                 chainTipBadLines = unparsableLinesField(null, badScan).unparsableLines?.target;
+                // 与 open / switch 的 0 轮分支同一口径：适配器能给出反证（Codex 只剩压缩记录
+                // 或分片历史不完整、Pi 内容在旁支、共享容器会话已删除）时，不能再猜
+                // 「可能是刚建出来的空会话」——否则 status 与 open 对同一条会话给出相反结论。
+                const zeroProblem = badScan.count === 0 && !badScan.error
+                  ? await probeZeroTurnProblem(tipAdapter, tipRef)
+                  : null;
                 warnings.push(
                   `${subject} 解析出 0 轮（没有可继续的对话）：` +
                     describeZeroTurnReason(
                       badScan,
-                      '可能是刚建出来的空会话，也可能内容已被清空',
+                      zeroProblem ?? '可能是刚建出来的空会话，也可能内容已被清空',
                       badScan.error
                         ? ''
-                        : zeroTurnResumeClaim(badScan, `按这个链尾 resume 打开的是空会话——`) +
+                        : (zeroProblem ? '' : zeroTurnResumeClaim(badScan, `按这个链尾 resume 打开的是空会话——`)) +
                           `如果它本该有历史，先在 ${tipAdapter.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）`,
                     ),
                 );
+              }
+            } else {
+              // 轮次上的上下文披露（分片历史不完整、压缩记录、Pi 旁支等）同样是链尾状态：
+              // 只显示轮数会把「链尾只并入了最后一段」讲成完整历史。
+              const context = findContextDisclosure(turns);
+              if (context?.summary) {
+                warnings.push(`链尾会话 ${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}：${context.summary}`);
               }
             }
           } catch {

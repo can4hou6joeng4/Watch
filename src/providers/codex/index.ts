@@ -907,7 +907,7 @@ async function codexFirstUserText(filePath: string): Promise<{ text: string | nu
       }
       const clean = text.replace(/\s+/g, ' ').trim();
       if (clean && !clean.startsWith('<environment_context>') && !clean.startsWith('<user_instructions>')) {
-        const problem = lineageProblem();
+        const problem = lineageProblem() ?? reader.previewGapBeforeLastLine() ?? undefined;
         return { text: clipCodePoints(clean, 80).text, ...(problem ? { error: problem } : {}) };
       }
     }

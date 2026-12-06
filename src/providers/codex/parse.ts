@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { ToolResultPairing } from '../../core/tool-pairing.js';
 import { clipCodePointsToWidth } from '../../core/display.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
-import { iterateRolloutLines } from './compressed.js';
 import {
   CodexLineageReader,
   describeCodexLineageIssues,
@@ -1240,15 +1239,20 @@ function stripCodexRequestWrapper(text: string): string {
  * 若被 `watch usage` 记成「合法空会话」，用户会以为这条会话从没聊过。
  *
  * 只认两类高置信度痕迹：顶层 `compacted` 与 response_item 的
- * `compaction` / `context_compaction`。`session_meta + turn_context / token_count` 可能只是
- * 一次启动或中断，证据不足，返回 null。摘要正文与 replacement_history 一律不复制。
+ * `compaction` / `context_compaction`。扫描的是与 parse 相同的分片链（祖先按
+ * `history_base` 前缀截断，链尾整份读取）——压缩痕迹可能只留在祖先的前缀里。
+ * `session_meta + turn_context / token_count` 可能只是一次启动或中断，证据不足，
+ * 返回 null。摘要正文与 replacement_history 一律不复制。
  */
 export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | null> {
   const lineage = await resolveCodexLineage(ref.filePath);
+  // 必须与 parse 读同一条分片链：压缩痕迹可能只留在祖先分片的前缀里，
+  // 只看链尾会把「整段历史已被压缩掉」讲成「合法空会话」。
+  const reader = new CodexLineageReader(lineage);
   let total = 0;
   let items = 0;
   let readable = 0;
-  for await (const line of iterateRolloutLines(ref.filePath)) {
+  for await (const line of reader.lines()) {
     const r = parseJsonObject(line.trim());
     if (!r) continue;
     if (r.type === 'compacted') {
@@ -1265,10 +1269,10 @@ export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | nu
   if (total === 0 && items === 0) {
     // 分片链读不完整时，0 轮不代表「合法空会话」：更早分片里的对话没有并入，
     // 甚至可能整条历史都在读不出来的祖先里。
-    if (lineage.issues.length > 0) {
+    if (reader.issues.length > 0) {
       return (
         `这份 Codex 日志使用分片（paginated）历史，但没有解析出任何对话轮次，且更早的分片无法完整并入` +
-        `（${lineage.issues[0]!.detail}）：不能当作合法空会话——` +
+        `（${reader.issues[0]!.detail}）：不能当作合法空会话——` +
         `更早分片里的历史没有并入，需要时请在原生 Codex 里核对`
       );
     }
@@ -1277,9 +1281,15 @@ export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | nu
   const details: string[] = [];
   if (total > 0) details.push(`${total} 条顶层压缩记录${readable > 0 ? `（${readable} 条带可读摘要）` : ''}`);
   if (items > 0) details.push(`${items} 条压缩条目`);
+  // 压缩痕迹已经足以否证「合法空会话」，但分片链自己的问题（缺失父分片、前缀被截断、
+  // 读到一半失败）不能被它盖住：两条原因都决定用户下一步该查什么。
+  const chainNote = reader.issues.length > 0
+    ? `，且更早的分片无法完整并入（${reader.issues[0]!.detail}` +
+      `${reader.issues.length > 1 ? `；另有 ${reader.issues.length - 1} 项` : ''}）`
+    : '';
   return (
-    `这份 Codex 日志里有 ${details.join('、')}，但没有解析出任何对话轮次：` +
-    `不能当作合法空会话——压缩摘要与压缩前的历史都没有并入，` +
+    `这条 Codex 会话里有 ${details.join('、')}，但没有解析出任何对话轮次：` +
+    `不能当作合法空会话——压缩摘要与压缩前的历史都没有并入${chainNote}，` +
     `需要时请在原生 Codex 里核对`
   );
 }
