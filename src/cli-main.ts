@@ -409,7 +409,9 @@ function pushPreviewErrorWarning(
       .map((s) => `${s.provider}:${escapeControlChars(s.sessionId)}（${s.previewError}）`)
       .join('、') + (list.length > 3 ? ' 等' : '');
   // 下一步按原因分档：0 字节是内容已经没了，改权限 / 换路径都救不回来；
-  // 读不出来（权限、路径）才是「先修好再重试」。同一句混着说，两种人都会走错方向。
+  // 其余原因才是「先修好再重试」。但这一档不全是文件读取失败（权限、路径）：
+  // Codex 的分片缺口、链问题同样经 previewError 报出，断言「文件没读成」会把人引去查权限。
+  // 所以只说「按括号里的原因处理」，文件读取只是其中一种。
   const empty = hits.filter((s) => isEmptySessionFileReason(s.previewError!));
   const denied = hits.filter((s) => !isEmptySessionFileReason(s.previewError!));
   if (empty.length) {
@@ -420,8 +422,9 @@ function pushPreviewErrorWarning(
   }
   if (denied.length) {
     warnings.push(
-      `有 ${denied.length} 条会话的预览读不出来（不是「这条会话没有内容」，是文件没读成）：${detail(denied)}；` +
-        `列表照常列出，但 open / switch 读这条会话时同样会失败——先确认该文件可读（权限、路径）再重试`,
+      `有 ${denied.length} 条会话的预览读不出来或不完整（不是「这条会话没有内容」）：${detail(denied)}；` +
+        `列表照常列出，但 open / switch 打开这条会话时也会遇到同样的限制（可能只能读到一部分）——先按每条括号里的原因处理再重试` +
+        `（文件读不出来时检查权限与路径；内容或历史不完整时以括号里的说明为准）`,
     );
   }
 }
@@ -1006,7 +1009,9 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
           ? '坏行扫描未完成，恢复结果待确认'
           : scan?.count
             ? `文件有 ${scan.count} 行无法解析，请先核对会话文件`
-            : '打开的是空会话';
+            : result.resumeTargetZeroProblem
+              ? '0 轮但不是可确认的空会话，恢复结果待确认'
+              : '打开的是空会话';
         resumeContentNote = `这条会话解析出 0 轮，${detail}（原因见上方警告）`;
       }
       const openAdvice = resumeContentNote ?? '可直接打开';

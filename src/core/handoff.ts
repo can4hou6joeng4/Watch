@@ -1862,6 +1862,12 @@ export type HandoffResult = {
    */
   resumeTargetEmpty?: boolean;
   /**
+   * 与 `resumeTargetEmpty` 同时给出：0 轮不是可确认的合法空会话——适配器反证成立
+   * （压缩历史只留在祖先分片、内容都在旁支上等），或反证本身无法完成（钩子报错）。
+   * 文本模式据此不再说「打开的是空会话」，改说恢复结果待确认；完整原因在 `warnings`。
+   */
+  resumeTargetZeroProblem?: boolean;
+  /**
    * 零增量时来源会话在共享存储（OpenCode）里按 id 反查的结论：`missing` = 确认已查不到
    * （原生里删除），`unconfirmed` = 查不成（附原因）。`parse` 对两者与「空会话」都返回 0 轮，
    * 此时不输出 `emptySessions.source` 的 `zero-turns`；文本模式据此说「已查不到」而不是
@@ -2834,6 +2840,7 @@ export async function handoff(
         ? await probeSharedContainerSession(resolve(resumeRef.provider), resumeRef)
         : null;
       let resumeTargetBadLines: UnparsableLines | undefined;
+      let resumeZeroTurnProblem: string | null = null;
       if (resumeTargetReadableEmpty) {
         // 与 status / chain list / doctor / new 同档：parse 跳过坏行，0 轮也可能是截断文件。
         const subject = `目标会话 ${escapeControlChars(resumeRef.sessionId)}（${target.displayName}）`;
@@ -2851,14 +2858,19 @@ export async function handoff(
               `无法区分「刚建出来的空会话」与「已被删除」，下面这条 resume 可能打不开它——先修好该存储（权限、路径或库状态）再重试`,
           );
         } else {
+          // 0 轮的反证（适配器钩子）：压缩历史可能只留在祖先分片、内容可能都在旁支上。
+          // 只在坏行扫描干净时探一次，坏行本身已是更具体的原因（与 open 的 0 轮分支同口径）。
+          resumeZeroTurnProblem = badScan.count === 0 && !badScan.error
+            ? await probeZeroTurnProblem(target, resumeRef)
+            : null;
           warnings.push(
             `${subject} 解析出 0 轮（没有可继续的对话）：` +
               describeZeroTurnReason(
                 badScan,
-                `可能是刚建出来的空会话，也可能内容已被清空`,
+                resumeZeroTurnProblem ?? `可能是刚建出来的空会话，也可能内容已被清空`,
                 badScan.error
                   ? ''
-                  : zeroTurnResumeClaim(badScan, `下面这条 resume 打开的是空会话——`) +
+                  : (resumeZeroTurnProblem ? '' : zeroTurnResumeClaim(badScan, `下面这条 resume 打开的是空会话——`)) +
                     `如果它本该有历史，先在 ${target.displayName} 里打开它确认，或从备份恢复该文件（Watch 不会替你重建历史）；` +
                     `如果挑错了会话，用 watch adopt ${targetId} --session <另一个会话 id> 换绑`,
               ),
@@ -2885,7 +2897,7 @@ export async function handoff(
         ...(resumeParseFailed ? { resumeParseFailed: true } : {}),
         ...(resumeSharedProbe?.state === 'unknown' ? { resumeUnconfirmed: true as const } : {}),
         ...(resumeTargetReadableEmpty && resumeSharedProbe?.state !== 'missing' && resumeSharedProbe?.state !== 'unknown'
-          ? { resumeTargetEmpty: true }
+          ? { resumeTargetEmpty: true, ...(resumeZeroTurnProblem ? { resumeTargetZeroProblem: true } : {}) }
           : {}),
         ...(resumeTargetBadLines ? { unparsableLines: resumeTargetBadLines } : {}),
         ...emptySessionsField(null, resumeEmptyKind),
