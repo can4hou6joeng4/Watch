@@ -56,7 +56,8 @@ export type CodexLineageIssueKind =
   | 'unreadable-segment'
   | 'unreadable-leaf'
   | 'scan-failed'
-  | 'unknown-mode';
+  | 'unknown-mode'
+  | 'depth-limit';
 
 export type CodexLineageIssue = {
   kind: CodexLineageIssueKind;
@@ -232,16 +233,26 @@ function lineageKindLabel(kind: CodexLineageIssueKind): string {
     case 'unreadable-leaf': return '当前分片的 session_meta 读不出来';
     case 'scan-failed': return '扫描 Codex 会话目录时有不完整';
     case 'unknown-mode': return 'history_mode 不是 Watch 认识的 legacy / paginated';
+    case 'depth-limit': return '分片链超过深度上限';
   }
 }
 
 /** 供 parse 的上下文披露使用（内层文案；`appendCodexDisclosure()` 会补前缀与结尾）。 */
 export function describeCodexLineageIssues(issues: CodexLineageIssue[], includedAncestors: boolean): string {
   const first = issues[0]!;
+  const more = issues.length > 1 ? `；另有 ${issues.length - 1} 处也未能完整并入` : '';
+  if (!includedAncestors && issues.every((issue) => issue.kind === 'unknown-mode')) {
+    // 没有 history_base、文件整份读完，只有模式取值不认识：不能说「使用分片历史」或
+    // 「没有并入更早的分片」——那断言了并不存在的分片。
+    return (
+      `Codex 这条会话的 history_mode 取值不是 Watch 认识的 legacy / paginated（${first.detail}），` +
+      `Watch 按单份文件读取，无法确认是否还有分片历史没有并入${more}。` +
+      '这条交接可能缺少更早分片里的对话，不能当成完整历史，请先在原生 Codex 里核对'
+    );
+  }
   const included = includedAncestors
     ? 'Watch 已按 history_base 尝试并入更早的分片'
     : 'Watch 没有并入更早的分片';
-  const more = issues.length > 1 ? `；另有 ${issues.length - 1} 处也未能完整并入` : '';
   return (
     `Codex 这条会话使用分片（paginated）历史：${included}，但仍有 ${issues.length} 处无法完整并入` +
     `（${lineageKindLabel(first.kind)}：${first.detail}${more}）。` +
@@ -252,6 +263,13 @@ export function describeCodexLineageIssues(issues: CodexLineageIssue[], included
 /** 列表 `previewError`：预览可能只是从中间开始，必须让用户看出来。 */
 export function describeCodexLineagePreviewProblem(issues: CodexLineageIssue[], includedAncestors: boolean): string {
   const first = issues[0]!;
+  if (!includedAncestors && issues.every((issue) => issue.kind === 'unknown-mode')) {
+    // 与 describeCodexLineageIssues 同一判据：没有祖先时不能说「使用分片历史」。
+    return (
+      `Codex 这条会话的 history_mode 取值不是 Watch 认识的 legacy / paginated（${first.detail}），` +
+      `Watch 按单份文件读取，无法确认是否还有分片历史没有并入：预览可能不完整，交接时会披露缺失`
+    );
+  }
   const scope = includedAncestors
     ? '已按 history_base 并入更早的分片'
     : '更早的分片没有并入';
@@ -264,7 +282,9 @@ export function describeCodexLineagePreviewProblem(issues: CodexLineageIssue[], 
 /** 坏行扫描失败时给 `BadLinesScan.error` 用；不带披露前缀。 */
 export function describeCodexLineageScanProblem(issues: CodexLineageIssue[]): string {
   const first = issues[0]!;
-  return `Codex 分片历史不完整（${lineageKindLabel(first.kind)}：${first.detail}），坏行统计可能偏少`;
+  // 「无法完整确认」同时覆盖「分片确实不完整」与「模式取值不认识、不知道有没有分片」，
+  // 不把后者断言成前者。
+  return `Codex 的历史无法完整确认（${lineageKindLabel(first.kind)}：${first.detail}），坏行统计可能偏少`;
 }
 
 /** 分片根目录：优先认 `sessions/` / `archived_sessions/`，找不到时退回会话文件所在目录。 */
@@ -396,17 +416,23 @@ export async function resolveCodexLineage(filePath: string, leafHeader?: CodexRo
   while (child.header.historyBase) {
     depth += 1;
     if (depth > MAX_LINEAGE_DEPTH) {
-      issues.push({ kind: 'cycle', detail: `历史分片链超过 ${MAX_LINEAGE_DEPTH} 段，已停止解析`, filePath: child.filePath });
+      // 独立一档：只是超过深度上限被截断。借用 cycle 会把人引去排查不存在的环；
+      // 但也不能反过来断言没成环——比上限更长的环在这里与合法长链无法区分。
+      issues.push({ kind: 'depth-limit', detail: `历史分片链超过 ${MAX_LINEAGE_DEPTH} 段，已停止解析（更早的部分未读取，无法确认是否成环）`, filePath: child.filePath });
       break;
     }
     const base = child.header.historyBase;
     const candidates = (byId.get(base.rolloutId.toLowerCase()) ?? [])
       .filter((candidate) => !seenPaths.has(path.resolve(candidate)));
     if (candidates.length === 0) {
+      // 目录扫描失败时不能断言「没有这个文件」：父分片可能就在列不出的目录里，
+      // 否则用户会去翻一个其实存在、只是无权限的文件，而不是修权限。
       issues.push({
         kind: 'missing-parent',
         detail: `找不到引用的更早分片 ${escapeControlChars(clipCodePoints(base.rolloutId, 80).text)}` +
-          `（sessions/ 或 archived_sessions/ 里没有这个 rollout 文件名）`,
+          (scanIssues.length > 0
+            ? `（在能列出的 sessions/ 与 archived_sessions/ 里没有这个 rollout 文件名，但另有 ${scanIssues.length} 个目录无法列出，父分片可能就在其中）`
+            : `（sessions/ 或 archived_sessions/ 里没有这个 rollout 文件名）`),
         filePath: child.filePath,
       });
       break;
@@ -451,7 +477,10 @@ export async function resolveCodexLineage(filePath: string, leafHeader?: CodexRo
   }
 
   // 链完整走到根时，别处的目录扫描失败不可能影响这条链，不据此发假警。
-  const chainComplete = !segments[segments.length - 1]!.header.historyBase;
+  // 末段没有 history_base 不代表到根：它自己的 history_base 形状坏了（historyBaseProblem）
+  // 时链在这里中断，真正更早的分片可能还在读不出的目录里，扫描问题不能被吞掉。
+  const last = segments[segments.length - 1]!;
+  const chainComplete = !last.header.historyBase && !last.header.historyBaseProblem;
   if (!chainComplete) issues.push(...scanIssues);
   segments.reverse();
   return { segments, issues };

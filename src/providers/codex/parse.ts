@@ -1263,16 +1263,29 @@ export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | nu
     }
     if (r.type === 'response_item') {
       const p = asJsonObject(r.payload);
-      if (p && (p.type === 'compaction' || p.type === 'context_compaction')) items += 1;
+      // 与 processItem 的压缩分支同一集合：漏掉 compaction_summary 会让带压缩记录的
+      // 日志在 parse（0 轮、压缩过）与零轮反证（合法空会话）之间得到相反结论。
+      if (p && (p.type === 'compaction' || p.type === 'compaction_summary' || p.type === 'context_compaction')) items += 1;
     }
   }
+  // history_mode 取值不认识、且没有解析出任何祖先时，文件其实整份读完：
+  // 不能说「使用分片历史」「更早的分片无法并入」，那会把人引去查不存在的分片。
+  const unknownModeOnly = reader.issues.length > 0 && lineage.segments.length === 1 &&
+    reader.issues.every((issue) => issue.kind === 'unknown-mode');
   if (total === 0 && items === 0) {
     // 分片链读不完整时，0 轮不代表「合法空会话」：更早分片里的对话没有并入，
     // 甚至可能整条历史都在读不出来的祖先里。
     if (reader.issues.length > 0) {
+      const first = reader.issues[0]!;
+      if (unknownModeOnly) {
+        return (
+          `这份 Codex 日志的 history_mode 取值不是 Watch 认识的 legacy / paginated，又没有解析出任何对话轮次（${first.detail}）：` +
+          `Watch 按单份文件读取，无法确认是否还有分片历史没有并入，不能当作合法空会话——需要在原生 Codex 里核对`
+        );
+      }
       return (
         `这份 Codex 日志使用分片（paginated）历史，但没有解析出任何对话轮次，且更早的分片无法完整并入` +
-        `（${reader.issues[0]!.detail}）：不能当作合法空会话——` +
+        `（${first.detail}）：不能当作合法空会话——` +
         `更早分片里的历史没有并入，需要时请在原生 Codex 里核对`
       );
     }
@@ -1284,8 +1297,10 @@ export async function codexZeroTurnProblem(ref: SessionRef): Promise<string | nu
   // 压缩痕迹已经足以否证「合法空会话」，但分片链自己的问题（缺失父分片、前缀被截断、
   // 读到一半失败）不能被它盖住：两条原因都决定用户下一步该查什么。
   const chainNote = reader.issues.length > 0
-    ? `，且更早的分片无法完整并入（${reader.issues[0]!.detail}` +
-      `${reader.issues.length > 1 ? `；另有 ${reader.issues.length - 1} 项` : ''}）`
+    ? unknownModeOnly
+      ? `；另外 history_mode 取值不是 Watch 认识的 legacy / paginated（${reader.issues[0]!.detail}），无法确认是否还有分片历史没有并入`
+      : `，且更早的分片无法完整并入（${reader.issues[0]!.detail}` +
+        `${reader.issues.length > 1 ? `；另有 ${reader.issues.length - 1} 项` : ''}）`
     : '';
   return (
     `这条 Codex 会话里有 ${details.join('、')}，但没有解析出任何对话轮次：` +
