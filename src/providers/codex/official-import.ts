@@ -18,7 +18,7 @@ import { codexHomeDirFrom } from './build.js';
 import {
   assertCodexDesktopThreadPlacement,
   inspectCodexDesktopProject,
-  sameCodexDesktopProject,
+  sameCodexDesktopProjectTarget,
   type CodexDesktopProject,
 } from './desktop-project.js';
 import { CodexProjectBinding } from './project-binding.js';
@@ -121,8 +121,7 @@ async function desktopProjectStatusWarning(
       ? `无法重新核对预览绑定的 Codex Desktop 项目：${reason}；status 不会因此失败，但 confirm 会在取锁前再次核对，核对不通过就无法继续——请先修好这个项目状态，或重新 prepare。`
       : `无法重新核对预览绑定的 Codex Desktop 项目：${reason}；status 不会因此失败；这份计划已经执行过，这次核对失败不影响已写入的结果。`;
   }
-  if (current.policy === expected.policy && current.legacyProjectId === expected.legacyProjectId &&
-    current.nativeProjectId === expected.nativeProjectId) return undefined;
+  if (sameCodexDesktopProjectTarget(current, expected)) return undefined;
   // 项目名与两个 id 来自原生 app-server 的 project/read（Codex 侧写入），同样有界展示；
   // 这里的警告会被 prepare / status / confirm 三处原样打给用户
   const describe = (project: CodexDesktopProject) =>
@@ -639,7 +638,7 @@ export class OfficialCodexImport {
 
   private async assertDesktopProject(expected: CodexDesktopProject, cwd: string): Promise<void> {
     const current = await (this.deps.inspectDesktopProject ?? inspectCodexDesktopProject)(this.deps.codexHome, cwd);
-    if (!sameCodexDesktopProject(current, expected)) {
+    if (!sameCodexDesktopProjectTarget(current, expected)) {
       throw new Error('Codex Desktop 项目在预览之后已变化；请重新 prepare 并审阅新计划');
     }
   }

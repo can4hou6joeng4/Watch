@@ -127,8 +127,18 @@ export async function assertCodexDesktopThreadPlacement(
   }
 }
 
-export function sameCodexDesktopProject(left: CodexDesktopProject, right: CodexDesktopProject): boolean {
+/**
+ * 决定导入目标的身份三项。`name` 只是展示名，`rootPaths` 的重排不影响线程归属：
+ * 桌面端刷新项目元数据时这两项会变，拿全字段比较会把无害刷新报成「项目已变化」。
+ * status 的警告与 confirm 的复核必须共用这一判定，否则一处放行、另一处拒绝。
+ */
+export function sameCodexDesktopProjectTarget(left: CodexDesktopProject, right: CodexDesktopProject): boolean {
   return left.policy === right.policy && left.legacyProjectId === right.legacyProjectId &&
-    left.nativeProjectId === right.nativeProjectId && left.name === right.name &&
+    left.nativeProjectId === right.nativeProjectId;
+}
+
+/** 含展示字段的完整比较；需要「同一个项目对象逐字段不变」时使用。 */
+export function sameCodexDesktopProject(left: CodexDesktopProject, right: CodexDesktopProject): boolean {
+  return sameCodexDesktopProjectTarget(left, right) && left.name === right.name &&
     left.rootPaths.length === right.rootPaths.length && left.rootPaths.every((root, index) => root === right.rootPaths[index]);
 }

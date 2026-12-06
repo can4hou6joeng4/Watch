@@ -704,7 +704,10 @@ export async function findCodexSessionById(
     if (compressedMatch) {
       // 只有压缩副本时同样按状态库裁决当前 rollout（第 675 轮复核）：文件名顺序在
       // `thread/revert` 之后可能选中旧分片，状态库明确指向另一份时必须改读。
-      const authority = await pickAuthoritativeReadPath(sessionId, root, compressedMatch, compressed.length);
+      // `compressed` 是整次扫描的副本列表，跨 thread；歧义文案里的「同一线程有 N 份」
+      // 只能数这个 thread 自己的（2026-12-07 审计）。
+      const compressedSiblings = compressed.filter((file) => parseRolloutFileName(file)?.threadId === sessionId).length;
+      const authority = await pickAuthoritativeReadPath(sessionId, root, compressedMatch, compressedSiblings);
       const readPath = authority.filePath;
       if (authority.ambiguous) warnings.push(codexReadAmbiguityWarning(sessionId, authority.ambiguous));
       const isCompressed = readPath.endsWith('.jsonl.zst');
