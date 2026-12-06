@@ -309,7 +309,9 @@ export async function importTurnsToPi(
     const ts = new Date().toISOString();
     pieces.push(JSON.stringify({ type: 'session', version: 3, id: sessionId, timestamp: ts, cwd }));
     // 上游 `_appendEntry` 的 parentId 取 leafId，空会话的叶是 null；header 不是树节点。
-    parentId = null;
+    // 追加分支此时 parentId 已是文件最后一条非 session 记录（header 缺失或坏掉时也会走到这里）：
+    // 清成 null 会让新记录另起一棵根，Pi 重新打开时旧对话全部退出默认分支，而警告仍说接在旧末条下。
+    if (!appendScan) parentId = null;
   }
 
   for (const turn of turns) {
