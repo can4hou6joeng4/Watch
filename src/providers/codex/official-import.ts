@@ -9,6 +9,7 @@ import { clipCodePoints, escapeControlChars } from '../../core/display.js';
 import { ImportJobs, knownOutcomeStatus, type ImportOutcome, type ImportPlan } from '../../core/import-jobs.js';
 import { resolveCli } from '../../core/platform.js';
 import { describePathReadFailureReason, isEmptySessionFileReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
+import { quoteCommandArg } from '../../core/shell-quote.js';
 import type { SessionRef } from '../../core/types.js';
 import { claudeConfigDirFrom, claudeProjectsDir, encodeClaudeProjectDir } from '../claude/build.js';
 import { scanContinuedInRecords } from '../claude/continuation.js';
@@ -263,7 +264,7 @@ function notInProjectMessage(sourceId: string, cwd: string, found: ElsewhereSess
         `来源会话就在同一个目录的另一种写法下（不是「不属于这个项目」）：这个 id 的会话记录的工作目录是 ` +
         `${escapeControlChars(found.cwd)}（${escapeControlChars(found.filePath)}），而 --cwd 给的是 ${escapeControlChars(cwd)}；导入按路径字符串精确匹配` +
         '（符号链接、/var 与 /private/var 这类前缀、大小写都会一条都找不到）——' +
-        `把 --cwd 换成 ${escapeControlChars(found.cwd)} 重跑同一条命令（其余参数照旧）——本次未写入任何内容`
+        `把 --cwd 换成 ${quoteCommandArg(escapeControlChars(found.cwd))} 重跑同一条命令（其余参数照旧）——本次未写入任何内容`
       );
     case 'misplaced':
       return (
@@ -273,7 +274,7 @@ function notInProjectMessage(sourceId: string, cwd: string, found: ElsewhereSess
     case 'other-directory':
       return (
         `${what}；这个 id 的会话记录的工作目录是 ${escapeControlChars(found.cwd)}，不是这次的 ${escapeControlChars(cwd)}（${escapeControlChars(found.filePath)}）——` +
-        `要导入它请把 --cwd 换成 ${escapeControlChars(found.cwd)} 重跑，或确认是不是抄错了会话 id——本次未写入任何内容`
+        `要导入它请把 --cwd 换成 ${quoteCommandArg(escapeControlChars(found.cwd))} 重跑，或确认是不是抄错了会话 id——本次未写入任何内容`
       );
     case 'unreadable':
       return (
@@ -282,7 +283,7 @@ function notInProjectMessage(sourceId: string, cwd: string, found: ElsewhereSess
       );
     case 'none':
       return (
-        `${what}；可用 watch sessions --cwd ${escapeControlChars(cwd)} 核对会话 id，` +
+        `${what}；可用 watch sessions --cwd ${quoteCommandArg(escapeControlChars(cwd))} 核对会话 id，` +
         '或确认 --cwd 与当初开这个会话的工作目录一致后重试——本次未写入任何内容'
       );
   }
@@ -312,7 +313,7 @@ async function continuedImportBlock(ref: SessionRef): Promise<string | null> {
   const target = await continuedTargetState(ref.filePath, counts.sessionId!);
   const next =
     target === 'present'
-      ? `官方 Codex 迁移器只导续接会话：请改用 watch import-codex prepare ${id} --cwd ${escapeControlChars(ref.cwd)} --experimental 导入最新状态（续接会话包含转出前的完整历史）`
+      ? `官方 Codex 迁移器只导续接会话：请改用 watch import-codex prepare ${quoteCommandArg(id)} --cwd ${quoteCommandArg(escapeControlChars(ref.cwd))} --experimental 导入最新状态（续接会话包含转出前的完整历史）`
       : target === 'missing'
         ? `续接会话文件现在不存在（可能被移走或删除）；官方 Codex 迁移器会跳过这条会话，Watch 无法确认后续内容在哪——先在原生 Claude Code 里确认那条会话`
         : `无法确认续接会话文件是否存在；官方 Codex 迁移器会跳过这条会话，先修好它的路径或确认那条会话再重试`;
@@ -526,7 +527,15 @@ export class OfficialCodexImport {
     const previous = await this.status(planId);
     if (previous.status === 'imported') return previous;
     if (!previous.plan.target) throw new Error('这份计划早于目标级保护；请重新预览后再导入');
-    if (!previous.canConfirm) throw new Error('这次导入已经尝试过；请用 status 查看结果，不要重复写入');
+    if (!previous.canConfirm) {
+      // canConfirm=false 有两种原因：已 claim（started.json 在）或计划早于目标级保护（无 target.policy）。
+      // status 为 prepared 说明没有 started.json，后者才是真实原因；统一说「已经尝试过」会把人引去找不存在的执行记录。
+      throw new Error(
+        previous.status === 'prepared'
+          ? '这份计划早于目标级保护；请重新预览后再导入'
+          : '这次导入已经尝试过；请用 status 查看结果，不要重复写入',
+      );
+    }
     const { plan } = previous;
     const target = plan.target!;
     // 三项前置条件以前合成一句「Codex 版本或数据目录在预览之后已变化」：用户分不清是自己换了
