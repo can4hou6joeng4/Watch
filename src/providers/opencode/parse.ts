@@ -1085,6 +1085,7 @@ function v2UserAttachmentEvents(
   data: V2MessageData,
   timestamp: string,
   unknown: Map<string, number>,
+  notes: string[],
 ): ProcessEvent[] {
   const events: ProcessEvent[] = [];
   const files = data.files;
@@ -1109,6 +1110,15 @@ function v2UserAttachmentEvents(
         const base64 = typeof file.data === 'string' && file.data ? file.data : undefined;
         const image = V2_IMAGE_MIMES.has(file.mime);
         const placeholder = `[附件：${file.mime}${name ? `，${name}` : ''}]`;
+        const link = uri !== undefined && /^https?:\/\//i.test(uri);
+        // 图片只有不透明引用（如 media:<hash>）或什么都没有时，任何目标都无法还原它。
+        // 以前仍挂一个没有 data / url 的 image attachment：claude 的 user 轮直接丢掉
+        // （既不写图也不写占位），opencode 的 file part 同样为 null，全程无披露。
+        // 现在把占位并进正文（turnKey 稳定、所有目标都看得到），不再伪造可搬运的附件。
+        if (image && !base64 && !link) {
+          notes.push(`${placeholder}（图片数据没有存在会话记录里，只有引用；Watch 无法还原它）`);
+          continue;
+        }
         events.push({
           kind: 'text',
           timestamp,
@@ -1119,6 +1129,7 @@ function v2UserAttachmentEvents(
             kind: image ? 'image' : 'file',
             mediaType: file.mime,
             ...(image && base64 ? { data: base64 } : {}),
+            ...(image && !base64 && link ? { url: uri } : {}),
             ...(!image && uri ? { url: uri } : {}),
             ...(name ? { filename: name } : {}),
           },
@@ -1160,8 +1171,12 @@ function v2UserTurn(row: V2MessageRow, data: V2MessageData, unknown: Map<string,
   const normalized = normalizeUserText(raw);
   const time = typeof data.time?.created === 'number' ? data.time.created : row.time_created;
   const timestamp = isoFromEpochMs(time);
-  const events = v2UserAttachmentEvents(data, timestamp, unknown);
-  if (!normalized) {
+  const notes: string[] = [];
+  const events = v2UserAttachmentEvents(data, timestamp, unknown, notes);
+  // 无法还原的附件占位并进正文：turnKey 稳定，所有目标（含只搬正文的）都能看到，
+  // 不需要每家写出侧各补一条降级分支。
+  const text = [normalized, ...notes].filter(Boolean).join('\n\n');
+  if (!text) {
     // 纯附件 / 纯技能提问：上游 content 由附件与技能文本组成，仍会产出 user 消息。
     // 以前一律按「无文本」跳过，整轮消失；有 events 时保留空正文轮，由写出侧补占位。
     if (events.length > 0) return { role: 'user', text: '', timestamp, provider: 'opencode', events };
@@ -1175,7 +1190,7 @@ function v2UserTurn(row: V2MessageRow, data: V2MessageData, unknown: Map<string,
     }
     return null;
   }
-  const turn: UnifiedTurn = { role: 'user', text: normalized, timestamp, provider: 'opencode' };
+  const turn: UnifiedTurn = { role: 'user', text, timestamp, provider: 'opencode' };
   if (events.length > 0) turn.events = events;
   return turn;
 }

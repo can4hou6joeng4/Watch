@@ -277,16 +277,19 @@ export class OfficialOpenCodeImport {
     const plan = await this.deps.jobs.routePlan<OpenCodeImportPlan>(planId, ROUTE, 3);
     const outcome = await this.deps.jobs.routeOutcome<OpenCodeImportOutcome>(planId);
     const attempted = await this.deps.jobs.attempted(planId);
+    // 与展示的 status 同一口径：未知 outcome 状态归一后按 attempted 落到 uncertain，
+    // requiresManualReview 不能再看原始 status，否则会出现「状态 uncertain 却不需要人工复核」。
+    const status = knownOutcomeStatus(outcome?.status, 'imported') ?? (attempted ? 'uncertain' : 'prepared');
     return {
       planId,
       plan,
-      status: knownOutcomeStatus(outcome?.status, 'imported') ?? (attempted ? 'uncertain' : 'prepared'),
+      status,
       outcome,
       warnings: WARNINGS,
       canConfirm: !attempted && plan.target.policy === 'opencode-official-target-v1',
       clientVisibility: 'not-run',
       modelContinuation: 'not-run',
-      requiresManualReview: outcome?.status === 'uncertain' || outcome?.targetLock === 'held',
+      requiresManualReview: status === 'uncertain' || outcome?.targetLock === 'held',
       targetLockPath: path.join(plan.target.path, OPENCODE_IMPORT_TARGET_LOCK),
     };
   }

@@ -60,8 +60,18 @@ export async function acquireOpenCodeImportTarget(
       birthtimeNs: info.birthtimeNs,
       size: info.size,
     };
-  } finally {
+  } catch (error) {
+    // 锁文件已由 wx 建出：内容没写成功就删除，否则之后每次导入都会撞 EEXIST，
+    // 被讲成「还有进行中或结果未知的导入」，而实际上没有任何导入在跑。
+    await handle.close().catch(() => {});
+    await unlink(file).catch(() => {});
+    throw error;
+  }
+  try {
     await handle.close();
+  } catch (error) {
+    await unlink(file).catch(() => {});
+    throw error;
   }
   return {
     release: async () => {
