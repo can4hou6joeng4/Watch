@@ -212,6 +212,42 @@ function ensureMinimalSchema(db: DatabaseSync): void {
   `);
 }
 
+/**
+ * 在已建表的连接上插入一条空会话行。调用方负责事务：导入路径必须让它随 ROLLBACK 撤销，
+ * 否则失败的导入会在共享 opencode.db 里留下可见的空会话行（第 680 轮）。
+ */
+function insertOpencodeSessionRow(db: DatabaseSync, cwd: string, dbPath: string): SessionRef {
+  const t = nowMs();
+  const sessionId = sortableId('ses', t, 1, true);
+  let projectId = 'global';
+  try {
+    const hit = db.prepare('SELECT id FROM project WHERE worktree = ?').get(cwd) as { id: string } | undefined;
+    if (hit?.id) projectId = hit.id;
+  } catch { /* keep global */ }
+  // 列交集写入：opencode 升级可能给 session 表加列，硬编码全列 INSERT 会直接炸；
+  // 只写我们关心的列（其余落表默认，与 TUI 原生建行的 NULL 形态一致）。
+  const desired: Record<string, unknown> = {
+    id: sessionId,
+    project_id: projectId,
+    slug: slugFromCwd(cwd),
+    directory: cwd,
+    title: `Imported - ${isoTimestamp(t)}`,
+    version: latestSessionVersion(db),
+    time_created: t,
+    time_updated: t,
+    agent: 'build',
+    model: JSON.stringify({ id: 'gpt-5.6-luna', providerID: 'opencode-go', variant: 'high' }),
+  };
+  const existing = new Set(
+    (db.prepare('PRAGMA table_info(session)').all() as { name: string }[]).map((c) => c.name),
+  );
+  const cols = Object.keys(desired).filter((c) => existing.has(c));
+  db.prepare(
+    `INSERT INTO session (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+  ).run(...cols.map((c) => desired[c] as string));
+  return { provider: 'opencode', sessionId, filePath: dbPath, cwd };
+}
+
 export async function createEmptyOpencodeSession(cwd: string): Promise<SessionRef> {
   if (!path.isAbsolute(cwd)) throw new Error(`cwd 必须是绝对路径: ${escapeControlChars(cwd)}`);
   const dbPath = opencodeDbPath();
@@ -224,8 +260,6 @@ export async function createEmptyOpencodeSession(cwd: string): Promise<SessionRe
   }
   // 路径上已有别人的文件 / 库时不能接管：`ensureMinimalSchema` 会就地建表把原内容覆盖
   assertUsableOpencodeDb(dbPath);
-  const t = nowMs();
-  const sessionId = sortableId('ses', t, 1, true);
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(dbPath);
@@ -234,36 +268,10 @@ export async function createEmptyOpencodeSession(cwd: string): Promise<SessionRe
   }
   try {
     ensureMinimalSchema(db);
-    let projectId = 'global';
-    try {
-      const hit = db.prepare('SELECT id FROM project WHERE worktree = ?').get(cwd) as { id: string } | undefined;
-      if (hit?.id) projectId = hit.id;
-    } catch { /* keep global */ }
-    // 列交集写入：opencode 升级可能给 session 表加列，硬编码全列 INSERT 会直接炸；
-    // 只写我们关心的列（其余落表默认，与 TUI 原生建行的 NULL 形态一致）。
-    const desired: Record<string, unknown> = {
-      id: sessionId,
-      project_id: projectId,
-      slug: slugFromCwd(cwd),
-      directory: cwd,
-      title: `Imported - ${isoTimestamp(t)}`,
-      version: latestSessionVersion(db),
-      time_created: t,
-      time_updated: t,
-      agent: 'build',
-      model: JSON.stringify({ id: 'gpt-5.6-luna', providerID: 'opencode-go', variant: 'high' }),
-    };
-    const existing = new Set(
-      (db.prepare('PRAGMA table_info(session)').all() as { name: string }[]).map((c) => c.name),
-    );
-    const cols = Object.keys(desired).filter((c) => existing.has(c));
-    db.prepare(
-      `INSERT INTO session (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
-    ).run(...cols.map((c) => desired[c] as string));
+    return insertOpencodeSessionRow(db, cwd, dbPath);
   } finally {
     try { db.close(); } catch { /* ignore */ }
   }
-  return { provider: 'opencode', sessionId, filePath: dbPath, cwd };
 }
 
 type OpencodeModelInfo = { providerID?: string; modelID?: string; variant?: string };
@@ -467,7 +475,6 @@ export async function importTurnsToOpencode(
   if ((await probeOpencodeDbFile(dbPath)) === 'missing') ensureOpencodeDbDir(dbPath);
   // 已有别人的文件 / 库时同样不能接管（`into` 路径也一样：指向别人的库就会往里写四张表）
   assertUsableOpencodeDb(dbPath);
-  const ref = into ?? (await createEmptyOpencodeSession(cwd));
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(dbPath);
@@ -475,15 +482,17 @@ export async function importTurnsToOpencode(
     throw opencodeDbSqliteError(dbPath, '打开', error);
   }
   try {
-    // 预检必须早于任何 DDL：`ensureMinimalSchema` 的建表同样是持久写入。否则守卫报
-    // 「本次未写入任何内容」时，库结构（如被删的 part 表）已经被重建，库字节已经改变。
-    assertOpencodeTargetNotReverted(db, ref.sessionId);
+    // 已有目标时先只读预检；新建会话还没有任何回退点，不需要（也不该）在事务外先落一行。
+    if (into) assertOpencodeTargetNotReverted(db, into.sessionId);
     db.exec('BEGIN');
     try {
+      // 新建会话行与建表 DDL 都在事务内（第 680 轮）：以前 createEmptyOpencodeSession 用独立
+      // 连接自动提交，事务内任一步失败后 ROLLBACK 只撤销 message/part，空会话行（以及首次建表）
+      // 留在共享库里，错误文案却声称「库回到写入前状态」。
+      ensureMinimalSchema(db);
+      const ref = into ?? insertOpencodeSessionRow(db, cwd, dbPath);
       // 必须在事务内重查；预检通过后，原生客户端仍可能登记新的回退点。
       assertOpencodeTargetNotReverted(db, ref.sessionId);
-      // into 指向的库若被清库/重装，兜底建表；DDL 在事务内，失败会随 ROLLBACK 一并撤销。
-      ensureMinimalSchema(db);
       // replace 语义 = 清空重建：DELETE 先于写入执行，baseline 归零后对账「重建后总数 == turns 总数」；
       // append 语义 = baseline + 期望增量 == after。两种模式共用同一断言。
       const baseline = opts?.replace
@@ -494,11 +503,11 @@ export async function importTurnsToOpencode(
       assertOpencodeWrite(baseline, snapshotOpencodeCounts(db, ref.sessionId), turns);
       assertOpencodeToolPayloads(db, ref.sessionId, partsBefore, turns);
       db.exec('COMMIT');
+      return ref;
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw error;
     }
-    return ref;
   } finally {
     try { db.close(); } catch { /* ignore */ }
   }
