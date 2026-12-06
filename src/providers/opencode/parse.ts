@@ -151,6 +151,23 @@ function messageUsage(data: OpencodeMessageData | null): TokenUsage | undefined 
   return { inputTokens, outputTokens };
 }
 
+/**
+ * 合并同一 assistant turn 的两条 message 的用量。
+ *
+ * OpenCode 把含工具调用的回复拆成 tool-calls 与最终文本两条 message，它们是两次独立的
+ * API 调用、各有自己的 `tokens`：合并回同一 turn 必须相加，覆盖会漏掉前一次调用
+ * （2026-12-06 第 682 轮审计：150/15 被报成 50/5）。
+ * 例外是 Watch 自己写出的旧会话：两条 message 携带同一份 usage（同一个数字被复制两遍），
+ * 完全相同的两份只能留一份，相加会凭空翻倍。相等的两份更可能是副本而非两次调用
+ * （真实调用的输入随工具结果增长，几乎不可能逐项相同）；即便误判，也只回到「取一份」
+ * 的旧行为，不会比现状更差。写出侧从本轮起只在最后一条 message 上写 usage。
+ */
+function mergeUsage(prev: TokenUsage | undefined, next: TokenUsage): TokenUsage {
+  if (!prev) return next;
+  if (prev.inputTokens === next.inputTokens && prev.outputTokens === next.outputTokens) return prev;
+  return { inputTokens: prev.inputTokens + next.inputTokens, outputTokens: prev.outputTokens + next.outputTokens };
+}
+
 function isToolPart(part: OpencodePartData): part is {
   type: 'tool';
   callID?: string;
@@ -559,7 +576,7 @@ function messageToTurn(
   ) {
     prevTurn.text = prevTurn.text ? `${prevTurn.text}\n\n${text}` : text;
     if (events.length > 0) prevTurn.events = [...(prevTurn.events ?? []), ...events];
-    if (usage) prevTurn.usage = usage;
+    if (usage) prevTurn.usage = mergeUsage(prevTurn.usage, usage);
     return null;
   }
 

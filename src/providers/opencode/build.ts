@@ -549,9 +549,11 @@ function assertOpencodeWrite(before: OpencodeCounts, after: OpencodeCounts, turn
       return n + (hasTool && hasText(t) ? 2 : 1);
     }, 0),
     reasoning: turns.reduce((n, t) => n + (t.events ?? []).filter((e) => e.kind === 'thinking').length, 0),
-    // 与 writeOpencodeTurns 的写入规则同源：tool_call 每个一条 tool part；
-    // tool_result 若配对到先前的 call 则 UPDATE 原 part 不增行，否则单独成 part
+    // 与 writeOpencodeTurns / expectedOpencodeToolCalls 同源：没有 tool_call 的轮次
+    // 不写任何 tool part（else 分支只处理 thinking / 附件 / 正文），孤立 tool_result
+    // 不能在对账里被算成会新增一行，否则会以「期望增量 1 实得 0」回滚整次导入
     tool: turns.reduce((n, t) => {
+      if (!(t.events ?? []).some((e) => e.kind === 'tool_call')) return n;
       let count = 0;
       const pending = new Set<string>();
       for (const ev of t.events ?? []) {
@@ -653,15 +655,17 @@ async function writeOpencodeTurns(
         .map((ev) => (ev.kind === 'text' ? buildFilePartData(ev) : null))
         .filter((s): s is string => s !== null);
 
-      const insertAssistantMessage = (id: string, time: number, completedTime: number, toolFinish: boolean) => {
-        const msgData = buildAssistantMessageData({ time, completedTime, parentId, cwd, model, hasToolEvents: toolFinish, usage: turn.usage });
+      const insertAssistantMessage = (id: string, time: number, completedTime: number, toolFinish: boolean, usage?: TokenUsage) => {
+        const msgData = buildAssistantMessageData({ time, completedTime, parentId, cwd, model, hasToolEvents: toolFinish, usage });
         db.prepare('INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)').run(id, ref.sessionId, time, time, msgData);
       };
 
       if (hasToolEvents) {
         const toolMsgId = nextId('msg', messageTime);
         const toolCompletedTime = messageTime + (turn.events?.length ?? 0) * 100 + 500;
-        insertAssistantMessage(toolMsgId, messageTime, toolCompletedTime, true);
+        // 同一轮的 usage 只写一份：带最终文本时落在文本 message 上，否则落在工具 message 上。
+        // 两条都写同一份会让 OpenCode 自己的会话合计与 Watch 的读取侧都翻倍。
+        insertAssistantMessage(toolMsgId, messageTime, toolCompletedTime, true, hasText ? undefined : turn.usage);
         let partTime = messageTime;
         const addPart = (data: string) => {
           partTime += 1;
@@ -718,7 +722,7 @@ async function writeOpencodeTurns(
           const textMsgId = nextId('msg', textMsgTime);
           lastMessageTime = textMsgTime;
           const textCompletedTime = textMsgTime + 500;
-          insertAssistantMessage(textMsgId, textMsgTime, textCompletedTime, false);
+          insertAssistantMessage(textMsgId, textMsgTime, textCompletedTime, false, turn.usage);
           let textPartTime = textMsgTime;
           const addTextPart = (data: string) => {
             textPartTime += 1;
@@ -732,7 +736,7 @@ async function writeOpencodeTurns(
       } else {
         const msgId = nextId('msg', messageTime);
         const completedTime = messageTime + (turn.events?.length ?? 0) * 100 + 500;
-        insertAssistantMessage(msgId, messageTime, completedTime, false);
+        insertAssistantMessage(msgId, messageTime, completedTime, false, turn.usage);
         let partTime = messageTime;
         const addPart = (data: string) => {
           partTime += 1;

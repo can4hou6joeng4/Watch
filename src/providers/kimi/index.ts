@@ -334,8 +334,13 @@ export async function kimiSessionUsage(ref: SessionRef): Promise<TokenUsage | nu
         if (typeof r.usageScope === 'string' && r.usageScope !== 'turn') continue;
         const usage = asJsonObject(r.usage);
         if (!usage) continue;
-        input += toNum(usage.inputOther) + toNum(usage.inputCacheRead) + toNum(usage.inputCacheCreation);
-        output += toNum(usage.output);
+        const turnInput = toNum(usage.inputOther) + toNum(usage.inputCacheRead) + toNum(usage.inputCacheCreation);
+        const turnOutput = toNum(usage.output);
+        // 全 0 是占位（与 usageFromRecord() 同口径）：它既不是真实用量，也不能算「这一轮已有
+        // usage.record」而丢掉后面 step.end 的真实数字
+        if (turnInput === 0 && turnOutput === 0) continue;
+        input += turnInput;
+        output += turnOutput;
         saw = true;
         turnHasRecord = true;
         continue;

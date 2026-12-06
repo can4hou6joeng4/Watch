@@ -583,7 +583,17 @@ export async function findGrokSessionById(
   sessionId: string,
   sessionsRoot?: string,
 ): Promise<{ ref: SessionRef; updatedAt: number; preview?: string } | null> {
-  const root = sessionsRoot ?? grokSessionsRoot();
+  // 根目录解析失败（GROK_HOME 相对路径 / 数据根被文件占住）不是「这家没有这个会话」：
+  // 必须按 SessionLookupFailureError 上报，否则 open 的第一句仍是「未找到会话」
+  let root: string;
+  try {
+    root = sessionsRoot ?? grokSessionsRoot();
+  } catch (error) {
+    throw new SessionLookupFailureError(
+      'incomplete',
+      `无法确认 Grok 会话目录：${describePathReadFailureReason(error)}`,
+    );
+  }
   let dirs: import('node:fs').Dirent[];
   try {
     dirs = await readdir(root, { withFileTypes: true });
@@ -1041,6 +1051,10 @@ export async function importTurnsToGrok(
     }
   }
 
+  // 读既有 ACP 行必须早于任何写入：updates.jsonl 读不出来时整次拒绝，
+  // 不能留下「chat_history 已改、updates 没变」的半写状态（原生 /resume 读的是 updates）
+  const existingUpdates = opts?.replace ? [] : await readRawLines(updatesPath);
+
   await writeFileAtomic(chatPath, pieces.join('\n') + '\n', {
     backup: Boolean(into?.filePath),
     verify: async (tmp) =>
@@ -1055,7 +1069,6 @@ export async function importTurnsToGrok(
   });
 
   // ACP 日志：原生 /resume 与 session restore 读这里；追加时保留既有行（与 chat_history 对称）
-  const existingUpdates = opts?.replace ? [] : await readRawLines(updatesPath);
   const updateLines = buildGrokUpdateLines(turns, ref.sessionId, modelId, countUserChunks(existingUpdates), Date.now());
   const nextUpdates = [...existingUpdates, ...updateLines];
   if (updateLines.length > 0 || opts?.replace) {

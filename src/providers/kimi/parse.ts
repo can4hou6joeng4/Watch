@@ -281,7 +281,10 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
     }
 
     if (type === 'usage.record') {
-      // 原生 kimi 把用量记成独立 usage.record 事件，归属最后一次 assistant 回复
+      // 原生 kimi 把用量记成独立 usage.record 事件，归属最后一次 assistant 回复。
+      // step 级记录是同一轮拆出来的中间量：kimiSessionUsage() 同样跳过非 turn scope，
+      // 取它会用中间值覆盖这一轮的真实用量，且结果取决于记录顺序。
+      if (typeof r.usageScope === 'string' && r.usageScope !== 'turn') continue;
       const usage = usageFromRecord(asRecord(r.usage));
       if (usage && turns.at(-1)?.role === 'assistant') turns.at(-1)!.usage = usage;
       continue;
