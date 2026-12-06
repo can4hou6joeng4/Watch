@@ -359,22 +359,27 @@ export function textKey(t: UnifiedTurn): string {
 /**
  * 配对轮的事件选择：不能用「事件数组更长」单独决定覆盖方向。
  * 目标有、来源没有的调用 / 结果必须保留；来源有、目标没有的调用则取来源那份。
- * 调用覆盖关系相同（或双方都没有调用）时才按事件数量取更全的一份。
+ * 调用覆盖关系相同（或双方都没有调用）时按**目标能承载的事件数**取舍：
+ * 目标写不进去的事件（用户侧文本 / 同文助手文本 / 不支持的附件）再多也不算更全，
+ * 否则 `countPairedTurnsMissingEvents` 判成缺过程事件、合并却选目标那份，
+ * 每次交接都重写且永远补不上（无限重写循环）。
  */
-function mergePairedTurn(source: UnifiedTurn, dest: UnifiedTurn): UnifiedTurn {
+function mergePairedTurn(source: UnifiedTurn, dest: UnifiedTurn, caps?: EventCarryCaps): UnifiedTurn {
   const sourceCalls = callEventIdentities(source);
   const destCalls = callEventIdentities(dest);
   const sourceCoversDest = isMultisetSubset(destCalls, sourceCalls);
   const destCoversSource = isMultisetSubset(sourceCalls, destCalls);
+  const sourceCarriable = carriableEventCount(source, caps);
+  const destCarriable = carriableEventCount(dest, caps);
   let useSource: boolean;
   if (sourceCoversDest && destCoversSource) {
-    useSource = (source.events?.length ?? 0) > (dest.events?.length ?? 0);
+    useSource = sourceCarriable > destCarriable;
   } else if (sourceCoversDest) {
     useSource = true;
   } else if (destCoversSource) {
     useSource = false;
   } else {
-    useSource = (source.events?.length ?? 0) > (dest.events?.length ?? 0);
+    useSource = sourceCarriable > destCarriable;
   }
   return useSource ? { ...dest, events: source.events } : dest;
 }
@@ -384,7 +389,7 @@ function mergePairedTurn(source: UnifiedTurn, dest: UnifiedTurn): UnifiedTurn {
  * 再接上 source 未匹配的中间缺口与后缀。匹配点之前的 source 轮必须原样保留——
  * 否则「某轮只是缺事件」触发的整份重写会顺手吞掉来源里真正新增的中间问答。
  */
-export function mergeTurns(source: UnifiedTurn[], dest: UnifiedTurn[]): UnifiedTurn[] {
+export function mergeTurns(source: UnifiedTurn[], dest: UnifiedTurn[], caps?: EventCarryCaps): UnifiedTurn[] {
   let si = 0;
   const out: UnifiedTurn[] = [];
   for (const d of dest) {
@@ -397,7 +402,7 @@ export function mergeTurns(source: UnifiedTurn[], dest: UnifiedTurn[]): UnifiedT
     }
     if (found >= 0) {
       for (let i = si; i < found; i++) out.push(source[i]!);
-      out.push(mergePairedTurn(source[found]!, d));
+      out.push(mergePairedTurn(source[found]!, d, caps));
       si = found + 1;
     } else {
       out.push(d);

@@ -3213,7 +3213,7 @@ export async function handoff(
   // 目标能力参与对账：写不进去的事件（用户侧文本 / 同文助手文本 / 不支持的附件）不算「缺过程事件」，
   // 否则每次交接都会判成需要整份重写（第九十三轮）。
   const replace = Boolean(into && shouldReplacePairedSession(turns, destTurns, target));
-  let outgoing = replace ? mergeTurns(turns, destTurns) : into ? diffTurns(turns, destTurns) : turns;
+  let outgoing = replace ? mergeTurns(turns, destTurns, target) : into ? diffTurns(turns, destTurns) : turns;
   if (!replace && into) {
     const seen = new Set(
       destTurns.flatMap((t) => (t.events ?? []).map((e) => e.callId).filter((id): id is string => Boolean(id))),
@@ -3461,7 +3461,7 @@ export async function handoff(
               // 又在原生 CLI 里继续聊过（目标独有的轮次根本不参与 diffTurns 比较）。用来源整份
               // 覆盖会把它们静默删掉，而结果只有 `turnCount: 0`。mergeTurns 保留目标独有轮次、
               // 并在来源过程事件更全时取来源那份——与非零增量的 replace 分支是同一份载荷。
-              await guardedWrite(dedupeCallEvents(mergeTurns(turns, destTurns)), { replace: true });
+              await guardedWrite(dedupeCallEvents(mergeTurns(turns, destTurns, target)), { replace: true });
               rewroteTarget = true;
               addFinding(findings, 'handoff.rewrite_only', 'synthesized', 1);
             }
