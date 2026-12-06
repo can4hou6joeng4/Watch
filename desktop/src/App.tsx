@@ -125,19 +125,30 @@ export default function App() {
     if (!native()) return;
     let cancelled = false;
     void loadRecents();
+    // 列不出终端时下拉框只剩系统终端：mode 也必须跟着退回可用值，否则界面显示 terminal、
+    // 实际仍拿保存过的 kaku/iterm2 去启动（必然失败）。copy 不受影响。
+    const fallbackTerminals = () => {
+      setAvailable(['terminal']);
+      setMode((saved) => (saved === 'copy' ? saved : 'terminal'));
+    };
     void invoke<{ providers?: Provider[] }>('list_available_providers').then((data) => { if (cancelled) return; if (Array.isArray(data.providers)) { setProviders(data.providers); setProviderFailures(providerDetectFailures(data.providers)); setProvidersError(''); } else { setProviderFailures([]); setProvidersError('providers 没有返回列表'); } }).catch((error) => { if (!cancelled) { setProviderFailures([]); setProvidersError(message(error)); } });
     void invoke<string[]>('list_terminals').then((list) => {
       if (cancelled) return;
+      if (!Array.isArray(list)) {
+        fallbackTerminals();
+        setTerminalsError('列不出本机终端（list_terminals 没有返回列表）');
+        return;
+      }
       const usable = usableTerminals(list, Object.keys(terminalLabels)) as TerminalId[];
       setAvailable(usable);
-      setTerminalsError(Array.isArray(list) ? '' : '列不出本机终端（list_terminals 没有返回列表）');
+      setTerminalsError('');
       setMode((saved) => {
         if (saved === 'copy') return saved;
         let persisted = false;
         try { persisted = localStorage.getItem('watch-launch-mode') !== null; } catch { /* Use discovery defaults. */ }
         return persisted && usable.includes(saved) ? saved : (['kaku', 'iterm2', 'ghostty'] as TerminalId[]).find((entry) => usable.includes(entry)) ?? 'terminal';
       });
-    }).catch((error) => { if (!cancelled) setTerminalsError(message(error)); });
+    }).catch((error) => { if (!cancelled) { fallbackTerminals(); setTerminalsError(message(error)); } });
     return () => { cancelled = true; };
   }, []);
   useEffect(() => {
