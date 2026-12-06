@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { clipCodePoints, escapeControlChars } from './display.js';
 
@@ -57,16 +57,21 @@ export function readSqliteFileHead(filePath: string): SqliteFileHead {
 /**
  * 以只读连接打开已有的 SQLite 库并执行一段读取。
  *
- * WAL 模式的库被只读打开时会顺带生成空的 `-shm` / `-wal`，所以只删掉「打开之前不存在、
- * 由这次读取生成」的那两个，不在别人的目录里留垃圾。读不出来时把错误交给调用方判断——
- * 「读不出来」不等于「这不是我们的库」，也不等于「这里没有记录」。
+ * WAL 模式的库被只读打开时会顺带生成 `-shm` / `-wal`，但这里**不清理**它们：这两个文件
+ * 属于 SQLite，同一个库上可能还有别的连接（另一个 watch 进程、Codex 桌面端）正在读写。
+ * 以前按「打开前不存在就删」清理，快照与删除之间若有并发写者，它刚建的 `-wal`（可能含
+ * 已提交未 checkpoint 的帧）与 `-shm` 会被删掉：轻则丢最近提交，重则两个 wal-index
+ * 并存、后续报 database disk image is malformed。删除失败还被空 catch 吞掉，没有任何告警。
+ * SQLite 在最后一个读写连接关闭时会自行 checkpoint 并删掉它们；只读连接留下的空文件
+ * 也会被下一次连接复用。宁可留下 SQLite 自己的伴生文件，也不冒删掉别人数据的风险。
+ *
+ * 读不出来时把错误交给调用方判断——「读不出来」不等于「这不是我们的库」，
+ * 也不等于「这里没有记录」。
  *
  * 只用于**已经确认存在**的库文件；库不存在时 `DatabaseSync` 会抛错，不会替调用方创建。
  * 调用方负责先做路径与归属检查（文件头 / 表名），这里只保证连接本身不改动库内容。
  */
 export function withReadOnlySqlite<T>(filePath: string, fn: (db: DatabaseSync) => T): { value: T } | { error: unknown } {
-  const companions = [`${filePath}-shm`, `${filePath}-wal`];
-  const preexisting = new Set(companions.filter((p) => existsSync(p)));
   try {
     const db = new DatabaseSync(filePath, { readOnly: true });
     try {
@@ -76,15 +81,6 @@ export function withReadOnlySqlite<T>(filePath: string, fn: (db: DatabaseSync) =
     }
   } catch (error) {
     return { error };
-  } finally {
-    for (const p of companions) {
-      if (preexisting.has(p)) continue;
-      try {
-        unlinkSync(p);
-      } catch {
-        // 没生成就没什么可删；删不掉也不该盖住本次要报的错
-      }
-    }
   }
 }
 
