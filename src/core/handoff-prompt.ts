@@ -522,15 +522,51 @@ function keepCompactAnchor(
  * 会话原文可能带着未闭合的代码围栏 / `<details>` / HTML 注释：它们会把其后 Watch 自己写的
  * 固定小节（`## 继续工作`、注入防护行）吞进代码块或折叠区，目标助手根本看不到。
  * 在正文末尾按**实际打开**的结构补上闭合；围栏与注释里的字面标签不算数（第 344 轮）。
+ *
+ * 第 681 轮补了三处「补出的闭合反而变成新的开启」：闭合围栏必须补在开围栏的同一缩进上
+ * （列表项里的围栏在 0 列闭合会先结束列表项，再开启一个文档级围栏）；反引号围栏的 info
+ * string 含反引号时按 CommonMark 不是围栏；行内代码跨度优先于内联 HTML，`` `<!--` `` /
+ * `` `</details>` `` 只是代码内容。闭合顺序先内后外：注释与围栏里的一切都是惰性文本。
  */
 function closeOpenBlocks(body: string[]): string[] {
   const out = [...body];
-  let fence: { char: string; len: number } | null = null;
+  let fence: { char: string; len: number; indent: string } | null = null;
   let details = 0;
   let commentOpen = false;
   const countTags = (visible: string): void => {
     details += (visible.match(/<details\b/gi) ?? []).length;
     details -= (visible.match(/<\/details\s*>/gi) ?? []).length;
+  };
+  // 行内代码跨度：同一行里一个反引号串后面有等长的串才算代码（CommonMark 的跨度可以跨行，
+  // 这里不追，配不上的裸反引号按普通文本处理，保持保守）。只影响注释与标签的识别。
+  const stripCodeSpans = (line: string): string => {
+    const runs = [...line.matchAll(/`+/g)];
+    if (runs.length === 0) return line;
+    let visible = '';
+    let from = 0;
+    let k = 0;
+    while (k < runs.length) {
+      const open = runs[k]!;
+      let close = -1;
+      for (let j = k + 1; j < runs.length; j++) {
+        if (runs[j]![0].length === open[0].length) {
+          close = j;
+          break;
+        }
+      }
+      if (close < 0) {
+        // 没有配对：这个串只是字面文本
+        const end = open.index! + open[0].length;
+        visible += line.slice(from, end);
+        from = end;
+        k += 1;
+        continue;
+      }
+      visible += line.slice(from, open.index!);
+      from = runs[close]!.index! + runs[close]![0].length;
+      k = close + 1;
+    }
+    return visible + line.slice(from);
   };
   // body 的数组元素可以自带换行（一轮正文就是一个元素）：逐个按行扫描，否则围栏永远看不见
   for (const line of body.flatMap((item) => item.split('\n'))) {
@@ -539,45 +575,49 @@ function closeOpenBlocks(body: string[]): string[] {
       const close = line.indexOf('-->');
       if (close < 0) continue;
       commentOpen = false;
-      countTags(line.slice(close + 3));
+      countTags(stripCodeSpans(line.slice(close + 3)));
       continue;
     }
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       // 关闭围栏：同字符、长度不短于开启、其后只有空白
-      if (marker && marker[1]![0] === fence.char && marker[1]!.length >= fence.len && marker[2]!.trim() === '') {
+      if (marker && marker[2]![0] === fence.char && marker[2]!.length >= fence.len && marker[3]!.trim() === '') {
         fence = null;
       }
       continue;
     }
-    if (marker) {
-      fence = { char: marker[1]![0]!, len: marker[1]!.length };
+    // CommonMark：反引号围栏的 info string 不得含反引号，否则这一行只是段落
+    if (marker && !(marker[2]![0] === '`' && marker[3]!.includes('`'))) {
+      fence = { char: marker[2]![0]!, len: marker[2]!.length, indent: marker[1]! };
       continue;
     }
     // 行内的 HTML 注释段先剥离，剩下的可见文本才参与标签计数
     let visible = '';
     let i = 0;
-    while (i < line.length) {
-      const open = line.indexOf('<!--', i);
+    const text = stripCodeSpans(line);
+    while (i < text.length) {
+      const open = text.indexOf('<!--', i);
       if (open < 0) {
-        visible += line.slice(i);
+        visible += text.slice(i);
         break;
       }
-      visible += line.slice(i, open);
+      visible += text.slice(i, open);
       commentOpen = true;
-      const close = line.indexOf('-->', open + 4);
+      const close = text.indexOf('-->', open + 4);
       if (close < 0) break;
       commentOpen = false;
       i = close + 3;
     }
     countTags(visible);
   }
-  if (fence) out.push(fence.char.repeat(fence.len), '');
+  // 顺序先内后外：`<!--` 到 `-->` 之间的一切（包括 `</details>`）都会被当成注释文本，
+  // 围栏里的行同理。开围栏时 details 只会是围栏外层打开的，所以先关围栏。
+  if (fence) out.push(`${fence.indent}${fence.char.repeat(fence.len)}`, '');
+  if (commentOpen) out.push('-->', '');
   if (details > 0) {
     for (let i = 0; i < details; i++) out.push('</details>');
     out.push('');
   }
-  if (commentOpen) out.push('-->', '');
   return out;
 }
 
@@ -725,6 +765,9 @@ function maskManifestCredentials(manifest: WorkManifest, collector: CredentialCo
   return {
     ...manifest,
     files: manifest.files.map((file) => ({ ...file, path: maskCredentials(file.path, collector) })),
+    // diskProbes 与 files 一一对应、路径同源（work-manifest 用未掩码的清单路径生成），
+    // 只掩码 files 会让 `JSON.stringify(manifest)` 里仍留着凭据原文（第 681 轮）。
+    diskProbes: manifest.diskProbes.map((probe) => ({ ...probe, path: maskCredentials(probe.path, collector) })),
     commands: manifest.commands.map((entry) => ({
       ...entry,
       command: maskCredentials(entry.command, collector),

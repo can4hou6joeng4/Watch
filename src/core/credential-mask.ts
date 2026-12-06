@@ -21,6 +21,10 @@ import type { ProcessEvent } from './types.js';
  * 码点再加 `…`，一个 36 位的令牌可能在第 35 位被切断——长度不够、整条规则认不出来，于是几乎
  * 完整的令牌留在了文档里。只在紧跟 `…` 时才认，且要求前缀之后至少还有 8 个字符：
  * `ghp_xxxx…`、`sk-ant-…` 这类人手写的占位写法不动。
+ *
+ * `cut` 不要求可见前缀里含数字（第 681 轮）：完整规则用「含数字」区分真密钥与
+ * `sk-folding-cube` 这类标识符，但数字可能正好被截在省略号之后——照搬这条前瞻会让整条
+ * 截断规则失配，半截密钥原样留在文档里、计数却是 0。`…` 本身就是截断的强证据。
  */
 type ReplaceCredential = (match: string, cut?: boolean) => string;
 
@@ -182,7 +186,7 @@ const KINDS: readonly CredentialKind[] = [
   {
     label: 'sk- 开头的 API 密钥',
     pattern: /(?<![A-Za-z0-9_-])sk-(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{32,}/g,
-    cut: /(?<![A-Za-z0-9_-])sk-(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{12,}(?=…)/g,
+    cut: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{12,}(?=…)/g,
   },
   {
     label: 'GitHub 令牌',
@@ -255,7 +259,7 @@ const KINDS: readonly CredentialKind[] = [
     label: 'API 密钥头的值',
     pattern:
       /(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}/gi,
-    cut: /(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{8,}(?=…)/gi,
+    cut: /(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9._~+/=-]{8,}(?=…)/gi,
   },
   {
     // 识别常见的 Cookie / Set-Cookie 头和 --cookie 参数。`name=value` 的等号后至少有 8 个字符。
@@ -274,7 +278,7 @@ const KINDS: readonly CredentialKind[] = [
     // 不会在每个位置都向前扫一遍（把前瞻放进后行断言里会让长串无数字文本退化成平方级）。
     pattern:
       /(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{20,}|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{16,}/gi,
-    cut: /(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{8,}(?=…)|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{8,}(?=…)/gi,
+    cut: /(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)[A-Za-z0-9._~+/=-]{8,}(?=…)|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{8,}(?=…)/gi,
   },
 ];
 
