@@ -330,6 +330,97 @@ export async function parseClaudeSession(ref: SessionRef): Promise<UnifiedTurn[]
   return stripped;
 }
 
+/**
+ * 零增量整份重写前的只读探测（适配器的 `nativeRecordsOutsideView`）：数出**不进入 parse
+ * 轮次视图**的顶层记录。零增量重写会用视图内的轮次整份替换文件，这些记录（子代理对话、
+ * 元数据、会话状态、坏行）只剩单代 `.bak`。
+ *
+ * 判定必须与上面的主循环同口径，否则会两头出错：
+ * - 计多了（假披露）：`queued_command` 在首条用户消息之后会被还原成用户轮；
+ *   普通 user / assistant 记录只要 `extractRich` 有可见内容就进了视图。
+ * - 计少了（漏披露）：坏行、非对象行、首条用户消息之前的助手 / 纯工具结果记录、
+ *   `isApiErrorMessage` 失败记录、`system` 记录、表外顶层类型，主循环都会丢掉。
+ *
+ * 因此这里复用主循环的 helper（`readContinuedInRecord` / `readQueuedUserPrompt` /
+ * `extractRich`），而不是另写一套「看起来像不像对话」的猜测。
+ */
+export async function claudeRecordsOutsideView(
+  ref: SessionRef,
+): Promise<{ count: number; summary: string } | null> {
+  let count = 0;
+  let sawUser = false;
+  // extractRich 的媒体计数只是它内部记账：探测不披露、不复制载荷，给一份丢弃用的。
+  const scratchMedia: ClaudeToolMediaCounts = { images: 0, files: 0, unknown: new Map(), persisted: 0 };
+  for await (const line of iterateFileLines(ref.filePath)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(trimmed);
+    } catch {
+      count += 1;
+      continue;
+    }
+    if (readContinuedInRecord(record)) {
+      count += 1;
+      continue;
+    }
+    const queuedPrompt = readQueuedUserPrompt(record);
+    if (queuedPrompt) {
+      // 与主循环一致：首条用户消息之前的插话被跳过；之后的会变成用户轮，属于视图内。
+      if (!sawUser) count += 1;
+      continue;
+    }
+    if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+      count += 1;
+      continue;
+    }
+    const r = record as Record<string, unknown>;
+    const type = r.type;
+    if (type === 'system') {
+      count += 1;
+      continue;
+    }
+    if (type === 'assistant' && r.isApiErrorMessage === true) {
+      count += 1;
+      continue;
+    }
+    if (type !== 'user' && type !== 'assistant') {
+      count += 1;
+      continue;
+    }
+    if (r.isMeta === true || r.isSidechain === true) {
+      count += 1;
+      continue;
+    }
+    const content = (r.message as Record<string, unknown> | undefined)?.content;
+    const extracted = extractRich(
+      content,
+      '',
+      type,
+      r.watchGeneratedThinking === true,
+      r.watchWrappedToolInput === true,
+      scratchMedia,
+    );
+    if (!extracted) {
+      count += 1;
+      continue;
+    }
+    if (type === 'user') {
+      if (!extracted.onlyToolResult) sawUser = true;
+      // 首条用户消息之前的纯工具结果记录只计数、不进视图
+      else if (!sawUser) count += 1;
+    } else if (!sawUser) {
+      count += 1;
+    }
+  }
+  if (count === 0) return null;
+  return {
+    count,
+    summary: `文件里有 ${count} 条记录不在解析视图里（子代理对话、元数据、会话状态或无法解析的行），整份重写会把它们删掉`,
+  };
+}
+
 /** 只按唯一的未完成调用配对；无法确认归属时暂存原文，结束后挂到可安全写回的轮次。 */
 function mountToolResult(
   event: ProcessEvent,

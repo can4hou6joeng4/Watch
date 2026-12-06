@@ -15,7 +15,7 @@ import { directoryWriteChecks } from '../directory-preflight.js';
 import type { ProviderAdapter } from '../adapter.js';
 import type { ProcessEvent, SessionRef, UnifiedTurn } from '../../core/types.js';
 import { streamCommand } from '../../core/streamCommand.js';
-import { parseClaudeSession } from './parse.js';
+import { claudeRecordsOutsideView, parseClaudeSession } from './parse.js';
 import { claudeSessionUsage } from './usage.js';
 import { claudeConfigDir, claudeProjectsDir, encodeClaudeProjectDir, importTurnsToClaude } from './build.js';
 import { claudeLineToProcessEvents, claudeResultFromStream } from './events.js';
@@ -442,6 +442,9 @@ export const claudeAdapter: ProviderAdapter = {
   },
 
   findById: findClaudeSessionById,
+
+  // 零增量重写前用来判断文件里有没有 parse 视图之外的记录（见函数注释）
+  nativeRecordsOutsideView: claudeRecordsOutsideView,
 
   sessionUsage: claudeSessionUsage,
 };
