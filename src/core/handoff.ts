@@ -2234,6 +2234,16 @@ export async function chainStatus(
         `链尾会话文件状态无法确认：${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}；${tipPresence.reason}；可能是权限或路径问题，先确认它是否还在，再决定是否需要 adopt`,
       );
     } else if (tipPresence.isFile) {
+      // 归档文件既可读也能 parse，但原生默认不列出它、resume 也不恢复它：只查存在性会让
+      // status 把一条原生继续不了的链尾显示得像正常会话（与 switch / new 的归档判定对齐）。
+      if (isArchivedSessionPath(tipRef.filePath)) {
+        chainTipUnusable = true;
+        warnings.push(
+          `链尾会话文件在归档目录（archived_sessions）：${escapeControlChars(tipRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；` +
+            `原生默认不列出归档会话，resume 也不恢复它，下一次 switch 在原生里同样继续不了——先在原生里取消归档（恢复），` +
+            `或 watch adopt ${last.toProvider} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
+        );
+      }
       // `stat` 成功不等于读得出来：`chmod 000` 的链尾文件 stat 照常返回，于是
       // `chainTipUnusable` 报 false、warnings 为空，而 resume / 下一次 switch 一读内容就失败。
       // 同一状态下 `sessions` / `open` 都会披露，status 作为总览入口不能替它宣称「可用」。
@@ -2816,10 +2826,12 @@ export async function handoff(
       if (resumeReadProblem) {
         warnings.push(
           resumeCompressed
-            ? `链尾会话 ${escapeControlChars(resumeRef.sessionId)}（${targetId}）的文件${resumeCompressed.note}；下面那条 resume 命令一执行就会失败——` +
+            ? `链尾会话 ${escapeControlChars(resumeRef.sessionId)}（${targetId}）的文件${resumeCompressed.note}；` +
               (resumeCompressed.kind === 'empty'
-                ? `从备份恢复后再试，或 watch adopt ${targetId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`
-                : `${resumeCompressed.advice}，再重试，或 watch adopt ${targetId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`)
+                ? `下面那条 resume 命令一执行就会失败——从备份恢复后再试，或 watch adopt ${targetId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`
+                : // 完好副本不能断言 resume 必然失败：原生继续该会话时会先把它重新展开，
+                  // 那条 resume 正是触发展开的命令（与 adopt / status 的口径一致）。
+                  `下面那条 resume 未必能恢复它：${resumeCompressed.advice}，再重试，或 watch adopt ${targetId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`)
             : resumeEmptyFile
               ? `链尾会话 ${escapeControlChars(resumeRef.sessionId)}（${targetId}）的文件是空的：${resumeReadProblem}；` +
                 `下面那条 resume 没有内容可恢复——先从备份恢复该文件（Watch 不会替你重建历史）再重试` +
@@ -3046,20 +3058,32 @@ export async function handoff(
         // 反查或解压失败：下面按原始错误说；不能把「副本读不出来」讲成已按压缩副本读取
       }
     }
+    let reverseLookupNote = '';
     if (!recovered && gone && source.findById) {
       // 同一会话被原生改名 / 移动（Codex `thread/revert` 的双 id rollout）时，记录里的旧路径
       // 读不出来，但按 id 反查能找到新路径。只认 `findById` 明确给出的非压缩路径，不猜文件名；
       // 本次切换写下的 fromRef 会跟着用新路径，链记录不再指着旧文件。
+      // 反查与「读新路径」必须分开 catch：反查成功、新文件却读不出来时，
+      // 说成「反查失败」既是假话，也会把那串已找到的新路径藏起来。
+      let found: { ref: SessionRef } | null = null;
       try {
-        const found = await source.findById(sourceTip.ref.sessionId);
-        if (
-          found &&
-          !isCompressedSessionPath(found.ref.filePath) &&
-          pathResolve(found.ref.filePath) !== pathResolve(sourceTip.ref.filePath)
-        ) {
-          const recordedPath = sourceTip.ref.filePath;
-          srcSnapshot = await snapshotSourceState(found.ref.filePath);
-          recovered = await source.parse(found.ref);
+        found = await source.findById(sourceTip.ref.sessionId);
+      } catch (error) {
+        // 反查失败不能当成「别处也没有」：下面仍按原路径的 ENOENT 说文件缺失，
+        // 但必须披露无法确认它是否只是被原生改名 / 移动（与 chainStatus、零结果分支同口径）。
+        reverseLookupNote = `；另：按 id 反查该会话失败，无法确认它是否只是被原生改名或移动：${escapeControlChars(describeReadFailureOrSelf(error))}`;
+      }
+      if (
+        found &&
+        !isCompressedSessionPath(found.ref.filePath) &&
+        pathResolve(found.ref.filePath) !== pathResolve(sourceTip.ref.filePath)
+      ) {
+        const recordedPath = sourceTip.ref.filePath;
+        try {
+          const nextSnapshot = await snapshotSourceState(found.ref.filePath);
+          const parsed = await source.parse(found.ref);
+          srcSnapshot = nextSnapshot;
+          recovered = parsed;
           sourceTip = { ...sourceTip, ref: found.ref };
           warnings.push(
             isArchivedSessionPath(found.ref.filePath)
@@ -3070,16 +3094,18 @@ export async function handoff(
                   `链记录仍指向 ${escapeControlChars(recordedPath)}，同一会话现在位于 ${escapeControlChars(found.ref.filePath)}；` +
                   `本次按新路径只读读取，链记录会随本次切换改指新路径`,
           );
+        } catch (error) {
+          reverseLookupNote =
+            `；另：已按 id 找到同一会话的新路径 ${escapeControlChars(found.ref.filePath)}，但读不出来，` +
+            `无法确认它是否只是被原生改名或移动：${escapeControlChars(describeReadFailureOrSelf(error))}`;
         }
-      } catch {
-        // 反查或解析失败：下面按原始错误说；不能把「没查成」讲成改名
       }
     }
     if (!recovered) {
       const reason = copy
         ? `文件${copy.note}；链记录仍指向它——${compressedRetryAdvice(copy, '再重试')}，或${rebindHint(sourceTip.provider)}`
         : gone
-          ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 已不存在，而链记录仍指向它：${rebindHint(sourceTip.provider)}，或用 watch sessions 查看该目录还有哪些可接力的会话`
+          ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 已不存在，而链记录仍指向它${reverseLookupNote}：${rebindHint(sourceTip.provider)}，或用 watch sessions 查看该目录还有哪些可接力的会话`
           : code === 'EACCES' || code === 'EPERM'
             ? `文件 ${escapeControlChars(sourceTip.ref.filePath)} 无权读取（权限问题，不是被删除）：先修权限或换一个有权限的路径，再重试`
             : `文件 ${escapeControlChars(sourceTip.ref.filePath)} 读不出来：如果只是格式坏掉可先确认文件内容；确认文件确实没了再 watch switch ${sourceTip.provider} 重新绑定`;
