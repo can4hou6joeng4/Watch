@@ -214,7 +214,7 @@ export function projectPlanShapeProblem(plan: unknown): string | null {
 function planShapeMessage(label: string, id: string, problem: string): string {
   return (
     `${label} ${escapeControlChars(id)} 的 plan.json ${problem}（被改动，或来自更早的格式）；` +
-    '这份日志不能按计划读取——可删除该日志目录后重新 prepare（会得到新的计划 id）；' +
+    '这份日志不能按计划读取——可删除该日志目录后重新 prepare（计划 id 由计划内容决定：内容不变时仍是同一个 id，内容变了才是新 id）；' +
     '若只是想核对那次执行结果，同目录的 started.json / outcome.json 仍在，不要删除'
   );
 }
@@ -306,7 +306,7 @@ export class ImportJobs {
     const file = path.join(this.dir(id), 'plan.json');
     const raw = await this.readText(file);
     if (raw === null) throw new Error(`找不到 ${route} 计划 ${escapeControlChars(id)}：${escapeControlChars(file)} 不存在`);
-    const plan = this.parseJson<T>(raw, file, `导入计划 ${escapeControlChars(id)} 的 plan.json `, '可删除该日志目录后重新 prepare（会得到新的计划 id）');
+    const plan = this.parseJson<T>(raw, file, `导入计划 ${escapeControlChars(id)} 的 plan.json `, '可删除该日志目录后重新 prepare（计划 id 由计划内容决定：内容不变时仍是同一个 id，内容变了才是新 id）');
     if (importPlanId(plan) !== id || plan.schema !== schema || plan.route !== route) {
       throw new Error('导入计划与确认的路径不匹配');
     }
@@ -353,7 +353,7 @@ export class ImportJobs {
     const plan = await this.readPlanFile<ProjectBindingPlan>(
       id,
       label,
-      '可删除该日志目录后重新 prepare（会得到新的计划 id）',
+      '可删除该日志目录后重新 prepare（计划 id 由计划内容决定：内容不变时仍是同一个 id，内容变了才是新 id）',
       '（计划 id 来自 watch import-codex project-prepare 的输出）',
     );
     if (plan.schema !== 1 || plan.route !== 'codex-project-association') {
@@ -387,7 +387,7 @@ export class ImportJobs {
     const plan = await this.readPlanFile<ImportPlan>(
       id,
       label,
-      '可删除该日志目录后重新 prepare（会得到新的计划 id）',
+      '可删除该日志目录后重新 prepare（计划 id 由计划内容决定：内容不变时仍是同一个 id，内容变了才是新 id）',
       '（计划 id 来自 watch import-codex prepare 的输出）',
     );
     if (plan.schema !== 1 || plan.route !== 'claude-code-to-codex-official') {
@@ -494,7 +494,7 @@ export class ImportJobs {
           skipped.push({ id, reason: `plan.json 不存在：${escapeControlChars(file)}（日志目录不完整，可删除后重新 prepare）` });
           continue;
         }
-        const plan = this.parseJson<ImportJobPlan>(raw, file, '导入日志的 plan.json ', '可删除该日志目录后重新 prepare（会得到新的计划 id）');
+        const plan = this.parseJson<ImportJobPlan>(raw, file, '导入日志的 plan.json ', '可删除该日志目录后重新 prepare（计划 id 由计划内容决定：内容不变时仍是同一个 id，内容变了才是新 id）');
         if (importPlanId(plan) !== id) {
           skipped.push({ id, reason: 'plan.json 与目录名不匹配（被改动，或与其他计划混在了一起）' });
           continue;
@@ -551,7 +551,7 @@ export class ImportJobs {
         // 只验公共部分（id 对得上、能解析）：这里**不能**用 `plan()`，它会按 route 拒绝
         // 项目关联日志——那些是同一根目录下的正常日志，不是坏日志，报进 `skipped` 会让每次
         // 预览/状态都说「有 N 份读不出来，无法确认是否重复导入」，还可能把人引去删日志。
-        plan = await this.readPlanFile<ImportPlan>(id, '导入计划', '可删除该日志目录后重新 prepare（会得到新的计划 id）');
+        plan = await this.readPlanFile<ImportPlan>(id, '导入计划', '可删除该日志目录后重新 prepare（计划 id 由计划内容决定：内容不变时仍是同一个 id，内容变了才是新 id）');
       } catch (error) {
         // 读不出这一条就说这一条；后面的日志照常检查，不因一条坏日志放弃整次重复导入检查
         skipped.push({ id, reason: error instanceof Error ? error.message : String(error) });

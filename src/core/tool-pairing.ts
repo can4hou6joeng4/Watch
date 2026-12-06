@@ -1,4 +1,5 @@
 import { pushEvent, WATCH_CONTEXT_DISCLOSURE_PREFIX } from './rich.js';
+import { escapeControlChars } from './display.js';
 import type { ProcessEvent, UnifiedTurn } from './types.js';
 
 type UnpairedReason = 'missing' | 'unknown' | 'ambiguous';
@@ -58,7 +59,9 @@ export class ToolResultPairing {
       // 极旧日志可能在首条对话之前记录结果；使用第一条安全对话，仍不伪造助手轮。
       const carrier = carriers[index] ?? firstCarrier;
       const summary = `[${this.displayName} 未配对工具结果：${REASONS[reason]}]`;
-      const id = event.callId ? `\n调用 ID：${JSON.stringify(event.callId)}` : '';
+      // 调用 ID 来自会话文件，是不可信字符串：JSON.stringify 只转义 C0，C1 / DEL 会原样
+      // 落进目标会话正文。这里只改展示，配对语义仍用 event.callId 原文。
+      const id = event.callId ? `\n调用 ID：${escapeControlChars(event.callId)}` : '';
       const failure = event.failed === true ? '\n原生标记为失败' : '';
       pushEvent(carrier, {
         kind: 'text', summary, detail: `${summary}${id}${failure}\n${event.detail ?? event.summary}`,

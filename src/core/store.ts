@@ -876,6 +876,19 @@ export class Store {
     return mapIndexedSessionRows(rows);
   }
 
+  /**
+   * 失败路径的回滚。SQLITE_FULL / IOERR 时 SQLite 可能已经自动回滚，
+   * 再执行 ROLLBACK 会抛 `cannot rollback - no transaction is active`，
+   * 把真正的失败原因（磁盘满 / I/O 错误）替换成一句误导性的回滚错误。
+   */
+  private rollbackQuietly(): void {
+    try {
+      this.db.exec('ROLLBACK');
+    } catch {
+      // 已无活动事务：保留调用方的原始错误。
+    }
+  }
+
   reindexSession(opts: {
     cwd: string;
     sessionId: string;
@@ -919,7 +932,7 @@ export class Store {
       }
       this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw error;
     }
   }
@@ -963,7 +976,7 @@ export class Store {
       this.db.exec('DELETE FROM search_index');
       this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw error;
     }
     let vacuumed = false;
@@ -1327,7 +1340,7 @@ export class Store {
       this.db.prepare('UPDATE sessions SET next_seq=?, updated_at=? WHERE id=?').run(seq, Date.now(), sessionId);
       this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw error;
     }
   }
@@ -1375,7 +1388,7 @@ export class Store {
       );
       this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw error;
     }
   }
@@ -1406,7 +1419,7 @@ export class Store {
       title: row.title,
       cwd: row.cwd,
       provider: row.provider,
-      ref: row.ref_json ? (JSON.parse(row.ref_json) as SessionRef) : null,
+      ref: parseStoredRef(row.ref_json, `sessions.ref_json，会话 ${row.id}`),
       nextSeq: row.next_seq,
     };
   }
@@ -1607,7 +1620,7 @@ export class Store {
         .run(id, cwd, trimmed, 'active', now, now);
       this.db.exec('COMMIT');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.rollbackQuietly();
       throw uniqueChainName(error, trimmed, () => this.chainNameHolder(cwd, trimmed));
     }
     return this.mustChain(id);
@@ -1763,8 +1776,8 @@ export class Store {
       sessionId: r.session_id,
       fromProvider: r.from_provider,
       toProvider: r.to_provider,
-      fromRef: r.from_ref ? (JSON.parse(r.from_ref) as SessionRef) : null,
-      toRef: JSON.parse(r.to_ref) as SessionRef,
+      fromRef: parseStoredRef(r.from_ref, `switch_events.from_ref，记录 ${r.id}`),
+      toRef: parseStoredRef(r.to_ref, `switch_events.to_ref，记录 ${r.id}`),
       schemaVersion: r.schema_version ?? undefined,
       createdAt: r.created_at,
     }));
@@ -1964,6 +1977,24 @@ function rowToChain(row: ChainRow): Chain {
     lastUsedAt: row.last_used_at,
     createdAt: row.created_at,
   };
+}
+
+/**
+ * `ref_json` 只由 Watch 自己写入；解析失败说明库被外部改坏或写入被截断。
+ * 不把这个裸 `SyntaxError` 直接抛给用户：给出列名与行 id，说明是本地库损坏，
+ * 而不是让 `Unexpected token` 看起来像命令参数写错了。
+ */
+function parseStoredRef(json: string, where: string): SessionRef;
+function parseStoredRef(json: string | null, where: string): SessionRef | null;
+function parseStoredRef(json: string | null, where: string): SessionRef | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as SessionRef;
+  } catch {
+    throw new Error(
+      `本地库中的会话引用已损坏（${where}）：不是合法 JSON。可用 watch doctor 检查本地库；不要手工改写 ref_json。`,
+    );
+  }
 }
 
 /**

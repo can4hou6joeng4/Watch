@@ -1125,6 +1125,16 @@ export async function createChainSession(
           : '本次未写入任何内容；先恢复该路径（权限或同名目录占位），或 watch chain new <新名字> 另起一条链。',
       );
     }
+    // 归档文件可读也能 parse，但原生默认不列出它、resume 也不恢复它：
+    // 不先拦下，下面就会说「直接 resume 即可」（与 status / switch 的归档判定对齐）。
+    if (tipPresence.state === 'present' && tipPresence.isFile && isArchivedSessionPath(tipRef.filePath)) {
+      tipBlocked(
+        'target_archived',
+        `链尾已是 ${providerId}，但链尾会话 ${escapeControlChars(tipId)} 在归档目录（archived_sessions）：${escapeControlChars(tipRef.filePath)}；` +
+          `原生默认不列出归档会话，resume 也不恢复它——先在原生里取消归档（恢复），或 watch adopt ${providerId} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链${movedNote}`,
+        '本次未写入任何内容；先取消归档或换绑，再 resume。',
+      );
+    }
     // `stat` 成功不等于读得出来：`chmod 000` 的文件 `stat` 照常返回，上面三档全过，
     // 于是这里告诉用户「直接 resume 即可」，而 resume 一打开就失败。同一状态下
     // `sessions` 会说「open / switch 读这条会话时同样会失败」、`open` 会说「找到了，但读不出来」。
@@ -3389,34 +3399,8 @@ export async function handoff(
                 : undefined,
         };
       }
-      // 目标也可能同时是空会话（两边都没内容）：这次 resume 打开的就是它，
-      // 不能只说「目标未被改动」。非零增量分支有一模一样的披露（`emptiedTarget`）。
-      // 一次探测同时决定警告与 `emptySessions.target`；只有「现在读得出且非 0 字节」
-      // 才能按解析结果报 `zero-turns`，读不出来（缺失 / 权限）时不下空会话结论。
-      const targetPresence = await probeSessionReadable(into.filePath);
-      const targetZeroByte = Boolean(targetPresence && isEmptySessionFileReason(targetPresence));
-      if (targetZeroByte) {
-        warnings.push(
-          `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）的${targetPresence}；` +
-            `它原有的历史已经没了，这条 resume 打开的是空会话——先从备份恢复那次丢失的内容（Watch 不会替你重建历史）`,
-        );
-      } else if (!targetPresence && destTurns.length === 0) {
-        // 坏行 / 扫描未完成时，0 轮更可能是截断而非空会话：与来源侧同一规则，
-        // 「打开的是空会话」只能出现在干净扫描之后。
-        const targetScanDirty = destBadScan.count > 0 || Boolean(destBadScan.error);
-        warnings.push(
-          targetScanDirty
-            ? `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）解析出 0 轮：` +
-              `${describeZeroTurnReason(destBadScan, '可能已被清空')}；这次 resume 打开的不一定是空会话`
-            : `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）解析出 0 轮；` +
-              `这条 resume 打开的是空会话——如果它本该有内容，先在原生 CLI 里打开确认（可能已被清空），或从备份恢复该文件（Watch 不会替你重建历史）`,
-        );
-      }
-      zeroIncrementTargetKind = targetZeroByte
-        ? 'zero-byte'
-        : !targetPresence && destTurns.length === 0
-          ? 'zero-turns'
-          : null;
+      // 目标侧的空会话 / 0 字节警告与 `zeroIncrementTargetKind` 已在上面统一探测时给出：
+      // 同一次零增量只探一次、只警告一次（2026-12-07 审计，此前这里重复探测并重复警告）。
     }
     // 这次零增量：目标会话已包含全部内容，结果里那条 resume 落在 `into` 自己身上。
     // 它停在做了一半的一轮上时要说——与 `open` 的目标侧同一口径（`merged = 0`，两种形状都说）。

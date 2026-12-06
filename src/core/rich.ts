@@ -360,28 +360,24 @@ export function textKey(t: UnifiedTurn): string {
  * 配对轮的事件选择：不能用「事件数组更长」单独决定覆盖方向。
  * 目标有、来源没有的调用 / 结果必须保留；来源有、目标没有的调用则取来源那份。
  * 调用覆盖关系相同（或双方都没有调用）时按**目标能承载的事件数**取舍：
- * 目标写不进去的事件（用户侧文本 / 同文助手文本 / 不支持的附件）再多也不算更全，
- * 否则 `countPairedTurnsMissingEvents` 判成缺过程事件、合并却选目标那份，
- * 每次交接都重写且永远补不上（无限重写循环）。
+ * 目标写不进去的事件（用户侧文本 / 同文助手文本 / 不支持的附件）再多也不算更全。
+ *
+ * `mergePairedTurn`（实际写盘）与 `countPairedTurnsMissingEvents`（是否整份重写）
+ * 必须共用这一判定：计数说缺、合并却选目标那份时，每次交接都重写且永远补不上
+ * （无限重写循环，2026-12-07 审计）。
  */
-function mergePairedTurn(source: UnifiedTurn, dest: UnifiedTurn, caps?: EventCarryCaps): UnifiedTurn {
+function preferSourceTurn(source: UnifiedTurn, dest: UnifiedTurn, caps?: EventCarryCaps): boolean {
   const sourceCalls = callEventIdentities(source);
   const destCalls = callEventIdentities(dest);
   const sourceCoversDest = isMultisetSubset(destCalls, sourceCalls);
   const destCoversSource = isMultisetSubset(sourceCalls, destCalls);
-  const sourceCarriable = carriableEventCount(source, caps);
-  const destCarriable = carriableEventCount(dest, caps);
-  let useSource: boolean;
-  if (sourceCoversDest && destCoversSource) {
-    useSource = sourceCarriable > destCarriable;
-  } else if (sourceCoversDest) {
-    useSource = true;
-  } else if (destCoversSource) {
-    useSource = false;
-  } else {
-    useSource = sourceCarriable > destCarriable;
-  }
-  return useSource ? { ...dest, events: source.events } : dest;
+  if (sourceCoversDest && !destCoversSource) return true;
+  if (destCoversSource && !sourceCoversDest) return false;
+  return carriableEventCount(source, caps) > carriableEventCount(dest, caps);
+}
+
+function mergePairedTurn(source: UnifiedTurn, dest: UnifiedTurn, caps?: EventCarryCaps): UnifiedTurn {
+  return preferSourceTurn(source, dest, caps) ? { ...dest, events: source.events } : dest;
 }
 
 /**
@@ -486,7 +482,7 @@ export function countPairedTurnsMissingEvents(
       }
     }
     if (found >= 0) {
-      if (carriableEventCount(source[found]!, target) > carriableEventCount(d, target)) count += 1;
+      if (preferSourceTurn(source[found]!, d, target)) count += 1;
       si = found + 1;
     }
   }
@@ -521,20 +517,106 @@ export function isCodexExecScript(input: string): boolean {
   return /^\s*(?:(?:const|let|var)\s+[\w$]+\s*=\s*(?:await\s+)?|await\s+)?tools\.exec_command\s*\(/.test(input);
 }
 
-/** 从已识别的 Codex exec 脚本中解码 JSON 字符串；无法解码时保留原脚本。 */
-export function extractExecCommand(input: string): string {
-  if (!isCodexExecScript(input)) return input;
-  const cmds: string[] = [];
-  const re = /tools\.exec_command\s*\(\s*\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*")/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(input))) {
-    try {
-      cmds.push(JSON.parse(m[1]!) as string);
-    } catch {
-      return input; // 非 JSON 的 JS 字符串不猜解码，保留完整脚本供核对。
+/** 从引号处跳到字符串字面量结束之后；未闭合返回 -1。 */
+function skipStringLiteral(input: string, start: number): number {
+  const quote = input[start]!;
+  for (let i = start + 1; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === quote) return i + 1;
+  }
+  return -1;
+}
+
+/** 从 `{` 处取配平的 JS 对象片段（跳过字符串与注释）；不配平返回 null。 */
+function sliceBalancedObject(input: string, start: number): string | null {
+  let depth = 0;
+  for (let i = start; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringLiteral(input, i) - 1;
+      if (i < start) return null;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      const nl = input.indexOf('\n', i);
+      i = nl < 0 ? input.length : nl;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      const end = input.indexOf('*/', i + 2);
+      if (end < 0) return null;
+      i = end + 1;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return input.slice(start, i + 1);
     }
   }
-  return cmds.length ? cmds.join('\n') : input;
+  return null;
+}
+
+/**
+ * 从已识别的 Codex exec 脚本中解码 JSON 字符串；无法解码时保留原脚本。
+ *
+ * 全有或全无：脚本里每一条 `tools.exec_command(...)` 调用都必须认得出 `cmd` 并解码成功，
+ * 否则返回原脚本。只返回认出的那几条会静默丢掉其它调用（2026-12-07 审计），
+ * 执行者看到的是残缺命令，比保留整段脚本更危险。
+ */
+export function extractExecCommand(input: string): string {
+  if (!isCodexExecScript(input)) return input;
+  const total = (input.match(/tools\.exec_command\s*\(/g) ?? []).length;
+  const cmds: string[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringLiteral(input, i);
+      if (i < 0) return input;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      const nl = input.indexOf('\n', i);
+      i = nl < 0 ? input.length : nl + 1;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      const end = input.indexOf('*/', i + 2);
+      if (end < 0) return input;
+      i = end + 2;
+      continue;
+    }
+    if (input.startsWith('tools.exec_command', i)) {
+      let j = i + 'tools.exec_command'.length;
+      while (j < input.length && /\s/.test(input[j]!)) j += 1;
+      if (input[j] !== '(') {
+        i = j;
+        continue;
+      }
+      j += 1;
+      while (j < input.length && /\s/.test(input[j]!)) j += 1;
+      if (input[j] !== '{') return input;
+      const obj = sliceBalancedObject(input, j);
+      if (!obj) return input;
+      // cmd 必须是对象首键：其它形状无法可靠区分，交给「保留原脚本」。
+      const m = /^\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*")\s*(?:,|\})/.exec(obj);
+      if (!m) return input;
+      try {
+        cmds.push(JSON.parse(m[1]!) as string);
+      } catch {
+        return input; // 非 JSON 的 JS 字符串不猜解码，保留完整脚本供核对。
+      }
+      i = j + obj.length;
+      continue;
+    }
+    i += 1;
+  }
+  return cmds.length > 0 && cmds.length === total ? cmds.join('\n') : input;
 }
 
 /**

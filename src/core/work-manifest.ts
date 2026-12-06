@@ -315,20 +315,63 @@ export function extractPatchPaths(command: string): string[] {
 }
 
 /**
- * 先按 heredoc 分隔符去掉正文，得到「真正会被执行的命令骨架」。
- * 分隔符允许 `-` / `.` 等字符（如 `EOF-1`、`PATCH.1`），否则捕获到的短 tag 永远等不到结束行，
- * 会把后面的真实补丁一起吞掉（第 571 轮二次复核）。
+ * 一行里真正的 heredoc 分隔符。只认引号与注释之外的 `<<`（排除 `<<<`）：
+ * `echo "a << b"` 或注释里的 `<<` 不是重定向，按它排队会把后面的真实补丁当正文吞掉
+ * （2026-12-07 审计）。分隔符允许 `-` / `.` 等字符（如 `EOF-1`、`PATCH.1`），
+ * 否则捕获到的短 tag 永远等不到结束行（第 571 轮二次复核）。
  */
+function heredocTags(line: string): string[] {
+  const tags: string[] = [];
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]!))) break;
+    if (ch !== '<' || line[i + 1] !== '<' || line[i + 2] === '<') continue;
+    let j = i + 2;
+    if (line[j] === '-') j += 1;
+    while (j < line.length && /\s/.test(line[j]!)) j += 1;
+    if (line[j] === '\\') {
+      j += 1;
+    } else if (line[j] === '"' || line[j] === "'") {
+      const end = line.indexOf(line[j]!, j + 1);
+      if (end < 0) break; // 未闭合引号：不猜，交给后续行按普通文本处理
+      const tag = line.slice(j + 1, end);
+      if (tag) tags.push(tag);
+      i = end;
+      continue;
+    }
+    const match = /^[^\s'"\\<>|&;]+/.exec(line.slice(j));
+    if (!match) {
+      i = j;
+      continue;
+    }
+    tags.push(match[0]);
+    i = j + match[0].length - 1;
+  }
+  return tags;
+}
+
 function stripHeredocBodies(command: string): string {
-  const delimiter = /<<-?\s*(?:\\?['"])?([^\s'"\\<>|&;]+)/g;
   const lines = command.split('\n');
   const out: string[] = [];
   let pending: string[] = [];
   for (const line of lines) {
     if (pending.length === 0) {
       out.push(line);
-      const tags = [...line.matchAll(delimiter)].map((match) => match[1]!);
-      if (tags.length > 0) pending = tags;
+      pending = heredocTags(line);
       continue;
     }
     if (line.trim() === pending[0]) pending.shift();
@@ -345,10 +388,55 @@ function stripQuotedData(text: string): string {
   return text.replace(/"[\s\S]*?"|'[\s\S]*?'/g, '');
 }
 
+const WRAPPER_COMMANDS = new Set(['sudo', 'doas', 'env', 'command', 'exec', 'time', 'nohup', 'nice', 'stdbuf', 'timeout']);
+
+/** wrapper 选项里需要再吃一个参数的（其余选项只吃自己）。 */
+const WRAPPER_OPTION_ARGS: Record<string, Set<string>> = {
+  sudo: new Set(['-u', '-g', '-p', '-C', '-D', '-h', '-r', '-t', '-U', '-T']),
+  doas: new Set(['-u', '-C']),
+  env: new Set(['-u', '-C', '-S']),
+  nice: new Set(['-n']),
+  stdbuf: new Set(['-i', '-o', '-e']),
+  timeout: new Set(['-s', '-k']),
+};
+
+/**
+ * 一个命令段（已按 `;` / `&` / `|` / 括号 / 换行切开）是否在命令位置调用 apply_patch。
+ * 允许前置赋值（`FOO=1`）与 wrapper 及其选项 / 参数（`sudo -n`、`sudo -u root`、
+ * `env FOO=1`、`timeout 10`）：旧正则只认 `sudo|env|command|exec` 的直接前缀，
+ * 这些常见写法会把补丁误判成 heredoc 数据（2026-12-07 审计）。
+ */
+function segmentInvokesApplyPatch(segment: string): boolean {
+  const words = segment.trim().replace(/^(?:then|do|else)\s+/i, '').split(/\s+/).filter(Boolean);
+  let k = 0;
+  while (k < words.length) {
+    const word = words[k]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      k += 1;
+      continue;
+    }
+    const base = word.split('/').pop()!;
+    if (WRAPPER_COMMANDS.has(base)) {
+      k += 1;
+      while (k < words.length && words[k]!.startsWith('-')) {
+        const option = words[k]!;
+        k += 1;
+        if ((WRAPPER_OPTION_ARGS[base] ?? new Set<string>()).has(option)) k += 1;
+      }
+      // timeout / nice 的位置参数（时长 / 优先级）。
+      if ((base === 'timeout' || base === 'nice') && k < words.length && !words[k]!.startsWith('-')) k += 1;
+      continue;
+    }
+    return /^(?:[^\s;&|/]+\/)*apply_patch(?:\.exe)?$/i.test(word);
+  }
+  return false;
+}
+
 /** `apply_patch` 必须处在命令位置；`echo apply_patch 用法` 或说明文字不算调用。 */
 function invokesApplyPatchSkeleton(text: string): boolean {
-  const commandPosition =
-    /(?:^|[\n;&|()]|(?:then|do)\s+)\s*(?:(?:sudo|env|command|exec)\s+)*(?:[^\s;&|/]+\/)*apply_patch(?:\.exe)?(?=\s|<<|<|$|[);|&])/im.test(text);
+  const commandPosition = text
+    .split(/[\n;&|()]+/)
+    .some((segment) => segmentInvokesApplyPatch(segment));
   const quotedPath =
     /(?:^|[\n;&|()])\s*["'][^"'\n]*apply_patch(?:\.exe)?["'](?=\s|<<|<|$|[);|&])/im.test(text);
   return (
