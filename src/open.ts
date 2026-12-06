@@ -2511,6 +2511,10 @@ export async function openInProvider(
         );
       }
     }
+    // 零增量复用既有目标时没有写入，归档目标不会在 guardedImport 被拒；但原生 resume
+    // 不恢复归档会话，不能静默给出这条命令（与同家 resume 快路径同一披露）。
+    const finalArchived = isArchivedSessionPath(newRef.filePath);
+    if (finalArchived) warnings.push(describeArchivedSession(newRef));
     const resumeCommand = target.resumeCommand(newRef);
     const cd = buildCd(cwd);
     warnings.push(...commandControlWarnings(cd, resumeCommand));
@@ -2520,6 +2524,7 @@ export async function openInProvider(
       cwd,
       sessionId: newRef.sessionId,
       filePath: newRef.filePath,
+      ...(finalArchived ? { archived: true as const } : {}),
       ...(isCompressedSessionPath(newRef.filePath) ? { compressed: true as const } : {}),
       cd,
       resumeCommand,
@@ -2589,6 +2594,12 @@ function describePlan(target: ProviderAdapter, plan: OpenPlan): string {
   const turnText = plan.turns.length === 0 ? '无需并入' : `写入 ${plan.turns.length} 轮`;
   switch (plan.kind) {
     case 'resume':
+      // 归档目标：原生默认不列、resume 也不恢复它（describeArchivedSession），
+      // 下面那条 resume 命令打不开这条会话。与压缩副本 / 读不出来同一档：
+      // 先把真实原因说清，再给下一步，不能写「直接恢复」。
+      if (plan.targetRef && isArchivedSessionPath(plan.targetRef.filePath)) {
+        return '来源即目标，但该会话已归档：原生默认不列、resume 也不恢复它，下面这条 resume 命令不会打开它；先在原生里取消归档（恢复）后再试';
+      }
       // 只剩压缩副本时不能沿用下面的「执行会失败」：完好的 `.zst` 在原生端继续该会话
       // 会重新展开为 `.jsonl`，这条 resume 命令反而可能是修法；0 字节副本则拿不回内容。
       if (plan.resumeCompressed === 'intact') {
@@ -2669,7 +2680,28 @@ export async function checkOpenInProvider(
       error: cliBlock.error,
     };
   }
-  if (plan.turns.length === 0) return base; // 无需写入（直接打开既有会话）
+  if (plan.turns.length === 0) {
+    // 零增量不写入，但归档目标在原生里默认不列、resume 也不恢复：预检不能说「可写入」，
+    // 否则按钮亮着、执行后拿到一条打不开会话的 resume 命令。有内容要写的归档目标
+    // 在下面按 target_archived 拒绝；这里同样给出同一 code，下一步是取消归档。
+    if (plannedRef && isArchivedSessionPath(plannedRef.filePath)) {
+      return {
+        ...base,
+        archived: true as const,
+        writable: false,
+        blocked: {
+          code: 'target_archived',
+          sessionId: plannedRef.sessionId,
+          hint: '先在原生里取消归档（恢复）该会话再重试，或改选其它目标会话。',
+        },
+        error:
+          `目标会话 ${escapeControlChars(plannedRef.sessionId)}（${target.displayName}）已归档（${escapeControlChars(plannedRef.filePath)}）：` +
+          `归档会话在原生里默认不列、resume 也不恢复它，这次打开不会成功`,
+        warnings: [...(base.warnings ?? []), describeArchivedSession(plannedRef)],
+      };
+    }
+    return base; // 无需写入（直接打开既有会话）
+  }
   // 目标落在归档目录（Codex `archived_sessions/`）且有内容要写：执行时适配器与 --from 都会
   // 在读写前拒绝（`target_archived`），预检不能先说可写。零增量不需要写入，所以放在
   // turns === 0 之后；「先取消归档再重试」那条路仍可走。
