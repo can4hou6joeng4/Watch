@@ -808,9 +808,20 @@ async function cmdStatus(cwd: string, json: boolean, chain?: string): Promise<vo
     // 结论也要按压缩副本分档：只剩 `.jsonl.zst` 时文件并没有丢，「恢复该文件」是错的方向，
     // 正确下一步是让原生重新展开（0 字节副本才是从备份恢复）——上方警告已经说对，这里
     // 跟着说错会让同一屏出现两种下一步（第 356 轮）。只在这一分支写错时才 stat 一次。
-    const tipCopy = compressedCopy(await sessionFilePresence(chainTip.ref.filePath));
-    const tipNext =
-      tipCopy === null ? '可先恢复该文件' : tipCopy.kind === 'empty' ? '只能从备份恢复该文件' : '先让它重新展开';
+    // 下一步必须按**有效路径**与文件现状来选，不能只看链记录里的那串路径：
+    // 链尾可能已被原生改名 / 移动（chainTipMoved 给出新路径），此时记录路径并不存在，
+    // 照旧说「恢复该文件」会让人去修一个早已不用的路径；反过来，归档文件被删掉后
+    // 仍说「取消归档」也是空指路。归档判断只在文件确实还在时成立。
+    const tipEffectivePath = result.chainTipMoved?.resolvedFilePath ?? chainTip.ref.filePath;
+    const tipPresence = await sessionFilePresence(tipEffectivePath);
+    const tipIsFile = tipPresence.state === 'present' && tipPresence.isFile;
+    const tipArchived = tipIsFile && isArchivedSessionPath(tipEffectivePath);
+    const tipCopy = tipArchived ? null : compressedCopy(tipPresence);
+    const tipNext = tipArchived
+      ? '先在原生里取消归档（恢复）它'
+      : result.chainTipMoved
+        ? `运行 watch adopt ${chainTip.provider} --session ${escapeControlChars(chainTip.ref.sessionId)} 把链记录改指到新路径（会话文件不用恢复）`
+        : tipCopy === null ? '可先恢复该文件' : tipCopy.kind === 'empty' ? '只能从备份恢复该文件' : '先让它重新展开';
     console.log(
       `未发现可列出的原生会话；链尾记录的是 ${chainTip.provider} 会话 ${escapeControlChars(chainTip.ref.sessionId)}，` +
         `其文件当前不可用（原因见上方警告）——${tipNext}；或者${rebindHint(chainTip.provider)}`,
@@ -1015,11 +1026,17 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
         resumeContentNote = `这条会话解析出 0 轮，${detail}（原因见上方警告）`;
       }
       const openAdvice = resumeContentNote ?? '可直接打开';
+      // 完好压缩副本不能断言「打不开」：原生继续该会话时会先重新展开
+      //（与 adopt 的告警同一口径，只有 0 字节副本才意味着 resume 必然失败）。
+      const unreadableNote =
+        result.resumeCompressed === 'intact'
+          ? '但会话文件只剩压缩副本，直接打开未必成功'
+          : '但这条会话现在打不开，直接打开会失败';
       if (result.chainTipState === 'empty') {
         console.log('当前链还没有绑定任何会话（没有可交接的来源，本次未写入链记录）。');
         console.log(
           result.resumeUnreadable
-            ? `已找到 ${targetId} 的最新会话，但这条会话现在打不开（原因见上方警告）；要让链记录指向它，可用 watch adopt ${targetId} --session ${escapeControlChars(result.newRef.sessionId)}`
+            ? `已找到 ${targetId} 的最新会话，${unreadableNote}（原因见上方警告）；要让链记录指向它，可用 watch adopt ${targetId} --session ${escapeControlChars(result.newRef.sessionId)}`
             : `已找到 ${targetId} 的最新会话，${openAdvice}；要让链记录指向它，可用 watch adopt ${targetId} --session ${escapeControlChars(result.newRef.sessionId)}`,
         );
       } else if (result.chainTipState === 'recorded') {
@@ -1027,13 +1044,13 @@ async function cmdSwitch(cwd: string, targetId: string, json: boolean, chain?: s
         // 用户照抄的 resume 一执行就失败，而原因写在 stderr 的警告里，正文得先对得上
         console.log(
           result.resumeUnreadable
-            ? `链尾已在 ${targetId}，但这条会话现在打不开，直接打开会失败（原因见上方警告）。`
+            ? `链尾已在 ${targetId}，${unreadableNote}（原因见上方警告）。`
             : `链尾已在 ${targetId}，${resumeContentNote ?? '直接打开即可'}。`,
         );
       } else {
         console.log(
           result.resumeUnreadable
-            ? `无法确认链尾（本次未写入链记录），已找到 ${targetId} 的最新会话，但这条会话现在打不开（原因见上方警告）。`
+            ? `无法确认链尾（本次未写入链记录），已找到 ${targetId} 的最新会话，${unreadableNote}（原因见上方警告）。`
             : `无法确认链尾（本次未写入链记录），已找到 ${targetId} 的最新会话，${openAdvice}。`,
         );
       }
