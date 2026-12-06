@@ -276,10 +276,27 @@ fn codex_status_args(plan_id: &str) -> Result<Vec<String>, String> {
     ])
 }
 
+/// 组装 `open` 的参数。会话 ID 来自用户输入，是数据不是选项：
+/// 放在 `--` 之后，以 `--` 开头的 ID 才会被当作 ID 查找，而不是被 CLI 解析成 flag。
+fn open_args(source_id: &str, provider_id: Option<&str>, check: bool) -> Vec<String> {
+    let mut args = vec!["open".to_string()];
+    if let Some(provider) = provider_id {
+        args.push("--to".into());
+        args.push(provider.into());
+    }
+    if check {
+        args.push("--check".into());
+    }
+    args.push("--json".into());
+    args.push("--".into());
+    args.push(source_id.into());
+    args
+}
+
 /// 输入会话 ID，全局反查其 cwd（等价 `watch open <id> --json`，只查询不修改）
 #[tauri::command]
 async fn resolve_cwd(session_id: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_cli_json(&["open", session_id.as_str(), "--json"]))
+    tauri::async_runtime::spawn_blocking(move || run_cli_json_owned(open_args(&session_id, None, false)))
         .await
         .map_err(|e| format!("resolve_cwd 任务失败: {e}"))?
 }
@@ -321,7 +338,7 @@ async fn get_handoff_history(cwd: Option<String>) -> Result<Value, String> {
 #[tauri::command]
 async fn open_in(source_id: String, provider_id: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_cli_json(&["open", source_id.as_str(), "--to", provider_id.as_str(), "--json"])
+        run_cli_json_owned(open_args(&source_id, Some(&provider_id), false))
     })
     .await
     .map_err(|e| format!("open_in 任务失败: {e}"))?
@@ -331,7 +348,7 @@ async fn open_in(source_id: String, provider_id: String) -> Result<Value, String
 #[tauri::command]
 async fn check_open(source_id: String, provider_id: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        run_cli_json(&["open", source_id.as_str(), "--to", provider_id.as_str(), "--check", "--json"])
+        run_cli_json_owned(open_args(&source_id, Some(&provider_id), true))
     })
     .await
     .map_err(|e| format!("check_open 任务失败: {e}"))?
@@ -960,9 +977,22 @@ pub fn run() {
 mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
-        codex_thread_url, is_plan_id, is_uuid, node_version_problem, parse_cli_json,
+        codex_thread_url, is_plan_id, is_uuid, node_version_problem, open_args, parse_cli_json,
         parse_node_version, run_open_command, validate_terminal_text, OpenPlatform,
     };
+
+    #[test]
+    fn keeps_user_session_ids_after_the_option_separator() {
+        let expected = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            open_args("--json", None, false),
+            expected(&["open", "--json", "--", "--json"]),
+        );
+        assert_eq!(
+            open_args("--to", Some("codex"), true),
+            expected(&["open", "--to", "codex", "--check", "--json", "--", "--to"]),
+        );
+    }
 
     #[test]
     fn rejects_terminal_controls_before_launch_for_both_fields() {
