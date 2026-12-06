@@ -4,7 +4,7 @@ import { listAdapters, listProviders } from '../providers/registry.js';
 import type { ProviderInfo } from './types.js';
 import type { Chain, ChainsElsewhere } from './store.js';
 import type { ImportJobs } from './import-jobs.js';
-import { defaultDbPath, describeStoreErrorReason } from './store.js';
+import { describeStoreErrorReason, watchDbPath } from './store.js';
 import { diffTurns, probeSharedContainerSession, rebindHint } from './handoff.js';
 import type { SessionRef } from './types.js';
 import { readWatchVersion } from './watch-version.js';
@@ -463,7 +463,7 @@ function resolveEnvironment(importsRoot: string | null): DoctorEnvironment {  re
     watchVersion: readWatchVersion(),
     node: process.versions.node,
     platform: `${process.platform}-${process.arch}`,
-    dbPath: process.env.WATCH_DB ?? defaultDbPath(),
+    dbPath: watchDbPath(),
     importsRoot,
   };
 }

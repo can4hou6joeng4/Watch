@@ -2,7 +2,7 @@
 import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
-import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, peekIndexedSessionRecords, SEARCH_MAX_HITS, SEARCH_SCAN_LIMIT, searchElsewhereHint, searchSameDirectoryHint, Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure } from './core/store.js';
+import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, peekIndexedSessionRecords, SEARCH_MAX_HITS, SEARCH_SCAN_LIMIT, searchElsewhereHint, searchSameDirectoryHint, Store, describeStoreErrorReason, describeStoreOpenFailure, watchDbPath } from './core/store.js';
 import type { Chain, SearchElsewhere, SearchHit } from './core/store.js';
 import { aliasChainGroupWarning, chainNamesOf, chainsElsewhereOf, newChainName, splitChainsElsewhere } from './core/chain-alias.js';
 import { describeFindings } from './core/findings.js';
@@ -163,7 +163,7 @@ function failWithCwd(json: boolean, cwdIssue: string | null, message: string): n
  * 业务结论（「链已归档」「未发现原生会话」「未知的 chain 子命令」）不走翻译，原样保留。
  */
 function describeCommandError(error: unknown): string {
-  if (isStoreError(error)) return describeStoreOpenFailure(process.env.WATCH_DB ?? defaultDbPath(), error);
+  if (isStoreError(error)) return describeStoreOpenFailure(watchDbPath(), error);
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -238,7 +238,7 @@ let lastStoreError: string | null = null;
 let ephemeralDb = false;
 
 function openStore(): Store | null {
-  const dbPath = process.env.WATCH_DB ?? defaultDbPath();
+  const dbPath = watchDbPath();
   ephemeralDb = dbPath === ':memory:';
   try {
     lastStoreError = null;
@@ -253,7 +253,7 @@ function openStore(): Store | null {
 
 /** 裸「无法打开数据库」不指向任何东西：带上实际路径、失败原因与版本门槛 */
 function storeUnavailableError(): string {
-  const db = process.env.WATCH_DB ?? defaultDbPath();
+  const db = watchDbPath();
   // 具体原因已带路径与下一步（权限 / 库损坏 / 被占用 / schema 比本程序新）；此时再补一句 Node 版本
   // 门槛会把人引去查 Node，而这几类失败与 Node 版本无关
   if (lastStoreError) return `无法打开本地库：${lastStoreError}`;
@@ -2315,7 +2315,7 @@ async function autoPickPromptSession(
     // 第 665 轮：换过配置目录时「没找到」多半是没扫到这里。prompt 承诺只读，
     // 用 peek 查索引、不建库；有线索时不再给「先新开一次会话」这种会让人白开一条的兜底建议
     const indexed = await peekIndexedCwdHint(
-      process.env.WATCH_DB ?? defaultDbPath(),
+      watchDbPath(),
       cwd,
       provider ? { providerId: provider } : {},
     );
@@ -2386,7 +2386,7 @@ async function cmdPrompt(
       // 搜索索引，补上与 open 同一份线索（第 660 轮）。库不存在 / 读不出来时不补句。
       const indexed = headline
         ? null
-        : await indexedSessionRecordsHint(peekIndexedSessionRecords(process.env.WATCH_DB ?? defaultDbPath(), sessionId));
+        : await indexedSessionRecordsHint(peekIndexedSessionRecords(watchDbPath(), sessionId));
       fail(
         json,
         headline ??
@@ -2897,7 +2897,7 @@ async function cmdInspect(
     // 与 prompt 同一档：只读入口不建库，库已存在时以只读方式补一句索引线索（第 660 轮）
     const indexed = headline
       ? null
-      : await indexedSessionRecordsHint(peekIndexedSessionRecords(process.env.WATCH_DB ?? defaultDbPath(), sessionId));
+      : await indexedSessionRecordsHint(peekIndexedSessionRecords(watchDbPath(), sessionId));
     fail(
       json,
       headline ??
@@ -3118,7 +3118,7 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
   try {
     // `openStore()` 会创建目录、建库并迁移；先记下库文件原来在不在，报告里点名「本次诊断新建」。
     // `:memory:` 不落盘，不算新建。打开失败时说不清文件是怎么留下的，不置这一位。
-    const dbPath = process.env.WATCH_DB ?? defaultDbPath();
+    const dbPath = watchDbPath();
     const storeFileExisted = dbPath === ':memory:' || existsSync(dbPath);
     const store = openStore();
     let importJobs: ImportJobs | null = null;
@@ -3128,7 +3128,7 @@ async function cmdDoctor(cwd: string, json: boolean, strict: boolean): Promise<v
       importsRoot = officialImportJournalRoot();
       importJobs = new ImportJobs(importsRoot);
     } catch (error) {
-      importJobsError = process.env.WATCH_DB === ':memory:'
+      importJobsError = dbPath === ':memory:'
         ? 'WATCH_DB=:memory: 不落盘，没有导入日志'
         : error instanceof Error ? error.message : String(error);
     }

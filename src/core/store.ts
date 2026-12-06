@@ -227,6 +227,16 @@ export const CHAIN_SESSION_TITLE = 'tui-chain';
 export const defaultDbPath = (): string => join(homedir(), '.watch', 'watch.db');
 
 /**
+ * `WATCH_DB` 的解析：未设置与空字符串都回退默认库。
+ *
+ * 空字符串不是路径：`new DatabaseSync('')` 打开的是进程私有临时库，命令会成功、
+ * 数据却随进程消失，而 `:memory:` 至少还会披露「随进程消失」。与 `WATCH_OPENCODE_DB`
+ * 的既有口径（只认非空值）一致，避免包装脚本里 `WATCH_DB="$MAYBE_UNSET"` 静默丢数据。
+ * `:memory:` 仍然原样返回，由调用方按临时库披露。
+ */
+export const watchDbPath = (): string => process.env.WATCH_DB || defaultDbPath();
+
+/**
  * 本地库相关失败的原因（不带路径与下一步）：SQLite 与文件系统的原文既不说该修哪个路径，
  * 也不说下一步。打开失败用 `describeStoreOpenFailure()`，查询 / 读写失败单独拼上下文用这个。
  */

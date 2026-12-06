@@ -3,7 +3,7 @@ import { resolve as pathResolve } from 'node:path';
 import { describeWriteFailureReason, type FileDigest } from './core/atomic.js';
 import { assertTargetUnchanged, describeVanishedTarget, blockedHint, describeSourceChangedDuringHandoff, diffTurns, HandoffBlockedError, probeNativeRecordsOutsideView, probeSharedContainerSession, probeZeroTurnProblem, snapshotSourceState, sourceChangeSince, sourceDriftFields, targetRecreatedField, type SourceChangeSince, type SourceDriftFields, type SourceStateSnapshot, type TargetRecreatedField } from './core/handoff.js';
 import { contentLossField, contentLossOf, contextDisclosuresField, sourceContextDisclosuresOnly, type ContextDisclosures, type ContextDisclosuresField, emptySessionsField, sourceEmptySessionOnly, type EmptySessions, type EmptySessionsField, sourceUnfinishedField, type SourceUnfinished, type SourceUnfinishedField, targetUnfinishedField, type TargetUnfinished, type TargetUnfinishedField, countAttachmentLoss, countBashControlLoss, countTextEventLoss, countToolFailureLoss, type ContentLoss, type ContentLossField, describeAttachmentLoss, describeBashControlLoss, describeTextEventLoss, describeToolFailureLoss, describeDanglingToolCalls, describeUnansweredTail, describeResumeTargetUnfinished, dedupeCallEvents, findContextDisclosure, countPairedTurnsMissingEvents } from './core/rich.js';
-import { Store, defaultDbPath, describeStoreErrorReason, describeStoreOpenFailure, peekIndexedSessionsUnderCwd, type IndexedSessionRecord } from './core/store.js';
+import { Store, describeStoreErrorReason, describeStoreOpenFailure, peekIndexedSessionsUnderCwd, watchDbPath, type IndexedSessionRecord } from './core/store.js';
 import { clipCodePoints } from './core/display.js';
 import { IS_WIN, normalizePath, stripDevicePrefix } from './core/platform.js';
 import { trimUserKey } from './core/cli-input.js';
@@ -277,7 +277,7 @@ async function probeMappedFile(p: string): Promise<'present' | 'gone' | 'not-fil
  * 用户只会觉得「每次都很慢」而不知道本地库坏了。原因经 `describeStoreOpenFailure()` 说清。
  */
 function openMappingDb(warnings?: string[]): Store | null {
-  const dbPath = process.env.WATCH_DB ?? defaultDbPath();
+  const dbPath = watchDbPath();
   try {
     return new Store(dbPath);
   } catch (error) {
