@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { digestFile, type FileDigest } from '../../core/atomic.js';
 import { escapeControlChars } from '../../core/display.js';
-import { ImportJobs, type ImportJobPlan } from '../../core/import-jobs.js';
+import { ImportJobs, knownOutcomeStatus, type ImportJobPlan } from '../../core/import-jobs.js';
 import { resolveCli } from '../../core/platform.js';
 import type { SessionRef, UnifiedTurn } from '../../core/types.js';
 import { resolveById } from '../../open.js';
@@ -280,7 +280,7 @@ export class OfficialOpenCodeImport {
     return {
       planId,
       plan,
-      status: outcome?.status ?? (attempted ? 'uncertain' : 'prepared'),
+      status: knownOutcomeStatus(outcome?.status, 'imported') ?? (attempted ? 'uncertain' : 'prepared'),
       outcome,
       warnings: WARNINGS,
       canConfirm: !attempted && plan.target.policy === 'opencode-official-target-v1',

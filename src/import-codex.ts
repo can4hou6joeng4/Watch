@@ -338,7 +338,7 @@ export async function runImportCodex(args: string[]): Promise<void> {
     const ok = result.status !== 'uncertain';
     if (json) console.log(JSON.stringify({ ok, ...result }));
     else {
-      console.log(`计划: ${result.planId}\n状态: ${result.status}`);
+      console.log(`计划: ${result.planId}\n状态: ${showJournalField(result.status, SHOW_ID_LIMIT)}`);
       if ('thread' in result.plan) console.log(formatProjectPlanText(result.plan));
       else {
         console.log(

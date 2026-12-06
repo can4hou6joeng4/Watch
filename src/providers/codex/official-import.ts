@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { digestFile, type FileDigest } from '../../core/atomic.js';
 import { sameDirectorySync } from '../../core/cwd.js';
 import { clipCodePoints, escapeControlChars } from '../../core/display.js';
-import { ImportJobs, type ImportOutcome, type ImportPlan } from '../../core/import-jobs.js';
+import { ImportJobs, knownOutcomeStatus, type ImportOutcome, type ImportPlan } from '../../core/import-jobs.js';
 import { resolveCli } from '../../core/platform.js';
 import { describePathReadFailureReason, isEmptySessionFileReason, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
 import type { SessionRef } from '../../core/types.js';
@@ -513,7 +513,7 @@ export class OfficialCodexImport {
           ]),
     ];
     return {
-      planId, plan, status: outcome?.status ?? (attempted ? 'uncertain' : 'prepared'),
+      planId, plan, status: knownOutcomeStatus(outcome?.status, 'imported') ?? (attempted ? 'uncertain' : 'prepared'),
       outcome, warnings, canConfirm: !attempted && plan.target?.policy === 'official-api-target-v1',
       desktop: outcome?.desktopProject?.visibilityPreflightVerified
         ? 'project-membership-and-visibility-preflight-verified'

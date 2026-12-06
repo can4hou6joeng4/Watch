@@ -61,6 +61,19 @@ export type ImportJobPlan = { schema: number; route: string };
 
 export type ImportJournalStatus = 'imported' | 'associated' | 'uncertain' | 'prepared';
 
+/**
+ * `outcome.json` 是用户可写文件，`status` 不保证是合法值：只采纳调用点预期的
+ * 那个成功状态，其余非空值（拼写错误 / 未知状态）一律归为 `uncertain`，
+ * 绝不虚报成功。返回 undefined 表示没有 outcome 状态，由调用方按 started.json 分档。
+ */
+export function knownOutcomeStatus<S extends 'imported' | 'associated'>(
+  status: unknown,
+  accepted: S,
+): S | 'uncertain' | undefined {
+  if (status === undefined || status === null) return undefined;
+  return status === accepted ? accepted : 'uncertain';
+}
+
 export function importPlanId(plan: ImportJobPlan): string {
   return createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 }

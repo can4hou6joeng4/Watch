@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { ImportJobs, type ProjectBindingOutcome, type ProjectBindingPlan } from '../../core/import-jobs.js';
+import { ImportJobs, knownOutcomeStatus, type ProjectBindingOutcome, type ProjectBindingPlan } from '../../core/import-jobs.js';
 import { cliOutputPreview } from '../../core/display.js';
 import type { SessionRef } from '../../core/types.js';
 import { asRecord, type ImportRpc, type RpcProfile } from './app-server.js';
@@ -112,7 +112,7 @@ export class CodexProjectBinding {
     const plan = await this.deps.jobs.projectPlan(planId);
     const outcome = await this.deps.jobs.projectOutcome(planId);
     const attempted = await this.deps.jobs.attempted(planId);
-    return { planId, plan, status: outcome?.status ?? (attempted ? 'uncertain' : 'prepared'), outcome,
+    return { planId, plan, status: knownOutcomeStatus(outcome?.status, 'associated') ?? (attempted ? 'uncertain' : 'prepared'), outcome,
       canConfirm: !attempted, guiAcceptance: 'pending-manual-review', modelContinuation: 'not-run',
       evidenceScope: 'local-receipt',
       targetLockPath: path.join(plan.target.path, IMPORT_TARGET_LOCK) };
