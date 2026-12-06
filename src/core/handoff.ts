@@ -198,8 +198,12 @@ export async function probeZeroTurnProblem(
 export async function probeNativeRecordsOutsideView(
   adapter: ProviderAdapter | undefined,
   ref: SessionRef,
+  purpose: 'usage' | 'rewrite' = 'usage',
 ): Promise<{ count: number; summary: string } | null> {
   if (!adapter?.nativeRecordsOutsideView) return null;
+  // 用量合计已覆盖整份文件时（Claude），视图外记录不造成缺口：不告警，也不白读一遍文件。
+  // 零增量整份重写仍要探测——那里视图外记录确实会被删掉。
+  if (purpose === 'usage' && adapter.usageIncludesOutsideView) return null;
   try {
     return (await adapter.nativeRecordsOutsideView(ref)) ?? null;
   } catch (error) {
@@ -2240,7 +2244,7 @@ export async function chainStatus(
         chainTipUnusable = true;
         warnings.push(
           `链尾会话文件在归档目录（archived_sessions）：${escapeControlChars(tipRef.filePath)}（${last.toProvider} ${escapeControlChars(last.toRef.sessionId)}）；` +
-            `原生默认不列出归档会话，resume 也不恢复它，下一次 switch 在原生里同样继续不了——先在原生里取消归档（恢复），` +
+            `原生默认不列出归档会话，resume 也不恢复它，switch 到同一家同样会被拒绝（切到别家仍可把它当只读来源转出）——先在原生里取消归档（恢复），` +
             `或 watch adopt ${last.toProvider} --session <另一个会话 id> 换绑，或用 watch chain new <新名字> 另起一条链`,
         );
       }
@@ -3446,7 +3450,7 @@ export async function handoff(
             // 解析视图只覆盖当前分支的适配器（Pi 的 /tree 旁支不在 `turns` 里）：零增量重写会用
             // 这组轮次整份替换文件，把视图外的记录删掉（只剩单代 `.bak`）。零增量本来就说明
             // 没有要写的内容，直接跳过重写、保留原文件。
-            const outsideView = await probeNativeRecordsOutsideView(target, into);
+            const outsideView = await probeNativeRecordsOutsideView(target, into, 'rewrite');
             if (outsideView) {
               warnings.push(
                 `目标会话 ${escapeControlChars(into.sessionId)}（${target.displayName}）：${outsideView.summary}；` +

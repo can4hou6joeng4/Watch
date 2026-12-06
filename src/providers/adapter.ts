@@ -429,6 +429,16 @@ export interface ProviderAdapter {
   nativeRecordsOutsideView?(ref: SessionRef): Promise<{ count: number; summary: string } | null>;
 
   /**
+   * 可选：`sessionUsage()` 的合计是否仍覆盖 `nativeRecordsOutsideView()` 报的那些记录。
+   *
+   * 缺省 `false`：用量只来自 `parse()` 的视图（Pi 的叶路径投影），调用方必须披露
+   * 「合计只覆盖当前分支」。为 `true` 时（Claude 的 `sessionUsage` 逐行读整份文件）
+   * 视图外记录并不造成用量缺口，`watch usage` / `open` 不再为此告警、也不再白读一遍文件；
+   * 零增量整份重写的防护不受影响，仍会探测并跳过重写。
+   */
+  readonly usageIncludesOutsideView?: boolean;
+
+  /**
    * 可选：这家原生记录里的逐轮时间戳**不是真实时间**时，用一句中文说清它是怎么来的。
    *
    * `watch prompt` 会在「时间范围」那一行把它当括注印出来；`switch` / `open --from` /

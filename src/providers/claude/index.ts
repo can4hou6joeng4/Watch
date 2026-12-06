@@ -445,6 +445,8 @@ export const claudeAdapter: ProviderAdapter = {
 
   // 零增量重写前用来判断文件里有没有 parse 视图之外的记录（见函数注释）
   nativeRecordsOutsideView: claudeRecordsOutsideView,
+  // 用量按整份文件逐行统计，视图外的元数据 / 系统记录不造成用量缺口
+  usageIncludesOutsideView: true,
 
   sessionUsage: claudeSessionUsage,
 };
