@@ -22,11 +22,15 @@ const mapString = (value, dictionary, locale) => {
   throw new Error(`missing translation for: ${value.slice(0, 80)}`);
 };
 
-const mapValue = (value, dictionary, locale) => {
-  if (typeof value === 'string') return mapString(value, dictionary, locale);
+// 结构性字段永远不翻译：语言包会把 table / info / steps 这类枚举值当普通词收录，
+// 译走后 renderBlock 的 switch 匹配不到英文 type，整块内容被静默丢弃（构建也不报错）。
+const STRUCTURAL_KEYS = new Set(['slug', 'type', 'tone', 'language', 'url']);
+
+const mapValue = (value, dictionary, locale, key) => {
+  if (typeof value === 'string') return STRUCTURAL_KEYS.has(key) ? value : mapString(value, dictionary, locale);
   if (Array.isArray(value)) return value.map((item) => mapValue(item, dictionary, locale));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapValue(item, dictionary, locale)]));
+    return Object.fromEntries(Object.entries(value).map(([childKey, item]) => [childKey, mapValue(item, dictionary, locale, childKey)]));
   }
   return value;
 };

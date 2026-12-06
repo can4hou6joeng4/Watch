@@ -322,7 +322,8 @@ function renderGuidePage(page) {
       case 'table':
         return `<div class="table-scroll"><table class="compat-table"><thead><tr>${block.headers.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${block.rows.map((row) => `<tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
       default:
-        return '';
+        // 未知类型必须让构建失败：静默返回空串会把整块内容弄丢，且页面看起来仍然正常。
+        throw new Error(`[site-build] 未知指南区块类型：${String(block.type)}（${guideId} / ${locale}）`);
     }
   };
 
@@ -487,7 +488,7 @@ function generateLlmsFull({ guides, siteUrl, maintainer, siteDate, packageVersio
     ''
   ];
 
-  for (const guide of guides) {
+  for (const guide of guides.filter((guide) => guide.status === 'published')) {
     const zh = guide.locales.zh;
     const en = guide.locales.en;
     lines.push(`### Guide: ${en.h1} (${zh.h1})`);
