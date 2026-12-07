@@ -157,10 +157,23 @@ export class CodexProjectBinding {
     } catch (error) {
       if (!claimed) throw error;
       outcome = { ...outcome, status: 'uncertain', code: 'project_association_requires_review' };
-      await this.deps.jobs.saveProject(planId, outcome);
+      try {
+        await this.deps.jobs.saveProject(planId, outcome);
+      } catch {
+        // started.json 已留下崩溃安全的 uncertain 依据；这里再抛会把 uncertain 契约
+        // （无 error 键、exit 2）变成 exit 1 的原始 errno，用户只看到裸错误码。
+      }
     } finally {
       await rpc?.close();
-      if (!claimed || finished) await lock.release();
+      if (!claimed || finished) {
+        try {
+          await lock.release();
+        } catch (error) {
+          // 已经完成的关联不能因为释放锁失败被报成失败：outcome 已持久化为 associated。
+          // 锁若残留，下一次导入会明确提示「进行中或结果未知」，人工复核即可。
+          if (!finished) throw error;
+        }
+      }
     }
     return this.status(planId);
   }

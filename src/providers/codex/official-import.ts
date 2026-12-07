@@ -645,7 +645,15 @@ export class OfficialCodexImport {
     } finally {
       // A submitted but uncertain operation keeps the target locked, even across new plan IDs.
       await rpc?.close();
-      if (!claimed || finished) await lock.release();
+      if (!claimed || finished) {
+        try {
+          await lock.release();
+        } catch (error) {
+          // 已经完成的导入不能因为释放锁失败被报成失败：outcome 已持久化为 imported。
+          // 锁若残留（被外部替换 / 目录改名），下一次导入会明确提示「进行中或结果未知」。
+          if (!finished) throw error;
+        }
+      }
     }
     return this.status(planId);
   }
