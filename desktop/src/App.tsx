@@ -174,10 +174,8 @@ export default function App() {
       setPrecheck({ status: 'idle' });
       return;
     }
-    if (route === 'resume') {
-      setPrecheck({ status: 'ok', writable: true, note: '来源即目标，直接恢复原会话' });
-      return;
-    }
+    // resume 也要走 check_open：来源即目标不等于一定可恢复（已归档 / 压缩副本 / 0 字节），
+    // CLI 的 notes[0] 已给出「来源即目标，直接恢复原会话」或具体原因（第 691 轮审计）。
     setPrecheck({ status: 'checking' });
     const timer = window.setTimeout(() => {
       void invoke<PrecheckResponse>('check_open', { sourceId: id, providerId: target })
