@@ -1,5 +1,5 @@
 {
-  "version": "0.1.619",
+  "version": "0.1.620",
   "width": 1200,
   "height": 630,
   "images": [
@@ -7,13 +7,13 @@
       "source": "scripts/media/og-zh.html",
       "output": "site/og.png",
       "templateSha256": "e3886f64b326496a4cd37e5bd945581c0264939ce80f7c67dec966b15663b1aa",
-      "sha256": "3d5dba754b24c75548d182e445c5f8feb86daf1133793d74f159eecb38f9cf60"
+      "sha256": "08c47e0fe92e50298c2830d58a2a1ed4a42ff1622b751b32517e0416042dd735"
     },
     {
       "source": "scripts/media/og-en.html",
       "output": "site/og-en.png",
       "templateSha256": "588f2064e0cc4022267b97da4138b91f9554253dd9abeeb146fb60ad041f34dc",
-      "sha256": "e782d79ac5f94b1a413425eaf1ac8c85d6908e053cfa7d69f495fcf0dc667bf2"
+      "sha256": "f16ba8a8baced52f7072a6c3df1837755117ebc4b9c43019c3cfc1ababb781c6"
     }
   ]
 }
