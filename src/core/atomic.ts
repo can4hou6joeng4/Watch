@@ -68,8 +68,20 @@ export function describeWriteFailureReason(error: unknown): string | null {
 
 /** 文件内容指纹；文件不存在返回 null（TOCTOU 检测用） */
 export async function digestFile(filePath: string): Promise<FileDigest | null> {
-  let raw: Buffer;
   let info;
+  try {
+    info = await stat(filePath);
+  } catch {
+    return null;
+  }
+  // 命名管道 / 设备文件的 open 会一直等待（FIFO 等写端），readFile 的 catch 接不住：
+  // 先按类型拒绝，不能让 TOCTOU 快照把整条命令挂死。目录仍交给 readFile 走原 EISDIR 路径。
+  if (!info.isFile() && !info.isDirectory()) {
+    throw new Error(
+      `不是普通文件（可能是命名管道 FIFO 或设备文件，打开会一直等待）：${escapeControlChars(filePath)}；无法计算内容指纹`,
+    );
+  }
+  let raw: Buffer;
   try {
     [raw, info] = await Promise.all([readFile(filePath), stat(filePath)]);
   } catch {

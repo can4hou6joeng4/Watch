@@ -1229,16 +1229,22 @@ export class Store {
     }
     // 短语与主查询同一套构造（引号替换后再折叠空白），否则「本目录 0 条、别处有」的
     // 补充说明会在带引号 / 空白的查询上与主查询给出不同结论
-    const phrase = [...q].length < 3 ? null : ftsPhrase(q);
-    const textRows = (phrase === null
-      ? this.db
-          .prepare(
-            `SELECT cwd FROM messages_fts WHERE cwd<>? AND text LIKE ? ESCAPE '\\' LIMIT ${SCAN_LIMIT}`,
-          )
-          .all(normalized, `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
-      : this.db
-          .prepare(`SELECT cwd FROM messages_fts WHERE cwd<>? AND messages_fts MATCH ? LIMIT ${SCAN_LIMIT}`)
-          .all(normalized, phrase)) as { cwd: string }[];
+    const short = [...q].length < 3;
+    const phrase = short ? null : ftsPhrase(q);
+    // 与 searchIndexText 同一分档：短词退 LIKE；≥3 字符但 FTS 无法表达（纯引号 / 空白）
+    // 时主搜索恒为零命中，这里也不能报「别处有」——按提示换目录后同样是 0 条。
+    let textRows: { cwd: string }[] = [];
+    if (short) {
+      textRows = this.db
+        .prepare(
+          `SELECT cwd FROM messages_fts WHERE cwd<>? AND text LIKE ? ESCAPE '\\' LIMIT ${SCAN_LIMIT}`,
+        )
+        .all(normalized, `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`) as { cwd: string }[];
+    } else if (phrase !== null) {
+      textRows = this.db
+        .prepare(`SELECT cwd FROM messages_fts WHERE cwd<>? AND messages_fts MATCH ? LIMIT ${SCAN_LIMIT}`)
+        .all(normalized, phrase) as { cwd: string }[];
+    }
     bump(textRows);
     return [...counts.entries()]
       .map(([dir, hits]) => ({ cwd: dir, hits }))

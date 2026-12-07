@@ -323,6 +323,9 @@ export function extractPatchPaths(command: string): string[] {
 function heredocTags(line: string): string[] {
   const tags: string[] = [];
   let quote: '"' | "'" | null = null;
+  // 算术上下文深度（`$(( … ))` / `(( … ))`）：里面的 `<<` 是移位，不是重定向。
+  // 不区分的话 `n=$((1 << 4))` 会把 `4))` 当 heredoc tag，后面的真实补丁被整段吞掉。
+  let arithmetic = 0;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (quote) {
@@ -339,7 +342,23 @@ function heredocTags(line: string): string[] {
       continue;
     }
     if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]!))) break;
-    if (ch !== '<' || line[i + 1] !== '<' || line[i + 2] === '<') continue;
+    if (ch === '(' && line[i + 1] === '(') {
+      arithmetic += 1;
+      i += 1;
+      continue;
+    }
+    if (arithmetic > 0 && ch === ')' && line[i + 1] === ')') {
+      arithmetic -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch !== '<' || line[i + 1] !== '<') continue;
+    // here-string `<<<`：没有正文；跳过整段，否则第二个 '<' 会被当成 `<<` 重定向
+    if (line[i + 2] === '<') {
+      i += 2;
+      continue;
+    }
+    if (arithmetic > 0) continue;
     let j = i + 2;
     if (line[j] === '-') j += 1;
     while (j < line.length && /\s/.test(line[j]!)) j += 1;
