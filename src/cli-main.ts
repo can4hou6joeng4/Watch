@@ -142,7 +142,10 @@ function writeStdoutSync(text: string): void {
       offset += writeSync(1, data, offset);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EAGAIN') return; // EPIPE 等：管道已关闭，不把下游退出变成命令失败
+      // 只吞下游关闭这一种：与 broken-pipe 的约定一致（非 EPIPE 的流错误仍然抛出）
+      if (code === 'EPIPE') return;
+      // 磁盘满 / I/O 错误：不能静默丢输出还按原退出码收场，让进程以失败结束
+      if (code !== 'EAGAIN') throw error;
       // 管道缓冲已满：主线程上唯一可用的同步睡眠是 Atomics.wait（1 ms 后重试）
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
     }
