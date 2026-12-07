@@ -50,10 +50,11 @@ fn node_on_path() -> bool {
 fn resolve_node() -> Result<PathBuf, String> {
     let candidates = node_candidates();
     if candidates.is_empty() {
+        // 打包版没有「desktop:dev」可启动：这里只能给用户能照做的安装建议。
         return Err(if cfg!(target_os = "windows") {
-            "找不到 node，请安装 Node.js 或将其加入 PATH".into()
+            "找不到 node，请安装 Node.js 22.13 或更高版本，或将其加入 PATH".into()
         } else {
-            "找不到 node，请从终端启动 desktop:dev".into()
+            "找不到 node，请安装 Node.js 22.13 或更高版本（Homebrew / nvm 均可），并确保它在 PATH 中".into()
         });
     }
     // 只按存在性取第一个候选会让 PATH 首位的旧 node 挡住 nvm / Homebrew 里的可用版本：
