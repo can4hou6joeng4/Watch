@@ -315,7 +315,12 @@ export class OfficialOpenCodeImport {
     let outcome: OpenCodeImportOutcome = { status: 'uncertain', code: 'import_outcome_unknown' };
     try {
       if (await this.deps.native.readSession(plan.exportSummary.sessionId, plan.source.cwd)) {
-        throw new Error('目标会话 ID 已存在，本次没有提交导入；请重新 prepare 得到新的计划');
+        // 目标 id 由来源决定：同一来源重新 prepare 只会得到同一个 id，单说「重新 prepare」是死路。
+        // 这个计划还没 claim（没有 started.json），处理完冲突后可以直接再次 confirm。
+        throw new Error(
+          `目标会话 ID 已存在（${escapeControlChars(plan.exportSummary.sessionId)}），本次没有提交导入；` +
+            '请先在 OpenCode 里删除这条已存在的会话，或换一个来源会话重新 prepare，再重试',
+        );
       }
       await assertSource(plan);
       await assertBoundTarget(plan, this.deps);

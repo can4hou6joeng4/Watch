@@ -1,4 +1,5 @@
 import { lstat, open, realpath, unlink } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
 import path from 'node:path';
 import { describeWriteFailureReason } from '../../core/atomic.js';
 import { escapeControlChars } from '../../core/display.js';
@@ -27,8 +28,18 @@ async function discardOwnLock(file: string, identity: { dev: bigint; ino: bigint
 
 export async function inspectOpenCodeImportTarget(directory: string): Promise<OpenCodeImportTarget> {
   if (!path.isAbsolute(directory)) throw new Error('OpenCode 数据目录必须是绝对路径');
-  const canonical = await realpath(directory);
-  const info = await lstat(canonical, { bigint: true });
+  let canonical: string;
+  let info: BigIntStats;
+  try {
+    canonical = await realpath(directory);
+    info = await lstat(canonical, { bigint: true });
+  } catch (error) {
+    // realpath / lstat 的原文是英文 errno（`ENOENT: no such file or directory, realpath '…'`）：
+    // 用户看到的必须是哪条路径、什么原因、下一步做什么。
+    const reason = describePathReadFailureReason(error);
+    const hint = isMissingPathError(error) ? '；请先确认 OpenCode 已安装并至少运行过一次（它会建好数据目录）' : '';
+    throw new Error(`无法读取 OpenCode 数据目录 ${escapeControlChars(directory)}：${reason}${hint}`);
+  }
   if (!info.isDirectory()) throw new Error('OpenCode 数据目标必须是目录');
   if (process.platform !== 'win32' && ((info.mode & 0o022n) !== 0n || info.uid !== BigInt(process.getuid!()))) {
     throw new Error('OpenCode 数据目录必须属于当前用户，且不能对组或其他用户可写');
