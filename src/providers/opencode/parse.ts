@@ -99,7 +99,19 @@ function filePartToEvent(part: OpencodePartData, time: number): ProcessEvent | n
   const name = filename ? ` ${filename}` : '';
   const placeholder = `[附件：${mime}${size}${name}]`;
   const image = /^image\//i.test(mime);
-  const encoded = image && url ? /^data:[^;,]+;base64,([\s\S]*)$/i.exec(url) : null;
+  // 没有 url 就没有任何可搬运的数据或引用：挂一个既无 data 又无 url 的 attachment 只会在
+  // 写出侧被静默丢弃（claude 的 image 块、opencode 的 file part 都为 null），全程无披露。
+  // 与 2.x user:files 同口径（第 691 轮审计）：把占位并进正文，让所有目标都看得到。
+  if (!url) {
+    return {
+      kind: 'text',
+      timestamp: isoFromEpochMs(time),
+      summary: placeholder,
+      detail: `${placeholder}（附件没有可搬运的数据或引用；目标会话只能看到这个占位）`,
+      provider: 'opencode',
+    };
+  }
+  const encoded = image ? /^data:[^;,]+;base64,([\s\S]*)$/i.exec(url) : null;
   return {
     kind: 'text',
     timestamp: isoFromEpochMs(time),
@@ -1400,8 +1412,13 @@ function v2AuxEvents(
         },
       ];
       const out = v2ShellOutputText(data.output, unknown);
-      if (out) {
-        events.push({ kind: 'tool_result', timestamp, callId, detail: out, summary: clipCodePoints(out, 200).text, provider: 'opencode' });
+      // 空输出也是结果：output 字段存在（含空串与 `{ output: '' }`）说明前台 shell 已结束。
+      // 以前用真值判断，空输出就不产 tool_result，配对层把「没有输出」讲成
+      // 「工具调用没有结果，可能在等待审批、仍在运行或已中断」（第 691 轮审计）。
+      // 同文件 1.x / 2.x 工具分支都以 `output !== undefined` 保留空串结果，这里同口径。
+      if (data.output !== undefined && data.output !== null) {
+        const text = out ?? '';
+        events.push({ kind: 'tool_result', timestamp, callId, detail: text, summary: clipCodePoints(text, 200).text, provider: 'opencode' });
       }
       return events;
     }
@@ -1519,9 +1536,14 @@ function v2AuxEvents(
     }
     case 'system':
     case 'synthetic': {
-      const text = typeof data.text === 'string' ? data.text : '';
+      // 已知类型的坏形状按原因计数，不能静默压成空事件（第 691 轮审计）：以前非字符串
+      // text（42 / 对象 / 数组）只落一个空正文的 `[系统事件]`，内容与原因一起消失。
+      if (typeof data.text !== 'string') {
+        bumpCount(unknown, data.text === undefined ? `${row.type}（无 text）` : `${row.type}（text 不是字符串）`);
+        return [];
+      }
       const label = row.type === 'system' ? '系统事件' : '系统生成事件';
-      return [{ kind: 'text', timestamp, summary: `[${label}] ${clipCodePoints(text, 160).text}`.trim(), detail: text, provider: 'opencode' }];
+      return [{ kind: 'text', timestamp, summary: `[${label}] ${clipCodePoints(data.text, 160).text}`.trim(), detail: data.text, provider: 'opencode' }];
     }
     default:
       return null;
