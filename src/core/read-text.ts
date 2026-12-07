@@ -446,6 +446,16 @@ export type SessionReadProbe = {
 };
 
 export async function probeSessionReadDetail(filePath: string): Promise<SessionReadProbe> {
+  // FIFO（命名管道）的 open 会一直等到有写端出现：链尾会话文件被同名管道占住时，
+  // switch 在这里永久挂起（第 691 轮审计实测）。先 stat 一次，确实是管道就直接报
+  // 「不是普通文件」，绝不对它 open；目录 / 设备文件仍走原来的「打得开就算读得出」。
+  const pre = await stat(filePath).catch(() => undefined);
+  if (pre?.isFIFO()) {
+    return {
+      missing: false,
+      problem: `会话文件的路径现在不是普通文件（命名管道 FIFO，打开会一直等待写端）：${escapeControlChars(filePath)}`,
+    };
+  }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
     handle = await open(filePath, 'r');

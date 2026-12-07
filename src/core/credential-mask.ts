@@ -151,16 +151,21 @@ const KINDS: readonly CredentialKind[] = [
   {
     // PGP armored 私钥块（第 340 轮）：与 PEM 一样是固定头尾的文本块。
     // 只认完整块；摘要截断后只剩头行，没有可用的密钥正文。
+    // 不设长度上限（第 691 轮审计：16384 上限让更长的完整私钥整段原样漏出，且没有任何披露）；
+    // 但不跨过下一个 BEGIN，避免把两个块之间的普通内容一起吞掉。
     label: 'PGP 私钥',
-    pattern: /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]{0,16384}?-----END PGP PRIVATE KEY BLOCK-----/g,
+    pattern:
+      /-----BEGIN PGP PRIVATE KEY BLOCK-----(?:(?!-----BEGIN PGP PRIVATE KEY BLOCK-----)[\s\S])*?-----END PGP PRIVATE KEY BLOCK-----/g,
   },
   {
     label: 'PEM 私钥',
-    // 有 END 行时整块替换（上限 8192 字符，避免把两处相隔很远的标记之间整段吞掉）；
-    // 被截断、没有 END 时只吞后续的 base64 行，末尾紧跟 `…` 的半行也一并吞掉。
+    // 有 END 行时整块替换，不设长度上限（第 691 轮审计：8192 上限对更长的完整私钥只掩码 BEGIN 行），
+    // 但不跨过下一个 BEGIN；被截断、没有 END 时吞掉后续的 armor 头（`Proc-Type:` / `DEK-Info:` 等）、
+    // 空行与 base64 行（第 691 轮审计：以前只认紧跟 BEGIN 的 base64，带头部就断链），
+    // 末尾紧跟 `…` 的半行也一并吞掉。
     // `\\n` 覆盖 JSON 字符串里的字面换行。
     pattern:
-      /-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----(?:[\s\S]{0,8192}?-----END \1PRIVATE KEY-----|(?:(?:\r?\n|\\r\\n|\\n)[ \t]*[A-Za-z0-9+/=]{16,})*(?:(?:\r?\n|\\r\\n|\\n)[ \t]*[A-Za-z0-9+/=]*(?=…))?)/g,
+      /-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----(?:(?:(?!-----BEGIN )[\s\S])*?-----END \1PRIVATE KEY-----|(?:(?:\r?\n|\\r\\n|\\n)[ \t]*(?:[A-Za-z][A-Za-z0-9-]*:[A-Za-z0-9 ,./+=:-]*|[A-Za-z0-9+/=]+(?=…)|[A-Za-z0-9+/=]{16,}|))*)/g,
     // summarize() 只取首行时没有 `…`：只有 BEGIN 头、没有 END 的匹配也是上游截断残片。
     residual: (match) => !match.includes('-----END '),
     // 事件详情经 JSON.stringify，结构化 input 保留原换行；去重与残片归属使用同一种换行表示。

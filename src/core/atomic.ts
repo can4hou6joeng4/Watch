@@ -8,6 +8,13 @@ import { isFileSystemErrorCode } from './read-text.js';
 export type FileDigest = { sha256: string; sizeBytes: number };
 
 /**
+ * 追加副本末字节探测失败的业务码。**不能**写成 `E` + 全大写（errno 形状）：
+ * `describeWriteFailureReason()` / `describeReadFailureOrSelf()` 会把那种形状翻成通用
+ * 「写入失败（E…）」，把具体诊断盖掉（第 691 轮审计）。
+ */
+export const TAIL_PROBE_ERROR_CODE = 'WATCH_TAIL_PROBE';
+
+/**
  * 写盘失败的说明：`writeFileAtomic` / `appendFileAtomic` 与各家 `importTurns` 抛出的
  * 就是 Node 原文（`EACCES: permission denied, mkdir '…'`），直接拼进 `{ ok:false, error }`
  * 只剩一句英文 errno——用户看不出是权限、磁盘满了还是哪个路径被占住，而这恰恰是唯一
@@ -266,10 +273,11 @@ export async function appendFileAtomic(
           const last = Buffer.alloc(1);
           const { bytesRead } = await probe.read(last, 0, 1, size - 1);
           if (bytesRead !== 1) {
-            // 用非 errno 的业务 code：`describeWriteFailureReason()` 会把任何 E* 翻成通用
-            // 「写入失败（E…）」，把这条具体诊断盖掉
+            // 用非 errno 的业务 code：`describeWriteFailureReason()` 会把任何 `E[A-Z]+`
+            // 翻成通用「写入失败（E…）」，把这条具体诊断盖掉。名字不能以 E 开头加全大写
+            //（第 691 轮审计：旧的 `EWATCHTAILPROBE` 恰好匹配 errno 形状，诊断照样被盖）。
             throw Object.assign(new Error(`无法读取追加副本的末尾字节（${escapeControlChars(tmpPath)}），已中止写入；原文件与既有备份未改动，可重试`), {
-              code: 'EWATCHTAILPROBE',
+              code: TAIL_PROBE_ERROR_CODE,
               path: tmpPath,
             });
           }

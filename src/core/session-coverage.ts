@@ -173,8 +173,13 @@ export function unattributableEmptyNote(stats: readonly UnattributableStat[]): s
       `无法确认这个目录里是否还有它们的会话——${advice}`
     );
   }
+  // 混合出现时不能把完好的压缩副本也算进「读不出目录归属」：它们的归属就在副本首行里，
+  // 只是默认列表不扫描——上一行警告刚说过这一点，同一段结论自相矛盾（第 691 轮审计）。
+  const compressedTotal = stats.filter(isUnscannedCompressedOnly).reduce((sum, s) => sum + s.count, 0);
+  const unreadableTotal = total - compressedTotal;
   const what = [
-    ...(total ? [`${total} 个会话文件读不出目录归属`] : []),
+    ...(unreadableTotal ? [`${unreadableTotal} 个会话文件读不出目录归属`] : []),
+    ...(compressedTotal ? [`${compressedTotal} 个完好的压缩副本本次没有扫描`] : []),
     ...(locationTotal ? [`${locationTotal} 个位置读不出来（里面可能还有会话）`] : []),
   ].join('、');
   return (
@@ -353,13 +358,22 @@ export function unattributableSearchNote(stats: readonly UnattributableStat[]): 
       `${advice}`
     );
   }
+  // 同 unattributableEmptyNote：混合出现时分清「读不出归属」与「完好的压缩副本未扫描」，
+  // 不能对压缩副本说「读不出属于哪个目录」（第 691 轮审计）。
+  const compressedTotal = stats.filter(isUnscannedCompressedOnly).reduce((sum, s) => sum + s.count, 0);
+  const unreadableTotal = total - compressedTotal;
   const what = [
-    ...(total ? [`${total} 个会话文件读不出目录归属`] : []),
+    ...(unreadableTotal ? [`${unreadableTotal} 个会话文件读不出目录归属`] : []),
+    ...(compressedTotal ? [`${compressedTotal} 个完好的压缩副本没有进搜索索引`] : []),
     ...(locationTotal ? [`${locationTotal} 个位置读不出来（里面可能还有会话）`] : []),
   ].join('、');
+  const coverage = [
+    ...(unreadableTotal || locationTotal ? ['读不出目录归属的内容不会进任何目录的搜索索引'] : []),
+    ...(compressedTotal ? ['完好的压缩副本本次没有扫描'] : []),
+  ].join('，');
   return (
     `本次没有命中；但 ${names} 另有 ${what}（原因见上方警告），` +
-    '这些内容读不出属于哪个目录，也就不会进任何目录的搜索索引——无法确认里面是否有你要找的内容，搜索没有覆盖到它们；' +
+    `${coverage}——无法确认里面是否有你要找的内容，搜索没有覆盖到它们；` +
     `${advice}`
   );
 }
