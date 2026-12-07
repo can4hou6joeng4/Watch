@@ -671,7 +671,14 @@ function extractRich(
     const b = block as Record<string, unknown>;
     switch (b.type) {
       case 'text':
-        if (typeof b.text === 'string' && b.text !== '') {
+        // text 不是字符串（损坏 / 半截记录）以前既不计数也不写占位：整条记录被当成空记录
+        // 丢掉，只含坏块的 user 记录连轮次都不成，后续真实助手回复也跟着消失。与未知块
+        // 同档计数，占位在循环末尾写进正文，记录仍成为一轮。
+        if (typeof b.text !== 'string') {
+          unknown.set('text（text 不是字符串）', (unknown.get('text（text 不是字符串）') ?? 0) + 1);
+          break;
+        }
+        if (b.text !== '') {
           // build 把 thinking 写成 `[思考] <detail>` 文本（伪造 thinking 块缺 signature 会让
           // `claude --resume` 报错）。这里只还原 **带 `watchGeneratedThinking` 标记** 的记录，
           // 否则「Claude → 其他 Agent」会静默丢掉思考内容；**不能只凭前缀**：原生助手正文

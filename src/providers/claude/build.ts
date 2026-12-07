@@ -540,6 +540,9 @@ export async function importTurnsToClaude(
             provider: 'claude',
             expect: expectClaudeRoundTrip,
             expectToolCall: expectClaudeToolCall,
+            // 目标末轮是助手轮时，追加的助手记录会被 parse 并进那一轮：期望只含本次增量，
+            // 按「合并轮是期望的超集」核对，否则合法的纯助手追加会被自己的写后校验拒绝。
+            mergedLeadingAssistant: true,
           }),
       });
       return into;
