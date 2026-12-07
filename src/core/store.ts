@@ -1573,9 +1573,10 @@ export class Store {
         | { id: string; cwd: string; name: string; status: string }
         | undefined;
     } catch (error) {
-      // 库读不出来不能断言「这不是链」：附上原因，别让人以为 id 抄错了
+      // 库读不出来不能断言「这不是链」：附上原因，别让人以为 id 抄错了。
+      // id 是用户输进来的不可信字符串，进终端前必须转义（ESC 可改颜色 / 标题 / 清屏）。
       const reason = describeStoreErrorReason(error);
-      return `${id} 是不是链没能确认（本地库读不出来：${reason}）`;
+      return `${escapeControlChars(id)} 是不是链没能确认（本地库读不出来：${reason}）`;
     }
     if (!row) return null;
     const status = row.status === 'archived' ? '已归档' : '活跃';
