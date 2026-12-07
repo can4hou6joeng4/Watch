@@ -267,8 +267,14 @@ export async function createEmptyOpencodeSession(cwd: string): Promise<SessionRe
     throw opencodeDbSqliteError(dbPath, '打开', error);
   }
   try {
+    // 新连接默认没有 busy handler：运行中的 OpenCode 或第二个 Watch 持写锁时，第一次写就
+    // SQLITE_BUSY。与 importTurnsToOpencode 一样先设超时排队，而不是把英文原文抛给用户。
+    db.exec('PRAGMA busy_timeout = 5000');
     ensureMinimalSchema(db);
     return insertOpencodeSessionRow(db, cwd, dbPath);
+  } catch (error) {
+    // 建表 / 插行失败时 SQLite 只给英文原文（如 `database is locked`）：统一中文化并给出下一步
+    throw opencodeDbSqliteError(dbPath, '查询', error);
   } finally {
     try { db.close(); } catch { /* ignore */ }
   }

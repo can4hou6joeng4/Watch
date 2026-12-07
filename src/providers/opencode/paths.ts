@@ -68,6 +68,10 @@ function describeSqliteFailure(raw: string): { reason: string; hint: string } {
   if (/database is locked|^database is busy/i.test(raw)) {
     return { reason: '库文件被其它进程占用（正在使用中）', hint: '等占用它的进程结束或先关闭它，再重试' };
   }
+  if (/readonly database/i.test(raw)) {
+    // SQLite 在文件不可写时会自动退回只读连接：读得到、写不了，原文只有这一句英文
+    return { reason: '库文件是只读的（文件或所在目录不允许写入）', hint: '先确认文件与目录对当前用户可写，或解除只读挂载，再重试' };
+  }
   if (/no such table/i.test(raw)) {
     return {
       reason: '库结构不完整（缺少预期的表，可能还没被 opencode 正式初始化）',
