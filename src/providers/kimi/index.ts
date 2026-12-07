@@ -18,7 +18,7 @@ import { SessionLookupFailureError } from '../adapter.js';
 import { directoryWriteChecks } from '../directory-preflight.js';
 import type { ProviderAdapter } from '../adapter.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
-import { parseKimiSession, usageFromRecord } from './parse.js';
+import { parseKimiSession, promptOriginKind, usageFromRecord } from './parse.js';
 import {
   encodeKimiWorkspaceDir,
   findKimiSessionDirOnDisk,
@@ -117,6 +117,9 @@ async function firstUserText(filePath: string): Promise<{ text: string | null; e
       if (!line.trim()) continue;
       const event = parseJsonObject(line);
       if (!event || event.type !== 'turn.prompt') continue;
+      // 与 parse.ts 的 extractUserInput 同口径：机器注入的 prompt（origin 不是显式 user）
+      // 不是用户说过的话，不能当成列表预览。
+      if (promptOriginKind(event.origin) !== 'user') continue;
       const input = event.input;
       if (!Array.isArray(input)) continue;
       for (const block of input) {

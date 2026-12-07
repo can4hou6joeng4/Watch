@@ -471,7 +471,7 @@ function asString(value: unknown): string | null {
 }
 
 /** 官方当前协议用字符串 origin，旧版协议用 { kind }；两者都只接受显式 user。 */
-function promptOriginKind(origin: unknown): string | null {
+export function promptOriginKind(origin: unknown): string | null {
   return typeof origin === 'string' ? origin : asString(asRecord(origin)?.kind);
 }
 
