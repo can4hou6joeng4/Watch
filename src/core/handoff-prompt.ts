@@ -594,6 +594,9 @@ function closeOpenBlocks(body: string[]): string[] {
   const listStack: number[] = [];
   const leadingWidth = (s: string): number =>
     /^[ \t]*/.exec(s)![0].replace(/\t/g, '    ').length;
+  // 缩进代码块的门槛是「容器内容列 + 4」，不是绝对 4 格：列表项内容列为 2 时，
+  // 4 格总缩进只是该列表项的续行（CommonMark，第 703 轮）。
+  const codeIndentWidth = (): number => (listStack.length ? listStack[listStack.length - 1]! : 0) + 4;
   const startsBlock = (s: string): boolean =>
     /^\s*(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|<(?:!--|\/?[a-zA-Z])|`{3,}|~{3,})/.test(s);
   // 行内注释扫描：跨行状态记在 commentOpen；同一行「闭合后又重开」也由它继续跟踪，
@@ -622,14 +625,17 @@ function closeOpenBlocks(body: string[]): string[] {
     // 懒延续行不带 `>`，留在引用外处理，最坏只是保守地多补一个闭合。
     let line = rawLine;
     let quoteDepth = 0;
-    for (;;) {
+    // 围栏内只有至多 fence.quoteDepth 个 `>` 属于容器：再多就是代码内容，
+    // 一并剥掉会让内容里的 `> ``` ` 被误判成关闭围栏（第 703 轮）。
+    const quoteLimit = fence ? fence.quoteDepth : Number.POSITIVE_INFINITY;
+    while (quoteDepth < quoteLimit) {
       const quote = /^ {0,3}> ?/.exec(line);
       if (!quote) break;
       line = line.slice(quote[0].length);
       quoteDepth += 1;
     }
     if (indentedCode) {
-      if (line.trim() === '' || /^(?: {4}|\t)/.test(line)) continue;
+      if (line.trim() === '' || leadingWidth(line) >= codeIndentWidth()) continue;
       indentedCode = false;
     }
     if (commentOpen) {
@@ -685,7 +691,7 @@ function closeOpenBlocks(body: string[]): string[] {
       paragraph = false;
       continue;
     }
-    if (!paragraph && /^(?: {4}|\t)/.test(line)) {
+    if (!paragraph && leadingWidth(line) >= codeIndentWidth()) {
       indentedCode = true;
       continue;
     }

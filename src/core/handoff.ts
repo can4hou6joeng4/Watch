@@ -878,6 +878,8 @@ export async function adoptIntoChain(
 
   let history: SwitchRecord[] = [];
   let historyFailed = false;
+  // 同 handoff()：读历史时解析到的链 id 固定收尾写入，防止并发换链把记录写进另一条链。
+  let historyChainId: string | null = null;
   if (!store) {
     // 库打不开时接入仍然完成，但没有链记录：下次 switch 不会认这条绑定，必须说明。
     // 原因同样要带出（`storeError` 来自 `cli-main.ts` 的 `lastStoreError`）：只说「库不可用」
@@ -887,6 +889,7 @@ export async function adoptIntoChain(
   if (store) {
     try {
       const id = store.findActiveChain(cwd, chainId)?.id ?? null;
+      historyChainId = id;
       if (chainId && !id) throw new Error(store.missingChainMessage(cwd, chainId));
       history = id ? store.listSwitchEvents(id) : [];
     } catch (error) {
@@ -999,7 +1002,7 @@ export async function adoptIntoChain(
   let chainRecordState: 'written' | 'failed' | 'not-attempted' = 'not-attempted';
   if (store) {
     try {
-      const id = store.getOrCreateChainSession(cwd, chainId);
+      const id = store.getOrCreateChainSession(cwd, chainId ?? historyChainId ?? undefined);
       // `otherBound` 是另一家的会话：`fromProvider` 必须跟着 ref 走，否则会写下
       // 「codex → codex、fromRef 却是 claude 会话」的自指记录，链配对从此对不上。
       let replacedFrom = providerId;
@@ -2449,9 +2452,14 @@ export async function handoff(
   // 否则用户刚切过链、只是链尾文件被删，却被告知「请先在 TUI 里开聊」
   let history: SwitchRecord[] = [];
   let historyFailed = false;
+  // 读历史时解析到的链 id：收尾写切换记录必须写回同一条链。不传 --chain 时
+  // getOrCreateChainSession 按 last_used_at 重选「当前链」，另一进程在读取与写入之间
+  // touch 别的链就会把本次记录写进另一条链并覆盖它的 ref_json（第 703 轮）。
+  let historyChainId: string | null = null;
   if (store) {
     try {
       const id = store.findActiveChain(cwd, opts?.chainId)?.id ?? null;
+      historyChainId = id;
       if (opts?.chainId && !id) throw new Error(store.missingChainMessage(cwd, opts.chainId));
       history = id ? store.listSwitchEvents(id) : [];
     } catch (error) {
@@ -3513,7 +3521,7 @@ export async function handoff(
     let chainRecordState: 'written' | 'failed' | 'not-attempted' = 'not-attempted';
     if (store && sourceTip) {
       try {
-        const id = store.getOrCreateChainSession(cwd, opts?.chainId);
+        const id = store.getOrCreateChainSession(cwd, opts?.chainId ?? historyChainId ?? undefined);
         store.recordSwitch(id, sourceTip.provider, sourceTip.ref, targetId, resumeRef);
         chainRecordState = 'written';
       } catch (error) {
@@ -3668,7 +3676,7 @@ export async function handoff(
   let chainRecordState: 'written' | 'failed' | 'not-attempted' = 'not-attempted';
   if (store) {
     try {
-      const id = store.getOrCreateChainSession(cwd, opts?.chainId);
+      const id = store.getOrCreateChainSession(cwd, opts?.chainId ?? historyChainId ?? undefined);
       store.recordSwitch(id, sourceTip.provider, sourceTip.ref, targetId, newRef);
       chainRecordState = 'written';
     } catch (error) {

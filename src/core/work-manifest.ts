@@ -487,13 +487,51 @@ function wrapperInvokesApplyPatch(noComments: string): boolean {
 }
 
 /**
+ * 去掉 shell 注释，但只删真正的注释：`#` 必须在词首（行首、空白或 `;|&()<>` 之后）
+ * 且不在引号里。URL 片段（`page#section`）、`target#x`、`echo "#"` 里的 `#` 都是普通字符，
+ * 一律删到行尾会把同一命令里后面的 apply_patch 一起吞掉（第 703 轮）。
+ * 引号与转义跟踪与 heredocTags 同一规则。
+ */
+function stripShellComments(text: string): string {
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) out += text[++i];
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      out += ch + text[++i];
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /[\s;&|()<>]/.test(text[i - 1]!))) {
+      const newline = text.indexOf('\n', i);
+      if (newline < 0) break;
+      out += '\n';
+      i = newline;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
  * 普通 heredoc 的正文只是数据，不是要执行的补丁。若去掉正文后的命令骨架里确实调用了
  * `apply_patch`（sudo、子 shell、bash -c、Windows 路径、别名、或先写临时补丁再调用），
  * 就保留原文继续按补丁扫描；骨架没有才认定正文里的标记是数据。注释与引号不算调用。
  */
 function stripNonPatchHeredocs(command: string): string {
   const base = stripHeredocBodies(command);
-  const noComments = base.replace(/#[^\n]*/g, '');
+  const noComments = stripShellComments(base);
   const skeleton = stripQuotedData(noComments);
   if (
     invokesApplyPatchSkeleton(noComments) ||
