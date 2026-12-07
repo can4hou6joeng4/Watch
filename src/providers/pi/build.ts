@@ -12,7 +12,7 @@ import { parseJsonObject } from '../../core/jsonl.js';
 import { isoFromEpochMs } from '../../core/time.js';
 import { readTextOrEmpty } from '../../core/read-text.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, piBashTimeoutFromClaude, toolInputAsRecord, userTurnTextForWrite } from '../../core/rich.js';
-import { expectAttachmentPlaceholders, verifyWrittenTurns } from '../../core/verify.js';
+import { expectAttachmentPlaceholders, expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
 import { parsePiSession } from './parse.js';
 import { addPiTreeRecord, createPiTreeScan, offPathTotal, planPiTree, type PiTreeScan } from './tree.js';
 import type { ImportTurnsOpts } from '../adapter.js';
@@ -372,7 +372,7 @@ export async function importTurnsToPi(
         filePath: tmp,
         turns,
         provider: 'pi',
-        expect: expectAttachmentPlaceholders,
+        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t)),
         expectToolCall: expectPiToolCall,
       }),
   });

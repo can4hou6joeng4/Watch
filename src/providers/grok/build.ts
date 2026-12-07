@@ -10,7 +10,11 @@ import { writeFileAtomic } from '../../core/atomic.js';
 import { assertDataDirectory, providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, probeSessionReadable, readRegularFileText, readTextOrEmpty } from '../../core/read-text.js';
-import { verifyWrittenTurns, expectAttachmentPlaceholders } from '../../core/verify.js';
+import {
+  verifyWrittenTurns,
+  expectAttachmentPlaceholders,
+  expectNormalizedUserText,
+} from '../../core/verify.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, mergeConsecutiveAssistant, userTurnTextForWrite } from '../../core/rich.js';
 import { parseGrokSession, parseToolArguments } from './parse.js';
 
@@ -1091,7 +1095,7 @@ export async function importTurnsToGrok(
         filePath: tmp,
         turns,
         provider: 'grok',
-        expect: expectAttachmentPlaceholders,
+        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t)),
         expectToolCall: expectGrokToolCall,
       }),
   });

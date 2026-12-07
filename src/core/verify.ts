@@ -1,4 +1,4 @@
-import { userTurnTextForWrite } from './rich.js';
+import { normalizeUserText, userTurnTextForWrite } from './rich.js';
 import type { ProcessEvent, UnifiedTurn } from './types.js';
 
 /**
@@ -93,6 +93,26 @@ export function expectAttachmentPlaceholders(turns: UnifiedTurn[]): UnifiedTurn[
     const text = userTurnTextForWrite(t);
     return text === t.text ? t : { ...t, text };
   });
+}
+
+/**
+ * 目标 parser 会把用户正文按「CLI 注入上下文」归一（`normalizeUserText`：剥掉前导注入块、
+ * 解包 `<user_query>`）时的同一投影。写后校验不套这一层，合法的写入会被回读归一成另一段
+ * 文本、判成「没写进去」并拒绝整次交接（pi / grok）。纯注入的用户轮回读时整轮丢弃，这里
+ * 同样丢弃。与 `expectAttachmentPlaceholders` 组合时放在它之后：先补附件占位，再按回读投影。
+ */
+export function expectNormalizedUserText(turns: UnifiedTurn[]): UnifiedTurn[] {
+  const out: UnifiedTurn[] = [];
+  for (const turn of turns) {
+    if (turn.role !== 'user') {
+      out.push(turn);
+      continue;
+    }
+    const text = normalizeUserText(turn.text);
+    if (!text) continue;
+    out.push(text === turn.text ? turn : { ...turn, text });
+  }
+  return out;
 }
 
 /**
