@@ -442,7 +442,15 @@ export async function listKimiSessionsByCwd(
     if (rec.workDir !== cwd) continue;
     const sessionDir = typeof rec.sessionDir === 'string' ? rec.sessionDir : '';
     const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId : '';
-    if (!sessionDir || !sessionId) continue;
+    if (!sessionId) continue;
+    // 缺 sessionDir 与「sessionDir 非法」同一档：这条会话定位不到，不能像索引陈旧那样静默跳过
+    //（findById 对同一行报「找到了但读不出」，列表却一条都不提，两个入口结论相反）。
+    if (!sessionDir) {
+      throw new Error(
+        `Kimi 会话索引 ${escapeControlChars(indexPath)} 里会话 ${escapeControlChars(sessionId)} 缺少 sessionDir：无法定位它的会话文件；` +
+          '请检查或恢复该索引（先备份，不要直接删除）',
+      );
+    }
     // 读取侧同样不能把相对路径交出去：它会被 handoff 选中后进入写路径
     const dirProblem = indexSessionDirProblem(sessionDir);
     if (dirProblem) {
