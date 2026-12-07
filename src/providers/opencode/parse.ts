@@ -1119,6 +1119,15 @@ function v2UserAttachmentEvents(
           notes.push(`${placeholder}（图片数据没有存在会话记录里，只有引用；Watch 无法还原它）`);
           continue;
         }
+        // 非图片附件没有可引用的 uri 时，任何目标都搬不走它：inline 载荷按既有口径不复制，
+        // 而挂一个既无 data 又无 url 的 attachment 只会在写出侧被静默丢弃（第 70 轮的反例
+        // 只断言了解析结果，没有走到写出）。与图片同口径：把占位并进正文，让所有目标都看到。
+        if (!image && !uri) {
+          notes.push(
+            `${placeholder}（${base64 ? '文件数据内联在会话记录里，Watch 没有复制内联载荷' : '附件没有可搬运的数据或引用'}；目标会话只能看到这个占位）`,
+          );
+          continue;
+        }
         events.push({
           kind: 'text',
           timestamp,
