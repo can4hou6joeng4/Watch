@@ -98,21 +98,36 @@ export function expectAttachmentPlaceholders(turns: UnifiedTurn[]): UnifiedTurn[
 /**
  * 目标 parser 会把用户正文按「CLI 注入上下文」归一（`normalizeUserText`：剥掉前导注入块、
  * 解包 `<user_query>`）时的同一投影。写后校验不套这一层，合法的写入会被回读归一成另一段
- * 文本、判成「没写进去」并拒绝整次交接（pi / grok）。纯注入的用户轮回读时整轮丢弃，这里
- * 同样丢弃。与 `expectAttachmentPlaceholders` 组合时放在它之后：先补附件占位，再按回读投影。
+ * 文本、判成「没写进去」并拒绝整次交接（pi / grok / kimi / codex）。纯注入的用户轮回读时
+ * 整轮丢弃，这里同样丢弃。与 `expectAttachmentPlaceholders` 组合时放在它之后：先补附件
+ * 占位，再按回读投影。
+ *
+ * `dropLeadingUntilUser`：该家 parser 在首条被接受的 user 之前会连助手轮一起丢弃
+ * （pi / grok / codex 的 `!sawUser` 分支）。只在确实有用户轮被归一回空时启用——否则
+ * 「只有助手增量」的追加会被裁成空期望，写后校验变成永远通过。kimi 的
+ * `context.append_message` 助手分支不看 `sawUser`，不能启用。
  */
-export function expectNormalizedUserText(turns: UnifiedTurn[]): UnifiedTurn[] {
+export function expectNormalizedUserText(
+  turns: UnifiedTurn[],
+  opts?: { dropLeadingUntilUser?: boolean },
+): UnifiedTurn[] {
   const out: UnifiedTurn[] = [];
+  let droppedUser = false;
   for (const turn of turns) {
     if (turn.role !== 'user') {
       out.push(turn);
       continue;
     }
     const text = normalizeUserText(turn.text);
-    if (!text) continue;
+    if (!text) {
+      droppedUser = true;
+      continue;
+    }
     out.push(text === turn.text ? turn : { ...turn, text });
   }
-  return out;
+  if (!opts?.dropLeadingUntilUser || !droppedUser) return out;
+  const firstUser = out.findIndex((t) => t.role === 'user');
+  return firstUser < 0 ? [] : out.slice(firstUser);
 }
 
 /**
