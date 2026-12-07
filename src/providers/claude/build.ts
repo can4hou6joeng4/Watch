@@ -7,7 +7,7 @@ import { escapeControlChars } from '../../core/display.js';
 import { assertDataDirectory, providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { iterateFileLines } from '../../core/read-text.js';
 import { verifyWrittenTurns } from '../../core/verify.js';
-import { claudeBashInput, CLAUDE_THINKING_PREFIX, ENCRYPTED_THINKING, toClaudeToolName, toolInputAsRecord, turnHasContent, unwrapUserQuery, WATCH_CONTEXT_DISCLOSURE_PREFIX } from '../../core/rich.js';
+import { claudeBashInput, CLAUDE_THINKING_PREFIX, ENCRYPTED_THINKING, mergeConsecutiveAssistant, toClaudeToolName, toolInputAsRecord, turnHasContent, unwrapUserQuery, WATCH_CONTEXT_DISCLOSURE_PREFIX } from '../../core/rich.js';
 import { parseClaudeSession } from './parse.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 import type { ImportTurnsOpts } from '../adapter.js';
@@ -494,6 +494,9 @@ export async function importTurnsToClaude(
   if (!path.isAbsolute(cwd)) {
     throw new Error(`cwd 必须是绝对路径: ${escapeControlChars(cwd)}`);
   }
+  // 回读时 ensureAssistant 会把相邻 assistant 记录并成一轮；写入前先收敛，否则期望比
+  // 回读多一轮，合法导入被自己的 round-trip 校验拒绝（与 grok / opencode 导出同一处理）。
+  turns = mergeConsecutiveAssistant(turns);
   const projectsDir = claudeProjectsDir();
   const identity = await detectClaudeIdentity(projectsDir);
 

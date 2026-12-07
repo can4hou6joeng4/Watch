@@ -12,7 +12,7 @@ import { writeFileAtomic } from '../../core/atomic.js';
 import { inspectCwd, type CwdInspection } from '../../core/cwd.js';
 import { parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, isMissingPathError } from '../../core/read-text.js';
-import { assistantOnlyIncrementReason, assistantTurnTextForWrite, userTurnTextForWrite } from '../../core/rich.js';
+import { assistantOnlyIncrementReason, assistantTurnTextForWrite, mergeConsecutiveAssistant, userTurnTextForWrite } from '../../core/rich.js';
 import { expectAttachmentPlaceholders, expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
 import { parseKimiSession } from './parse.js';
 import type { ImportTurnsOpts } from '../adapter.js';
@@ -886,6 +886,9 @@ export async function importTurnsToKimi(
   if (into && !path.isAbsolute(into.filePath)) {
     throw new Error(`目标会话路径必须是绝对路径: ${escapeControlChars(into.filePath)}`);
   }
+  // 回读时 ensureAssistant 会把相邻 assistant 记录并成一轮；写入前先收敛，否则期望比
+  // 回读多一轮，合法导入被自己的 round-trip 校验拒绝（与 grok / opencode 导出同一处理）。
+  turns = mergeConsecutiveAssistant(turns);
   if (into && !opts?.replace) {
     const reason = assistantOnlyIncrementReason(turns);
     if (reason) throw new Error(reason);

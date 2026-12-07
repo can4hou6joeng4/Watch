@@ -9,7 +9,7 @@ import { clipCodePointsToWidth, escapeControlChars } from '../../core/display.js
 import { providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
-import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, normalizeUserText, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
+import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, mergeConsecutiveAssistant, normalizeUserText, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
 import { codexUserTurnContent } from './media.js';
 import { isCompressedRolloutPath } from './compressed.js';
 import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
@@ -1023,6 +1023,9 @@ export async function importTurnsToCodex(
   if (!path.isAbsolute(cwd)) {
     throw new Error(`cwd 必须是绝对路径: ${escapeControlChars(cwd)}`);
   }
+  // 回读时 ensureAssistant 会把相邻 assistant 记录并成一轮；写入前先收敛，否则期望比
+  // 回读多一轮，合法导入被自己的 round-trip 校验拒绝（与 grok / opencode 导出同一处理）。
+  turns = mergeConsecutiveAssistant(turns);
   // 目标在归档目录里（`<CODEX_HOME>/archived_sessions/`）时同样必须在任何读写之前拒绝：
   // 归档线程原生默认不列、`codex resume` 也不恢复它，往那里写字面意义上“成功”（文件可写、
   // round-trip 也过），但用户在原生里根本看不到、也续不上这条会话——等于假装交接完成。

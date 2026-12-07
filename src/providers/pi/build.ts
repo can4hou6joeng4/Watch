@@ -11,7 +11,7 @@ import { writeFileAtomic } from '../../core/atomic.js';
 import { parseJsonObject } from '../../core/jsonl.js';
 import { isoFromEpochMs } from '../../core/time.js';
 import { readTextOrEmpty } from '../../core/read-text.js';
-import { assistantOnlyIncrementReason, assistantTurnTextForWrite, piBashTimeoutFromClaude, toolInputAsRecord, userTurnTextForWrite } from '../../core/rich.js';
+import { assistantOnlyIncrementReason, assistantTurnTextForWrite, mergeConsecutiveAssistant, piBashTimeoutFromClaude, toolInputAsRecord, userTurnTextForWrite } from '../../core/rich.js';
 import { expectAttachmentPlaceholders, expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
 import { parsePiSession } from './parse.js';
 import { addPiTreeRecord, createPiTreeScan, offPathTotal, planPiTree, type PiTreeScan } from './tree.js';
@@ -253,6 +253,9 @@ export async function importTurnsToPi(
   if (!turns.some((t) => t.role === 'user' && userTurnTextForWrite(t).trim())) {
     throw new Error('没有可迁移的用户消息');
   }
+  // 回读时 ensureAssistant 会把相邻 assistant 记录并成一轮；写入前先收敛，否则期望比
+  // 回读多一轮，合法导入被自己的 round-trip 校验拒绝（与 grok / opencode 导出同一处理）。
+  turns = mergeConsecutiveAssistant(turns);
   const dir = piSessionDirectory(cwd, sessionsRoot);
   await mkdir(dir, { recursive: true });
 
@@ -319,6 +322,9 @@ export async function importTurnsToPi(
       parentId = pushMessage(pieces, parentId, 'user', turn.timestamp, [{ type: 'text', text: userTurnTextForWrite(turn) }]);
       continue;
     }
+    // 全空助手轮不写：parse 对空 assistant 记录有意保留，而 assertRoundTrip 的期望侧丢弃
+    // 全空轮，写出来就会「期望 N 实得 N+1」被自己的校验拒绝（claude / codex / grok 同样跳过）。
+    if (turn.text.trim() === '' && (turn.events?.length ?? 0) === 0) continue;
     const content: unknown[] = [];
     // 只搬正文：纯附件助手轮用占位文本兜底，否则这一轮写出空内容、原始数据也一并消失
     const bodyText = assistantTurnTextForWrite(turn);
