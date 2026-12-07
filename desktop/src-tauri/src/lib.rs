@@ -81,7 +81,7 @@ fn resolve_node() -> Result<PathBuf, String> {
     let nvm = home.join(".nvm/versions/node");
     if let Ok(entries) = fs::read_dir(nvm) {
         let mut vers: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        vers.sort();
+        sort_node_version_dirs(&mut vers);
         if let Some(bin) = vers
             .into_iter()
             .rev()
@@ -92,6 +92,21 @@ fn resolve_node() -> Result<PathBuf, String> {
         }
     }
     Err("找不到 node，请从终端启动 desktop:dev".into())
+}
+
+/// nvm 目录按语义版本升序：字典序会把 `v9.11.2` 排在 `v22.13.0` 之后，`.rev()` 时优先选中旧版本。
+/// 认不出版本号的目录排在所有有效版本之前，保持退回字典序的行为而不抢占最高版本。
+fn sort_node_version_dirs(dirs: &mut [PathBuf]) {
+    dirs.sort_by_key(|path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match parse_node_version(&name) {
+            Some(version) => (1u8, version, String::new()),
+            None => (0u8, (0, 0, 0), name),
+        }
+    });
 }
 
 /// 与 `src/core/node-version.ts` 的 `MIN_NODE` / `nodeVersionProblem()` 保持一致：node:sqlite
@@ -978,7 +993,8 @@ mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
         codex_thread_url, is_plan_id, is_uuid, node_version_problem, open_args, parse_cli_json,
-        parse_node_version, run_open_command, validate_terminal_text, OpenPlatform,
+        parse_node_version, run_open_command, sort_node_version_dirs, validate_terminal_text,
+        OpenPlatform, PathBuf,
     };
 
     #[test]
@@ -1104,6 +1120,23 @@ mod tests {
         assert_eq!(parse_node_version("v20.11"), Some((20, 11, 0)));
         assert_eq!(parse_node_version("not-a-version"), None);
         assert_eq!(parse_node_version(""), None);
+    }
+
+    #[test]
+    fn sorts_nvm_dirs_by_semantic_version_not_lexicographically() {
+        let mut dirs: Vec<PathBuf> = ["v22.13.0", "v9.11.2", "v22.9.0", "v20.11.1"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        sort_node_version_dirs(&mut dirs);
+        // 字典序会得到 v20 < v22.13 < v22.9 < v9，最高版本被 v9.11.2 抢占。
+        assert_eq!(dirs.last().unwrap(), &PathBuf::from("v22.13.0"));
+        assert_eq!(dirs.first().unwrap(), &PathBuf::from("v9.11.2"));
+
+        // 认不出版本的目录排在最前，不会在 `.rev()` 时被当成最高版本。
+        let mut mixed = vec![PathBuf::from("lts"), PathBuf::from("v22.13.0")];
+        sort_node_version_dirs(&mut mixed);
+        assert_eq!(mixed, vec![PathBuf::from("lts"), PathBuf::from("v22.13.0")]);
     }
 
     #[test]
