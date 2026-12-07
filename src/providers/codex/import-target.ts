@@ -225,7 +225,18 @@ export async function acquireImportTarget(target: ImportTarget, planId: string):
     if (reason) throw new Error(`无法写入 Codex 导入锁 ${escapeControlChars(file)}：${reason}；${leftover}，再重试`);
     throw error;
   }
-  await handle.close();
+  try {
+    await handle.close();
+  } catch (error) {
+    // close 失败时锁文件仍在磁盘上，而调用方拿不到 release 句柄：之后每次导入都会撞 EEXIST，
+    // 永远停在「进行中或结果未知」。只在能确认仍是本 inode 时删除，替换过的锁留给人工。
+    const discarded = await discardOwnImportLock(file, identity);
+    const leftover = discarded
+      ? '刚建立的锁文件已清理'
+      : `刚建立的导入锁 ${escapeControlChars(file)} 没能确认归属，没有自动删除，请人工核对`;
+    const reason = describeWriteFailureReason(error);
+    throw new Error(`无法关闭 Codex 导入锁 ${escapeControlChars(file)} 的文件句柄${reason ? `：${reason}` : ''}；${leftover}，再重试`);
+  }
   return {
     release: async () => {
       // Never remove a replacement lock that may belong to another operation.

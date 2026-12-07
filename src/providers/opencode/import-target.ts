@@ -1,5 +1,8 @@
 import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { describeWriteFailureReason } from '../../core/atomic.js';
+import { escapeControlChars } from '../../core/display.js';
+import { describePathReadFailureReason, isMissingPathError } from '../../core/read-text.js';
 
 export type OpenCodeImportTarget = {
   policy: 'opencode-official-target-v1';
@@ -9,6 +12,18 @@ export type OpenCodeImportTarget = {
 };
 
 export const OPENCODE_IMPORT_TARGET_LOCK = '.watch-opencode-official-import.lock';
+
+/** 只按 inode 认领：被替换过的锁文件不属于本次操作，绝不删除（与 Codex 导入锁同一守卫）。 */
+async function discardOwnLock(file: string, identity: { dev: bigint; ino: bigint }): Promise<boolean> {
+  try {
+    const current = await lstat(file, { bigint: true });
+    if (!current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino) return false;
+    await unlink(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function inspectOpenCodeImportTarget(directory: string): Promise<OpenCodeImportTarget> {
   if (!path.isAbsolute(directory)) throw new Error('OpenCode 数据目录必须是绝对路径');
@@ -50,32 +65,53 @@ export async function acquireOpenCodeImportTarget(
     throw error;
   }
   let identity: { dev: bigint; ino: bigint; birthtimeNs: bigint; size: bigint };
+  // 内容写入失败时也要能确认锁还是自己的：先记下 wx 建出的 inode，再写内容。
+  let created: { dev: bigint; ino: bigint } | undefined;
   try {
+    const info = await handle.stat({ bigint: true });
+    created = { dev: info.dev, ino: info.ino };
     await handle.writeFile(JSON.stringify({ planId, pid: process.pid, createdAt: new Date().toISOString() }) + '\n');
     await handle.sync();
-    const info = await handle.stat({ bigint: true });
+    const written = await handle.stat({ bigint: true });
     identity = {
-      dev: info.dev,
-      ino: info.ino,
-      birthtimeNs: info.birthtimeNs,
-      size: info.size,
+      dev: written.dev,
+      ino: written.ino,
+      birthtimeNs: written.birthtimeNs,
+      size: written.size,
     };
   } catch (error) {
     // 锁文件已由 wx 建出：内容没写成功就删除，否则之后每次导入都会撞 EEXIST，
     // 被讲成「还有进行中或结果未知的导入」，而实际上没有任何导入在跑。
+    // 只在能确认仍是本 inode 时删除：两次操作之间被替换过的锁属于别的导入。
     await handle.close().catch(() => {});
-    await unlink(file).catch(() => {});
+    const discarded = created ? await discardOwnLock(file, created) : false;
+    const leftover = discarded
+      ? '刚建立的锁文件已清理'
+      : `刚建立的导入锁 ${escapeControlChars(file)} 没能确认归属，没有自动删除，请人工核对`;
+    const reason = describeWriteFailureReason(error);
+    if (reason) throw new Error(`无法写入 OpenCode 导入锁 ${escapeControlChars(file)}：${reason}；${leftover}，再重试`);
     throw error;
   }
   try {
     await handle.close();
   } catch (error) {
-    await unlink(file).catch(() => {});
-    throw error;
+    const discarded = await discardOwnLock(file, identity);
+    const leftover = discarded
+      ? '刚建立的锁文件已清理'
+      : `刚建立的导入锁 ${escapeControlChars(file)} 没能确认归属，没有自动删除，请人工核对`;
+    const reason = describeWriteFailureReason(error);
+    throw new Error(`无法关闭 OpenCode 导入锁 ${escapeControlChars(file)} 的文件句柄${reason ? `：${reason}` : ''}；${leftover}，再重试`);
   }
   return {
     release: async () => {
-      const current = await lstat(file, { bigint: true });
+      let current;
+      try {
+        current = await lstat(file, { bigint: true });
+      } catch (error) {
+        // 「读不出来」与「已经不存在」在结论上没区别：都不能确认这把锁还是我们持有的那把
+        if (isMissingPathError(error)) throw new Error('OpenCode 导入锁已被改变，需要人工复核：锁文件已不存在（可能被外部删除或被替换）');
+        throw new Error(`OpenCode 导入锁已被改变，需要人工复核：无法读取锁文件 ${escapeControlChars(file)}（${describePathReadFailureReason(error)}）`);
+      }
       if (
         !current.isFile()
         || current.dev !== identity.dev
