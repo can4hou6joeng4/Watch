@@ -400,6 +400,7 @@ export async function reindexCwd(
       writeFailed > 0 ||
       badLineSessions > 0 ||
       badScanFailed > 0 ||
+      clippedSessions > 0 ||
       unreadable > 0 ||
       occupied > 0
     ) {
