@@ -423,8 +423,10 @@ function segmentInvokesApplyPatch(segment: string): boolean {
         k += 1;
         if ((WRAPPER_OPTION_ARGS[base] ?? new Set<string>()).has(option)) k += 1;
       }
-      // timeout / nice 的位置参数（时长 / 优先级）。
-      if ((base === 'timeout' || base === 'nice') && k < words.length && !words[k]!.startsWith('-')) k += 1;
+      // timeout 的位置参数（时长）。nice 的优先级只能经 -n N 或 -N 给出
+      // （nice(1)：`nice [OPTION] [COMMAND [ARG]...]`），没有位置参数形式；
+      // 多吞一个会把 `nice apply_patch` 的命令吞掉，补丁被当成 heredoc 数据剥掉。
+      if (base === 'timeout' && k < words.length && !words[k]!.startsWith('-')) k += 1;
       continue;
     }
     return /^(?:[^\s;&|/]+\/)*apply_patch(?:\.exe)?$/i.test(word);
