@@ -2,7 +2,7 @@
 
 > Canonical Site: https://relay.bobochang.cn/ (zh-CN) | https://relay.bobochang.cn/en/ (en)
 > Author: can4hou6joeng4 (https://bobochang.cn)
-Version: 0.1.622. Generated: 2026-11-23. License: MIT
+Version: 0.1.623. Generated: 2026-11-23. License: MIT
 
 ---
 
