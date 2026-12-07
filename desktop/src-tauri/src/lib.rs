@@ -63,6 +63,29 @@ fn resolve_node() -> Result<PathBuf, String> {
 
 /// 按优先级收集 node 候选（去重）。Windows：PATH → Program Files → LOCALAPPDATA；
 /// 其它平台：which → Homebrew → nvm（语义版本降序）。
+/// Windows 固定安装目录的 node 候选：只有真实存在才算候选。
+///
+/// 无条件塞进去会让 `resolve_node()` 的 `candidates.is_empty()` 分支永远不成立，
+/// 缺 Node 时用户只拿到 `无法执行 C:\Program Files\nodejs\node.exe --version: …`，
+/// 看不出是没装还是路径写错；安装提示成了死代码。
+fn fixed_node_candidates(
+    exists: impl Fn(&Path) -> bool,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut fixed = Vec::new();
+    let program_files = PathBuf::from("C:\\Program Files\\nodejs\\node.exe");
+    if exists(&program_files) {
+        fixed.push(program_files);
+    }
+    if let Some(local) = local_app_data {
+        let candidate = local.join("Programs\\nodejs\\node.exe");
+        if exists(&candidate) {
+            fixed.push(candidate);
+        }
+    }
+    fixed
+}
+
 fn node_candidates() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push = |candidate: PathBuf| {
@@ -74,9 +97,9 @@ fn node_candidates() -> Vec<PathBuf> {
         if node_on_path() {
             push(PathBuf::from("node"));
         }
-        push(PathBuf::from("C:\\Program Files\\nodejs\\node.exe"));
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            push(PathBuf::from(&local).join("Programs\\nodejs\\node.exe"));
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        for fixed in fixed_node_candidates(|p| p.exists(), local.as_deref()) {
+            push(fixed);
         }
         return candidates;
     }
@@ -1031,9 +1054,9 @@ pub fn run() {
 mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
-        codex_thread_url, is_plan_id, is_uuid, node_version_problem, open_args, parse_cli_json,
-        parse_node_version, pick_usable_node, run_open_command, sort_node_version_dirs,
-        validate_terminal_text, OpenPlatform, Path, PathBuf,
+        codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_version_problem,
+        open_args, parse_cli_json, parse_node_version, pick_usable_node, run_open_command,
+        sort_node_version_dirs, validate_terminal_text, OpenPlatform, Path, PathBuf,
     };
 
     #[test]
@@ -1058,6 +1081,16 @@ mod tests {
         }
         assert!(validate_terminal_text("/tmp/中文 ‘quotes’", "cd '/tmp/a b' && pi --session 'id;literal'").is_ok());
         assert!(validate_terminal_text("", "claude --resume abc-123").is_ok());
+    }
+
+    #[test]
+    fn windows_fixed_node_candidates_only_include_existing_paths() {
+        let local = Path::new("C:\\Users\\synthetic\\AppData\\Local");
+        // 一个都不存在：候选为空，resolve_node() 才能给出安装提示（旧实现无条件塞两条）
+        assert!(fixed_node_candidates(|_| false, Some(local)).is_empty());
+        assert_eq!(fixed_node_candidates(|_| true, Some(local)).len(), 2);
+        // LOCALAPPDATA 缺失时只剩 Program Files 一条
+        assert_eq!(fixed_node_candidates(|_| true, None).len(), 1);
     }
 
     #[test]
