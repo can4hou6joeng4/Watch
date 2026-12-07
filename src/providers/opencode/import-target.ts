@@ -73,6 +73,9 @@ export async function acquireOpenCodeImportTarget(
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
       throw new Error('该 OpenCode 目标上还有进行中或结果未知的 Watch 导入；请先查看它的执行日志再重试');
     }
+    // 目录不可写 / 锁路径被同名目录占住：英文 errno 原文不能直接给用户
+    const reason = describeWriteFailureReason(error);
+    if (reason) throw new Error(`无法在 OpenCode 数据目录里创建导入锁 ${escapeControlChars(file)}：${reason}`);
     throw error;
   }
   let identity: { dev: bigint; ino: bigint; birthtimeNs: bigint; size: bigint };

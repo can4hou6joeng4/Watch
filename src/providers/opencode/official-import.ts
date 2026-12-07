@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { digestFile, type FileDigest } from '../../core/atomic.js';
 import { escapeControlChars } from '../../core/display.js';
+import { describePathReadFailureReason } from '../../core/read-text.js';
 import { ImportJobs, knownOutcomeStatus, type ImportJobPlan } from '../../core/import-jobs.js';
 import { resolveCli } from '../../core/platform.js';
 import type { SessionRef, UnifiedTurn } from '../../core/types.js';
@@ -134,7 +135,16 @@ async function fingerprint(ref: SessionRef): Promise<FileDigest> {
   if (ref.provider === 'opencode' || !path.isAbsolute(ref.cwd) || !path.isAbsolute(ref.filePath)) {
     throw new Error(`来源会话必须是本地非 OpenCode 会话（provider=${ref.provider}，路径=${escapeControlChars(ref.filePath)}）`);
   }
-  if (!(await lstat(ref.filePath)).isFile()) throw new Error(`来源会话必须是普通文件，不能是符号链接：${escapeControlChars(ref.filePath)}`);
+  let info;
+  try {
+    info = await lstat(ref.filePath);
+  } catch (error) {
+    // 来源在 prepare 之后被删除 / 移走：英文 errno 原文不能直接冒到 confirm 的错误输出
+    throw new Error(
+      `无法读取来源会话 ${escapeControlChars(ref.filePath)}：${describePathReadFailureReason(error)}；请确认文件仍存在且可读，必要时重新 prepare`,
+    );
+  }
+  if (!info.isFile()) throw new Error(`来源会话必须是普通文件，不能是符号链接：${escapeControlChars(ref.filePath)}`);
   const value = await digestFile(ref.filePath);
   if (!value) throw new Error(`无法读取来源会话的文件摘要（读不出来或内容为空）：${escapeControlChars(ref.filePath)}；请确认文件仍存在且可读`);
   return value;
