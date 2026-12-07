@@ -211,6 +211,70 @@ fn ensure_node_version(node: &Path) -> Result<(), String> {
     }
 }
 
+/// Bourne 兼容登录 shell 的探针：登录会话已读 profile，再补 .zshrc / .bashrc
+/// （bash 非交互不读 .bashrc）。
+const POSIX_PATH_PROBE: &str = "for rc in \"$HOME/.zshrc\" \"$HOME/.bashrc\"; do [ -f \"$rc\" ] && . \"$rc\" 2>/dev/null; done; echo __WATCH_PATH__$PATH";
+/// fish 的 for 循环要 end、且 `$PATH` 是列表变量，必须显式按冒号连接。
+const FISH_PATH_PROBE: &str = "echo __WATCH_PATH__(string join : $PATH)";
+/// csh / tcsh 不接受 `-l` 与 `-c` 同用（报 Unknown option: `-l`）；`-c` 仍会读 .cshrc，
+/// 且 `$PATH` 是列表，取环境变量原文才不会把元素之间的冒号变成空格。
+const CSH_PATH_PROBE: &str = "printenv PATH | sed 's/^/__WATCH_PATH__/'";
+
+/// 按 `$SHELL` 的文件名选探针：不同 shell 的登录语法与 PATH 变量形状互不兼容。
+/// 认不出的一律按 Bourne 兼容处理（zsh / bash / sh / ksh / dash 都是）。
+fn shell_probe(shell: &str) -> (&'static [&'static str], &'static str) {
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.starts_with("fish") {
+        (&["-l", "-c"], FISH_PATH_PROBE)
+    } else if name == "csh" || name.starts_with("tcsh") {
+        (&["-c"], CSH_PATH_PROBE)
+    } else {
+        (&["-l", "-c"], POSIX_PATH_PROBE)
+    }
+}
+
+fn run_shell_probe(shell: &str, args: &[&str], probe: &str) -> Option<String> {
+    let out = Command::new(shell)
+        .args(args)
+        .arg(probe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    probe_output_path(&out.stdout)
+}
+
+/// 只认带标记的那一行：rc 文件自己也往 stdout 打印时，不能把它的输出当 PATH。
+fn probe_output_path(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("__WATCH_PATH__"))?
+        .trim()
+        .to_string();
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn login_path(shell: &str) -> Option<String> {
+    let (args, probe) = shell_probe(shell);
+    if let Some(path) = run_shell_probe(shell, args, probe) {
+        return Some(path);
+    }
+    // 用户 shell 的探针失败（语法不兼容、shell 被删、rc 崩溃）时不静默退回
+    // launchd 的最小 PATH：再试系统里常见的 Bourne 兼容登录 shell。
+    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        .into_iter()
+        .filter(|fallback| *fallback != shell)
+        .find_map(|fallback| run_shell_probe(fallback, &["-l", "-c"], POSIX_PATH_PROBE))
+}
+
 /// GUI 进程不继承用户 shell 的 PATH（macOS launchd 环境只有 /usr/bin:/bin:…），
 /// 从 login shell 取一次真实 PATH（并补充加载 rc 文件）后缓存；失败返回 None 保持现状。
 /// 绝不传 -i（交互模式）：非交互探测子进程传 -i 会导致 zsh 初始化行编辑与作业控制，
@@ -223,24 +287,7 @@ fn shell_path() -> Option<&'static str> {
             return None;
         }
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let probe = "for rc in \"$HOME/.zshrc\" \"$HOME/.bashrc\"; do [ -f \"$rc\" ] && . \"$rc\" 2>/dev/null; done; echo __WATCH_PATH__$PATH";
-        let out = Command::new(shell)
-            .args(["-l", "-c", probe])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let p = text
-            .lines()
-            .find_map(|l| l.strip_prefix("__WATCH_PATH__"))?
-            .trim()
-            .to_string();
-        if p.is_empty() { None } else { Some(p) }
+        login_path(&shell)
     })
     .as_deref()
 }
@@ -1056,8 +1103,10 @@ mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
         codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_version_problem,
-        open_args, parse_cli_json, parse_node_version, pick_usable_node, run_open_command,
-        sort_node_version_dirs, validate_terminal_text, OpenPlatform, Path, PathBuf,
+        open_args, parse_cli_json, parse_node_version, pick_usable_node, probe_output_path,
+        run_open_command, run_shell_probe, shell_probe, sort_node_version_dirs,
+        validate_terminal_text, OpenPlatform, Path, PathBuf, CSH_PATH_PROBE, FISH_PATH_PROBE,
+        POSIX_PATH_PROBE,
     };
 
     #[test]
@@ -1260,5 +1309,56 @@ mod tests {
         .unwrap();
         assert_eq!(value["status"], "uncertain");
         assert!(parse_cli_json("", "failure", 1).unwrap_err().contains("failure"));
+    }
+
+    #[test]
+    fn picks_a_probe_matching_the_login_shell_syntax() {
+        let posix = &["-l", "-c"][..];
+        let csh = &["-c"][..];
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh", "/bin/ksh", "/bin/dash"] {
+            assert_eq!(shell_probe(shell), (posix, POSIX_PATH_PROBE), "{shell}");
+        }
+        // fish 的 for 需要 end，csh / tcsh 不接受 -l：不能把 Bourne 探针套给它们。
+        assert_eq!(
+            shell_probe("/opt/homebrew/bin/fish"),
+            (&["-l", "-c"][..], FISH_PATH_PROBE),
+        );
+        assert_eq!(shell_probe("/bin/csh"), (csh, CSH_PATH_PROBE));
+        assert_eq!(shell_probe("/usr/local/bin/tcsh"), (csh, CSH_PATH_PROBE));
+        // 认不出的 shell 仍按 Bourne 兼容试一次，失败后由 login_path() 回退。
+        assert_eq!(shell_probe("/usr/bin/nu"), (posix, POSIX_PATH_PROBE));
+        assert_eq!(shell_probe(""), (posix, POSIX_PATH_PROBE));
+    }
+
+    #[test]
+    fn reads_only_the_marker_line_as_path() {
+        assert_eq!(
+            probe_output_path(b"rc noise\n__WATCH_PATH__/a:/b\n").as_deref(),
+            Some("/a:/b"),
+        );
+        assert_eq!(probe_output_path(b"__WATCH_PATH__/a:/b \n").as_deref(), Some("/a:/b"));
+        // 空 PATH 与没有标记都算探测失败，不能注入一个空 PATH。
+        assert_eq!(probe_output_path(b"__WATCH_PATH__\n"), None);
+        assert_eq!(probe_output_path(b"only rc noise\n"), None);
+        assert_eq!(probe_output_path(b""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_a_probe_and_rejects_failed_shells() {
+        if !Path::new("/bin/sh").exists() {
+            return;
+        }
+        assert_eq!(
+            run_shell_probe("/bin/sh", &["-c"], "echo __WATCH_PATH__/synthetic:/bin")
+                .as_deref(),
+            Some("/synthetic:/bin"),
+        );
+        assert_eq!(run_shell_probe("/bin/sh", &["-c"], "echo no marker"), None);
+        assert_eq!(run_shell_probe("/bin/sh", &["-c"], "exit 3"), None);
+        assert_eq!(
+            run_shell_probe("/definitely/not/a/shell", &["-c"], "echo __WATCH_PATH__/x"),
+            None,
+        );
     }
 }
