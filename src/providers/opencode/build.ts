@@ -482,9 +482,15 @@ export async function importTurnsToOpencode(
     throw opencodeDbSqliteError(dbPath, '打开', error);
   }
   try {
+    // 新连接默认没有 busy handler：另一个写者（运行中的 OpenCode 或第二个 Watch）持锁时，
+    // 第一次写就 SQLITE_BUSY。busy_timeout 让它在下面的事务里排队。
+    db.exec('PRAGMA busy_timeout = 5000');
     // 已有目标时先只读预检；新建会话还没有任何回退点，不需要（也不该）在事务外先落一行。
     if (into) assertOpencodeTargetNotReverted(db, into.sessionId);
-    db.exec('BEGIN');
+    // BEGIN IMMEDIATE：事务里先做 ensureMinimalSchema、revert 守卫与计数快照（多条 SELECT），
+    // 最后才写。WAL 下延迟事务的读快照一旦被别的进程提交过，升级写事务会立刻
+    // SQLITE_BUSY_SNAPSHOT，busy_timeout 对它无效。现在开始事务就拿写锁。
+    db.exec('BEGIN IMMEDIATE');
     try {
       // 新建会话行与建表 DDL 都在事务内（第 680 轮）：以前 createEmptyOpencodeSession 用独立
       // 连接自动提交，事务内任一步失败后 ROLLBACK 只撤销 message/part，空会话行（以及首次建表）

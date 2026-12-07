@@ -1204,8 +1204,9 @@ function emptyUserTurnText(fallback: string): string {
   return fallback || CODEX_EMPTY_USER_TEXT;
 }
 
-/** Codex 把 AGENTS.md、环境上下文等内部信息包装成 user 消息，不属于对话（对齐 is_internal_codex_context） */
-function isInternalCodexContext(text: string): boolean {
+/** Codex 把 AGENTS.md、环境上下文等内部信息包装成 user 消息，不属于对话（对齐 is_internal_codex_context）。
+ *  写出侧的 round-trip 期望共用这一判定，两边分叉会让合法的内部上下文轮被自己的校验拒掉。 */
+export function isInternalCodexContext(text: string): boolean {
   const trimmed = text.trim();
   const firstLine = (trimmed.split('\n')[0] ?? '').trim().replace(/^#+/, '').trim();
   return (
@@ -1216,8 +1217,9 @@ function isInternalCodexContext(text: string): boolean {
   );
 }
 
-/** 带附件的用户消息把真实请求包在 `## My request for Codex:` 之后（对齐官方 `extract_prompt_request_with_offset`） */
-function stripCodexRequestWrapper(text: string): string {
+/** 带附件的用户消息把真实请求包在 `## My request for Codex:` 之后（对齐官方 `extract_prompt_request_with_offset`）。
+ *  写出侧的 round-trip 期望共用这一投影。 */
+export function stripCodexRequestWrapper(text: string): string {
   const MARKER = '## My request for Codex:';
   // 官方用 `rsplit_once`：取**最后**一个 marker，marker 之前是注入的上下文。旧实现取第一个，
   // 于是用户正文里本身出现这句（引用对话、贴日志）时会被当成 marker，前半段全部丢失。

@@ -9,11 +9,11 @@ import { clipCodePointsToWidth, escapeControlChars } from '../../core/display.js
 import { providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
-import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
+import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, normalizeUserText, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
 import { codexUserTurnContent } from './media.js';
 import { isCompressedRolloutPath } from './compressed.js';
 import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
-import { addUsage, isLegacyEventMsgRollout, parseCodexSession, parseToolInput } from './parse.js';
+import { addUsage, isInternalCodexContext, isLegacyEventMsgRollout, parseCodexSession, parseToolInput, stripCodexRequestWrapper } from './parse.js';
 import { codexSessionUsage } from './usage.js';
 import {
   lookupCodexStateThread,
@@ -979,7 +979,8 @@ function emitCodexEvent(
  * （例如只改一侧的占位），round-trip 会当场失败而不是静默通过。
  */
 function expectCodexRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
-  return turns.map((turn) => {
+  let droppedUser = false;
+  const projected = turns.map((turn): UnifiedTurn | null => {
     if (turn.role !== 'user') {
       // 纯附件助手轮：build 把最后一个附件占位写成 final_answer，parse 会把它当正文
       if (!turn.text.trim()) {
@@ -991,8 +992,24 @@ function expectCodexRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
     }
     const { texts } = codexUserTurnContent(turn);
     if (texts.length === 0) return turn;
-    return { ...turn, text: texts.join('\n\n') };
-  });
+    // parse 对用户正文依次做内部上下文丢弃与 normalizeUserText(stripCodexRequestWrapper(...))；
+    // 期望只搬原文会让合法写入被判「首条 user 消息未出现在写出的会话中」。
+    const kept = texts
+      .filter((text) => !isInternalCodexContext(text))
+      .map((text) => normalizeUserText(stripCodexRequestWrapper(text)))
+      .filter((text): text is string => Boolean(text));
+    if (kept.length === 0) {
+      // 正文全被回读归一掉：带附件事件的轮 parse 仍会保留，不能丢
+      if ((turn.events ?? []).some((e) => e.attachment)) return turn;
+      droppedUser = true;
+      return null;
+    }
+    return { ...turn, text: kept.join('\n\n') };
+  }).filter((turn): turn is UnifiedTurn => turn !== null);
+  // 整轮被丢弃的用户轮之后，parse 在首条被接受 user 之前连助手轮一起丢（!sawUser 分支）
+  if (!droppedUser) return projected;
+  const firstUser = projected.findIndex((t) => t.role === 'user');
+  return firstUser < 0 ? [] : projected.slice(firstUser);
 }
 
 /** 统一时间线 → 原生会话：无 into 则新建；有 into 且文件在则追加；replace 则整文件重写 */

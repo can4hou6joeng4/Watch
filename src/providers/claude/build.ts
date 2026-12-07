@@ -7,7 +7,7 @@ import { escapeControlChars } from '../../core/display.js';
 import { assertDataDirectory, providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { iterateFileLines } from '../../core/read-text.js';
 import { verifyWrittenTurns } from '../../core/verify.js';
-import { claudeBashInput, CLAUDE_THINKING_PREFIX, ENCRYPTED_THINKING, toClaudeToolName, toolInputAsRecord, turnHasContent, WATCH_CONTEXT_DISCLOSURE_PREFIX } from '../../core/rich.js';
+import { claudeBashInput, CLAUDE_THINKING_PREFIX, ENCRYPTED_THINKING, toClaudeToolName, toolInputAsRecord, turnHasContent, unwrapUserQuery, WATCH_CONTEXT_DISCLOSURE_PREFIX } from '../../core/rich.js';
 import { parseClaudeSession } from './parse.js';
 import type { ProcessEvent, SessionRef, TokenUsage, UnifiedTurn } from '../../core/types.js';
 import type { ImportTurnsOpts } from '../adapter.js';
@@ -258,12 +258,16 @@ function expectClaudeRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
       const filePlaces = (t.events ?? [])
         .filter((e) => e.kind === 'text' && e.attachment && e.attachment.kind !== 'image')
         .map((e) => (e.detail ?? e.summary ?? '[附件（无描述）]').trim());
+      // parse 对用户正文调用 unwrapUserQuery（claude/parse.ts），期望必须同投影：
+      // 用户粘贴 `<user_query>…</user_query>` 包裹的提示时，写出的是原文、回读只剩内层。
+      const unwrapped = unwrapUserQuery(t.text);
+      const base = unwrapped === t.text ? t : { ...t, text: unwrapped };
       if (filePlaces.length === 0) {
-        out.push(t);
+        out.push(base);
       } else {
         // build 原样写 t.text、parse 按 `\n\n` 拼块；若这里 trim 掉末尾换行，
         // `"你好\n" + 附件` 写出后反解会多出空行，round-trip 会误判失配
-        out.push({ ...t, text: [t.text, ...filePlaces].filter(Boolean).join('\n\n') });
+        out.push({ ...base, text: [base.text, ...filePlaces].filter(Boolean).join('\n\n') });
       }
       continue;
     }

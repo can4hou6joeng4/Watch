@@ -978,6 +978,19 @@ export function buildGrokUpdateLines(
 }
 
 /** 把 UnifiedTurn[] 写成 Grok chat_history.jsonl */
+/**
+ * 写后校验期望：共用用户正文投影之外，再丢掉「build 不写任何行、parse 也不会回读」的助手轮
+ * （空正文且没有 Grok 能承载的过程事件）。附件占位已经进正文，不在此列。
+ */
+function expectGrokRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
+  return expectNormalizedUserText(expectAttachmentPlaceholders(turns), { dropLeadingUntilUser: true }).filter(
+    (t) =>
+      t.role !== 'assistant' ||
+      t.text.trim() !== '' ||
+      (t.events ?? []).some((e) => e.kind === 'thinking' || e.kind === 'tool_call' || e.kind === 'tool_result'),
+  );
+}
+
 export async function importTurnsToGrok(
   turns: UnifiedTurn[],
   cwd: string,
@@ -1077,7 +1090,9 @@ export async function importTurnsToGrok(
         pushLine(buildAssistantLine(bodyText, [], modelId, identity));
         chatMsgCount += 1;
       }
-    } else {
+    } else if (bodyText.trim()) {
+      // 空正文又没有 Grok 能写出的过程事件时，这行会被 parse 当成空助手行跳过；
+      // 写出去只会让 round-trip 判「turn 数不一致」，不写。
       pushLine(buildAssistantLine(bodyText, [], modelId, identity));
       chatMsgCount += 1;
     }
@@ -1095,7 +1110,7 @@ export async function importTurnsToGrok(
         filePath: tmp,
         turns,
         provider: 'grok',
-        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t), { dropLeadingUntilUser: true }),
+        expect: expectGrokRoundTrip,
         expectToolCall: expectGrokToolCall,
       }),
   });
