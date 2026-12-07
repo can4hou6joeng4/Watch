@@ -699,19 +699,34 @@ export async function describeSourceChangedDuringPrompt(
 
 /** 从 source 里去掉 dest 已有的前缀子序列，只留下待追加增量 */
 export function diffTurns(source: UnifiedTurn[], dest: UnifiedTurn[]): UnifiedTurn[] {
+  // 键只算一次：turnKey 会 JSON.stringify 整轮正文，纯附件轮还把附件 base64 一起序列化。
+  // 来源与候选通常毫无交集（di 不前进），旧实现每个来源轮都把候选重算一遍，
+  // 长会话下是 O(来源轮×候选轮) 次序列化。位置表让每轮只算一次键、匹配只做二分查找。
+  const positions = new Map<string, number[]>();
+  dest.forEach((turn, index) => {
+    const key = turnKey(turn);
+    const list = positions.get(key);
+    if (list) list.push(index);
+    else positions.set(key, [index]);
+  });
   let di = 0;
   const out: UnifiedTurn[] = [];
-  for (const t of source) {
-    const key = turnKey(t);
+  for (const turn of source) {
+    const list = positions.get(turnKey(turn));
     let found = -1;
-    for (let i = di; i < dest.length; i++) {
-      if (turnKey(dest[i]) === key) {
-        found = i;
-        break;
+    if (list) {
+      // 第一个 ≥ di 的位置，与旧实现从 di 往后扫到的第一个命中一致。
+      let lo = 0;
+      let hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid]! < di) lo = mid + 1;
+        else hi = mid;
       }
+      if (lo < list.length) found = list[lo]!;
     }
     if (found >= 0) di = found + 1;
-    else out.push(t);
+    else out.push(turn);
   }
   return out;
 }
