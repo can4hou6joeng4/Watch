@@ -349,7 +349,7 @@ export async function importTurnsToPi(
     let toolResultIndex = 0;
     for (const ev of turn.events ?? []) {
       if (ev.kind !== 'tool_result') continue;
-      const baseMs = Date.parse(ev.timestamp || turn.timestamp) || Date.now();
+      const baseMs = piTimestampMs(ev.timestamp || turn.timestamp);
       // 确保 tool_result message 时间严格晚于 assistant message，避免 Pi TUI 排序错乱
       const shifted = shiftedPiTimestamp(baseMs, 1000 + toolResultIndex * 100);
       toolResultIndex += 1;
@@ -358,7 +358,7 @@ export async function importTurnsToPi(
       ], ev);
     }
     if (hasToolEvents && bodyText.trim()) {
-      const finalTs = shiftedPiTimestamp(Date.parse(turn.timestamp) || Date.now(), 2000 + toolResultIndex * 100);
+      const finalTs = shiftedPiTimestamp(piTimestampMs(turn.timestamp), 2000 + toolResultIndex * 100);
       parentId = pushMessage(pieces, parentId, 'assistant', finalTs, [{ type: 'text', text: bodyText }], undefined, turn.usage);
     }
   }
@@ -399,6 +399,16 @@ function shiftedPiTimestamp(baseMs: number, offset: number): string {
   return isoFromEpochMs(shifted) || isoFromEpochMs(MAX_DATE_MS);
 }
 
+/**
+ * 解析来源时间戳的毫秒值。`Date.parse` 对 epoch 0（`1970-01-01T00:00:00.000Z`）返回 0，
+ * `|| Date.now()` 会把合法值当缺失，同一份来源每次转入得到不同时间；只有缺失或
+ * 无法解析（NaN）才退回当前时间。
+ */
+function piTimestampMs(ts: string | undefined): number {
+  const parsed = ts ? Date.parse(ts) : Number.NaN;
+  return Number.isNaN(parsed) ? Date.now() : parsed;
+}
+
 function pushMessage(
   out: string[],
   parentId: string | null,
@@ -410,7 +420,7 @@ function pushMessage(
 ): string {
   const id = nid();
   const ts = timestamp || new Date().toISOString();
-  const message: Record<string, unknown> = { role, content, timestamp: Date.parse(ts) || Date.now() };
+  const message: Record<string, unknown> = { role, content, timestamp: piTimestampMs(ts) };
   if (role === 'toolResult' && ev) {
     if (ev.callId) {
       message.toolCallId = ev.callId;
