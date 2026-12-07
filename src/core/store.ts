@@ -374,7 +374,13 @@ function looksLikeWatchStore(tables: readonly string[]): boolean {
  *   对方按版本号做的迁移就此错位——**不论对方的 user_version 是 0 还是更高**。
  * 两种以前都是 `已创建链: a` 静默成功。这里只读文件头与表名，不打开可写连接、不产生 -wal / -shm。
  */
-function assertUsableStoreFile(dbPath: string): void {
+/** 忙锁类错误：并发初始化时「读不出来」只是暂时，不是「不是 Watch 的库」 */
+function isBusyStoreError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked|\bbusy\b/i.test(message);
+}
+
+function assertUsableStoreFile(dbPath: string, opts?: { tolerateBusy?: boolean }): void {
   if (dbPath === ':memory:') return;
   const head = readSqliteFileHead(dbPath);
   // 没有库 / 目录 / 设备文件都交给 DatabaseSync，那里已有中文说明
@@ -391,6 +397,9 @@ function assertUsableStoreFile(dbPath: string): void {
 
   const probe = probeSqliteTables(dbPath);
   if ('error' in probe) {
+    // 并发初始化时另一个进程正持有写锁：这一档交给拿到写锁后的事务内重查，
+    // 预检不能把「暂时读不出来」讲成「无法确认是不是 Watch 的」。
+    if (opts?.tolerateBusy && isBusyStoreError(probe.error)) return;
     // 「读不出来」不等于「不是我们的库」：Watch 自己的库损坏时也会走到这里。
     // 以前统一断言成别人的库，首选建议「改用另一个 WATCH_DB」等于让用户丢掉全部链记录。
     throw Object.assign(
@@ -520,7 +529,7 @@ export class Store {
   }
 
   constructor(dbPath: string = defaultDbPath()) {
-    assertUsableStoreFile(dbPath);
+    assertUsableStoreFile(dbPath, { tolerateBusy: true });
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
@@ -528,10 +537,26 @@ export class Store {
     // busy_timeout 必须是第一条：另一进程正在重建 wal-index（只剩 -wal 没有 -shm）时，
     // journal_mode 会撞 SQLITE_BUSY_RECOVERY，没装 busy handler 就直接抛 database is locked
     this.db.exec('PRAGMA busy_timeout = 5000');
-    this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA synchronous = NORMAL');
     this.db.exec('PRAGMA foreign_keys = ON');
-    this.migrate();
+    // 初始化必须跨进程串行：归属检查、迁移与 user_version 步进放在同一个写事务里。
+    // 以前它们各自自动提交，两个进程同时打开一个全新库时，后到者会看到「user_version=0
+    // 但表已建了一半」的自家库并误判成别人的库，或在 ALTER TABLE 上撞 duplicate column。
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // 事务内重查：拿到写锁后另一个初始化进程不可能还在半路；崩溃残留仍会在这里被拒绝。
+      assertUsableStoreFile(dbPath);
+      this.migrate();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // 连接已坏时 ROLLBACK 也会抛；保留原始错误
+      }
+      throw error;
+    }
+    this.toWalMode();
     if (dbPath !== ':memory:') {
       for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
         try {
@@ -539,6 +564,25 @@ export class Store {
         } catch {
           // wal/shm 可能尚未生成
         }
+      }
+    }
+  }
+
+  /**
+   * 切 WAL。首次转换需要独占锁，另一个进程刚打开连接时可能短暂持有共享锁，
+   * 此时 SQLite 直接回 SQLITE_BUSY 而不走 busy handler（实测 `database is locked`）。
+   * 初始化事务已经串行化，这里只需短暂重试；已是 WAL 的库是 no-op。
+   */
+  private toWalMode(): void {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.db.exec('PRAGMA journal_mode = WAL');
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (attempt >= 20 || !/busy|locked/i.test(message)) throw error;
+        // 同步 API 里不能 await；Atomics.wait 是最直接的短暂退避
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
       }
     }
   }
@@ -1717,24 +1761,43 @@ export class Store {
   archiveChain(id: string): void {
     const chain = this.mustChain(id);
     if (chain.status === 'archived') return;
-    const active = this.db
-      .prepare("SELECT COUNT(*) AS n FROM chains WHERE cwd=? AND status='active'")
-      .get(chain.cwd) as { n: number };
-    if (active.n <= 1) {
-      // 只说「不能归档最后一条链」有两个问题：不回显是哪条，而且本目录已有归档链时这句是错的
-      // （`chain list` 里明明列着多条，用户会以为库坏了）。说清只统计活跃链，并给两条真实出路。
-      const archived = this.db
-        .prepare("SELECT COUNT(*) AS n FROM chains WHERE cwd=? AND status='archived'")
-        .get(chain.cwd) as { n: number };
-      const scope = archived.n
-        ? `本目录只统计活跃链（另有 ${archived.n} 条已归档的链，但归档不参与默认选择）`
-        : '本目录还没有别的链';
-      throw new Error(
-        `不能归档「${escapeControlChars(chain.name)}」：它是本目录唯一的活跃链，归档后 status / switch 就没有默认可用的链了；` +
-          `${scope}。可先 watch chain new <新名字> 建一条，或 watch chain use ${escapeControlChars(chain.name)} 确认它在用`,
-      );
+    // 计数与归档必须在同一个写事务里：两条独立语句之间另一个进程也能归档，
+    // 两个进程各基于「还有 2 条」的判断归档不同链，会把本目录活跃链清到 0 条。
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // 事务内重读：等待写锁期间别人可能已经归档了这条
+      const current = this.mustChain(id);
+      if (current.status === 'archived') {
+        this.db.exec('COMMIT');
+        return;
+      }
+      const active = this.db
+        .prepare("SELECT COUNT(*) AS n FROM chains WHERE cwd=? AND status='active'")
+        .get(current.cwd) as { n: number };
+      if (active.n <= 1) {
+        // 只说「不能归档最后一条链」有两个问题：不回显是哪条，而且本目录已有归档链时这句是错的
+        // （`chain list` 里明明列着多条，用户会以为库坏了）。说清只统计活跃链，并给两条真实出路。
+        const archived = this.db
+          .prepare("SELECT COUNT(*) AS n FROM chains WHERE cwd=? AND status='archived'")
+          .get(current.cwd) as { n: number };
+        const scope = archived.n
+          ? `本目录只统计活跃链（另有 ${archived.n} 条已归档的链，但归档不参与默认选择）`
+          : '本目录还没有别的链';
+        throw new Error(
+          `不能归档「${escapeControlChars(current.name)}」：它是本目录唯一的活跃链，归档后 status / switch 就没有默认可用的链了；` +
+            `${scope}。可先 watch chain new <新名字> 建一条，或 watch chain use ${escapeControlChars(current.name)} 确认它在用`,
+        );
+      }
+      this.db.prepare("UPDATE chains SET status='archived' WHERE id=? AND status='active'").run(id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // 连接已坏时 ROLLBACK 也会抛；保留原始错误
+      }
+      throw error;
     }
-    this.db.prepare("UPDATE chains SET status='archived' WHERE id=?").run(id);
   }
 
   /**

@@ -2746,7 +2746,7 @@ export async function handoff(
 
   if (!sourceTip) {
     if (!chainBoundToTarget) {
-      const other = tips.find((t) => t.provider !== targetId);
+      const other = pickLatestTip(tips.filter((t) => t.provider !== targetId));
       sourceTip = mtimeTip.provider === targetId ? (other ?? null) : mtimeTip;
     }
     // 自动挑来源时同样只能说「在能读出的那些里最新」：这一档的文件不属于任何目录，
