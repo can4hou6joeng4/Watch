@@ -867,10 +867,10 @@ export class Store {
    */
   findSessionIdsByPrefix(prefix: string, limit = 3): { provider: string; sessionId: string; cwd: string }[] {
     const p = prefix.trim();
-    if (p.length < 4 || !/^[0-9A-Za-z_][0-9A-Za-z_-]*$/.test(p)) return [];
+    if (!isSessionIdPrefixShape(p)) return [];
     // `_` 是 LIKE 的单字符通配符，而 OpenCode 的 id 正以 `ses_` 开头：不转义就会把
     // `ses_abc` 匹配成 `ses1abc…` 这类无关 id，给出错误的「完整 id」
-    const like = `${p.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const like = escapedLikePrefix(p);
     type Row = { provider: string; session_id: string; cwd: string };
     const mappingRows = this.db
       .prepare(
@@ -1264,11 +1264,11 @@ export class Store {
     };
     // 与 searchMessagesWithMeta 同一套判定：id 前缀 + 正文（短词退 LIKE），否则「本目录能搜到、
     // 别处搜不到」会变成假结论
-    if (/^[0-9a-f][0-9a-f-]{3,63}$/i.test(q)) {
+    if (isSessionIdPrefixShape(q)) {
       bump(
         this.db
-          .prepare('SELECT cwd FROM search_index WHERE cwd<>? AND session_id LIKE ? LIMIT 50')
-          .all(normalized, `${q.toLowerCase()}%`) as { cwd: string }[],
+          .prepare("SELECT cwd FROM search_index WHERE cwd<>? AND session_id LIKE ? ESCAPE '\\' LIMIT 50")
+          .all(normalized, escapedLikePrefix(q)) as { cwd: string }[],
       );
     }
     // 短语与主查询同一套构造（引号替换后再折叠空白），否则「本目录 0 条、别处有」的
@@ -1295,13 +1295,18 @@ export class Store {
       .sort((a, b) => b.hits - a.hits);
   }
 
-  /** 查询形如 session id 时，按 `search_index` 里的 id 前缀命中（uuid 片段即可；`reindexCwd` 总会写游标） */
+  /**
+   * 查询形如 session id 时，按 `search_index` 里的 id 前缀命中（id 片段即可；`reindexCwd` 总会写游标）。
+   *
+   * 形状判定与 `findSessionIdsByPrefix()` 共用：只认十六进制曾把 OpenCode 的 `ses_` id
+   * （以及 1.x 的 base62 id）整类排除在 id 命中之外，而且没有任何提示。
+   */
   private searchSessionIdPrefix(q: string, cwd?: string): { hits: SearchHit[]; capped: boolean } {
-    if (!/^[0-9a-f][0-9a-f-]{3,63}$/i.test(q)) return { hits: [], capped: false };
-    const like = `${q.toLowerCase()}%`;
+    if (!isSessionIdPrefixShape(q)) return { hits: [], capped: false };
+    const like = escapedLikePrefix(q);
     const sql = cwd
-      ? `SELECT session_id, provider, cwd, file_path FROM search_index WHERE cwd=? AND session_id LIKE ? LIMIT 10`
-      : `SELECT session_id, provider, cwd, file_path FROM search_index WHERE session_id LIKE ? LIMIT 10`;
+      ? `SELECT session_id, provider, cwd, file_path FROM search_index WHERE cwd=? AND session_id LIKE ? ESCAPE '\\' LIMIT 10`
+      : `SELECT session_id, provider, cwd, file_path FROM search_index WHERE session_id LIKE ? ESCAPE '\\' LIMIT 10`;
     const rows = (
       cwd ? this.db.prepare(sql).all(cwd, like) : this.db.prepare(sql).all(like)
     ) as { session_id: string; provider: string; cwd: string; file_path: string }[];
@@ -2056,6 +2061,28 @@ function snapEndBoundary(text: string, index: number): number {
  */
 function normalizeQueryWhitespace(query: string): string {
   return query.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 「像 session id 前缀」的唯一判定，`open` 未命中时的前缀提示与 `search` 的 id 命中共用。
+ *
+ * 曾经只认十六进制 + 连字符，而 OpenCode 的 id 是 `ses_…`（2.x）或 14 位 base62（1.x）：
+ * 这类 id 在 `watch search` 里永远进不了 id 命中分支，也没有任何提示；同一个库的
+ * `findSessionIdsByPrefix()` 却能认出来。长度下限 4、拒绝路径分隔符（那不是前缀，是写错）。
+ */
+function isSessionIdPrefixShape(value: string): boolean {
+  return value.length >= 4 && /^[0-9A-Za-z_][0-9A-Za-z_-]*$/.test(value);
+}
+
+/**
+ * LIKE 前缀参数：`_` / `%` / `\` 必须转义，调用方的 SQL 要配 `ESCAPE '\'`。
+ *
+ * 不转义时 `ses_abc` 会把 `_` 当单字符通配符，匹配到 `ses1abc…` 这类无关 id。
+ * 大小写交给 SQLite LIKE 的默认 ASCII 不敏感语义，不要先 `toLowerCase()`：
+ * OpenCode 1.x 的 base62 id 含大写字母，提前小写会让它们永远匹配不上。
+ */
+function escapedLikePrefix(value: string): string {
+  return `${value.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
 /**

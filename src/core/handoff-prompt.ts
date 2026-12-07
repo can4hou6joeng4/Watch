@@ -527,15 +527,25 @@ function keepCompactAnchor(
  * （列表项里的围栏在 0 列闭合会先结束列表项，再开启一个文档级围栏）；反引号围栏的 info
  * string 含反引号时按 CommonMark 不是围栏；行内代码跨度优先于内联 HTML，`` `<!--` `` /
  * `` `</details>` `` 只是代码内容。闭合顺序先内后外：注释与围栏里的一切都是惰性文本。
+ *
+ * 第 698 轮：容器结束（引用深度变小 / 缩进不够）时围栏也已经结束，不能再补闭合；仍然打开
+ * 时闭合行必须沿用容器前缀。`<details>` 逐标签结算、不把无主闭合压成负数；注释在同一行
+ * 闭合后重开时继续跟踪。
  */
 function closeOpenBlocks(body: string[]): string[] {
   const out = [...body];
-  let fence: { char: string; len: number; indent: string } | null = null;
+  // quoteDepth / indent 记下开围栏时的容器：容器结束（不再有 `>` / 缩进不够）时围栏也随之
+  // 结束（CommonMark 先处理容器块）。否则补出的闭合行会在顶层另开一个围栏，把固定小节吞掉。
+  let fence: { char: string; len: number; indent: string; quoteDepth: number } | null = null;
   let details = 0;
   let commentOpen = false;
+  // 逐标签按出现顺序结算，`</details>` 不能把计数压成负数：无主的闭合标签会被 HTML
+  // 忽略，而净计数会让它抵消之后真正打开的折叠区，末尾就不补闭合了。
   const countTags = (visible: string): void => {
-    details += (visible.match(/<details\b/gi) ?? []).length;
-    details -= (visible.match(/<\/details\s*>/gi) ?? []).length;
+    for (const tag of visible.matchAll(/<\/details\s*>|<details\b/gi)) {
+      if (tag[0].startsWith('</')) details = Math.max(0, details - 1);
+      else details += 1;
+    }
   };
   // 行内代码跨度：同一行里一个反引号串后面有等长的串才算代码（CommonMark 的跨度可以跨行，
   // 这里不追，配不上的裸反引号按普通文本处理，保持保守）。只影响注释与标签的识别。
@@ -574,51 +584,11 @@ function closeOpenBlocks(body: string[]): string[] {
   let paragraph = false;
   const startsBlock = (s: string): boolean =>
     /^\s*(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|<(?:!--|\/?[a-zA-Z])|`{3,}|~{3,})/.test(s);
-  // body 的数组元素可以自带换行（一轮正文就是一个元素）：逐个按行扫描，否则围栏永远看不见
-  for (const rawLine of body.flatMap((item) => item.split('\n'))) {
-    // 剥掉 blockquote 前缀（可嵌套）：引用里的围栏 / 代码块 / 注释按同一套规则识别。
-    // 懒延续行不带 `>`，留在引用外处理，最坏只是保守地多补一个闭合。
-    let line = rawLine;
-    for (;;) {
-      const quote = /^ {0,3}> ?/.exec(line);
-      if (!quote) break;
-      line = line.slice(quote[0].length);
-    }
-    if (indentedCode) {
-      if (line.trim() === '' || /^(?: {4}|\t)/.test(line)) continue;
-      indentedCode = false;
-    }
-    if (commentOpen) {
-      // 注释里的一切都是惰性文本：围栏不会在这里开启，标签也不生效
-      const close = line.indexOf('-->');
-      if (close < 0) continue;
-      commentOpen = false;
-      countTags(stripCodeSpans(line.slice(close + 3)));
-      paragraph = line.trim() !== '' && !startsBlock(line);
-      continue;
-    }
-    const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      // 关闭围栏：同字符、长度不短于开启、其后只有空白
-      if (marker && marker[2]![0] === fence.char && marker[2]!.length >= fence.len && marker[3]!.trim() === '') {
-        fence = null;
-      }
-      continue;
-    }
-    // CommonMark：反引号围栏的 info string 不得含反引号，否则这一行只是段落
-    if (marker && !(marker[2]![0] === '`' && marker[3]!.includes('`'))) {
-      fence = { char: marker[2]![0]!, len: marker[2]!.length, indent: marker[1]! };
-      paragraph = false;
-      continue;
-    }
-    if (!paragraph && /^(?: {4}|\t)/.test(line)) {
-      indentedCode = true;
-      continue;
-    }
-    // 行内的 HTML 注释段先剥离，剩下的可见文本才参与标签计数
+  // 行内注释扫描：跨行状态记在 commentOpen；同一行「闭合后又重开」也由它继续跟踪，
+  // 不能闭合一次就停止扫描（第 698 轮：重开的注释里的 `</details>` 曾被当成真闭合）。
+  const scanComments = (text: string): string => {
     let visible = '';
     let i = 0;
-    const text = stripCodeSpans(line);
     while (i < text.length) {
       const open = text.indexOf('<!--', i);
       if (open < 0) {
@@ -632,12 +602,69 @@ function closeOpenBlocks(body: string[]): string[] {
       commentOpen = false;
       i = close + 3;
     }
-    countTags(visible);
+    return visible;
+  };
+  // body 的数组元素可以自带换行（一轮正文就是一个元素）：逐个按行扫描，否则围栏永远看不见
+  for (const rawLine of body.flatMap((item) => item.split('\n'))) {
+    // 剥掉 blockquote 前缀（可嵌套）：引用里的围栏 / 代码块 / 注释按同一套规则识别。
+    // 懒延续行不带 `>`，留在引用外处理，最坏只是保守地多补一个闭合。
+    let line = rawLine;
+    let quoteDepth = 0;
+    for (;;) {
+      const quote = /^ {0,3}> ?/.exec(line);
+      if (!quote) break;
+      line = line.slice(quote[0].length);
+      quoteDepth += 1;
+    }
+    if (indentedCode) {
+      if (line.trim() === '' || /^(?: {4}|\t)/.test(line)) continue;
+      indentedCode = false;
+    }
+    if (commentOpen) {
+      // 注释里的一切都是惰性文本：围栏不会在这里开启，标签也不生效
+      const close = line.indexOf('-->');
+      if (close < 0) continue;
+      commentOpen = false;
+      countTags(scanComments(stripCodeSpans(line.slice(close + 3))));
+      paragraph = line.trim() !== '' && !startsBlock(line);
+      continue;
+    }
+    const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      // 容器结束（引用深度变小 / 缩进不够）时围栏也随之结束：这一行按普通行重新处理，
+      // 不能等到末尾再补闭合（补出的行会在顶层另开围栏，把固定小节吞掉）。
+      const blank = line.trim() === '';
+      const indentWidth = /^[ \t]*/.exec(line)![0].replace(/\t/g, '    ').length;
+      if (!blank && (quoteDepth < fence.quoteDepth || indentWidth < fence.indent.length)) {
+        fence = null;
+      } else {
+        // 关闭围栏：同字符、长度不短于开启、其后只有空白
+        if (marker && marker[2]![0] === fence.char && marker[2]!.length >= fence.len && marker[3]!.trim() === '') {
+          fence = null;
+        }
+        continue;
+      }
+    }
+    // CommonMark：反引号围栏的 info string 不得含反引号，否则这一行只是段落
+    if (marker && !(marker[2]![0] === '`' && marker[3]!.includes('`'))) {
+      fence = { char: marker[2]![0]!, len: marker[2]!.length, indent: marker[1]!, quoteDepth };
+      paragraph = false;
+      continue;
+    }
+    if (!paragraph && /^(?: {4}|\t)/.test(line)) {
+      indentedCode = true;
+      continue;
+    }
+    // 行内的 HTML 注释段先剥离，剩下的可见文本才参与标签计数
+    countTags(scanComments(stripCodeSpans(line)));
     paragraph = line.trim() !== '' && !startsBlock(line);
   }
   // 顺序先内后外：`<!--` 到 `-->` 之间的一切（包括 `</details>`）都会被当成注释文本，
   // 围栏里的行同理。开围栏时 details 只会是围栏外层打开的，所以先关围栏。
-  if (fence) out.push(`${fence.indent}${fence.char.repeat(fence.len)}`, '');
+  // 闭合行沿用开围栏时的容器前缀（引用标记 + 缩进），否则它自己就是一个新的开启。
+  if (fence) {
+    out.push(`${'> '.repeat(fence.quoteDepth)}${fence.indent}${fence.char.repeat(fence.len)}`, '');
+  }
   if (commentOpen) out.push('-->', '');
   if (details > 0) {
     for (let i = 0; i < details; i++) out.push('</details>');

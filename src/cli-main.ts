@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs';
+import { existsSync, writeSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { chainsElsewhereHint, chainsSameDirectoryHint, isStoreError, peekIndexedSessionRecords, SEARCH_MAX_HITS, SEARCH_SCAN_LIMIT, searchElsewhereHint, searchSameDirectoryHint, Store, describeStoreErrorReason, describeStoreOpenFailure, watchDbPath } from './core/store.js';
@@ -103,8 +103,8 @@ function usageText(): string {
 function usage(reason?: string): never {
   // 带着 reason 进来的一定是用法错误（即使命令行里另有 `--help`）：先报错，不当成「要用法」
   if (helpRequested && !reason) {
-    if (JSON_REQUESTED) console.log(JSON.stringify({ ok: true, help: usageText() }));
-    else console.log(usageText());
+    if (JSON_REQUESTED) writeStdoutSync(JSON.stringify({ ok: true, help: usageText() }));
+    else writeStdoutSync(usageText());
     process.exit(0);
   }
   // 用法错误里插值的是命令行原文（拼错的 flag、多给的位置参数、给了两次的取值）：与路径、链名
@@ -112,7 +112,7 @@ function usage(reason?: string): never {
   if (reason) console.error(`[watch] ${escapeControlChars(reason)}`);
   console.error(usageText());
   if (JSON_REQUESTED) {
-    console.log(
+    writeStdoutSync(
       JSON.stringify({
         ok: false,
         error: reason
@@ -125,20 +125,45 @@ function usage(reason?: string): never {
 }
 
 /**
+ * 在 `process.exit()` 之前写 stdout 必须同步：管道 / 重定向下 stdout 是异步的，
+ * `console.log` 之后立刻 exit 会截断尚未刷出的缓冲（实测 100 KB 的链名只剩 65528 字节，
+ * 消费方拿到的是未闭合的 JSON）。
+ *
+ * 管道上 `writeSync` 可能只写进一部分（管道容量 64 KB 左右）而不报错，也可能在缓冲满时
+ * 抛 EAGAIN：必须按返回值续写、缓冲满时等读端消费。下游提前关闭（`… | head`）抛 EPIPE：
+ * 由 broken-pipe 统一安静退出，这里不改变结论。文本模式的错误仍走 stderr（POSIX 上
+ * 无缓冲），只有 JSON 结果行需要这一步。
+ */
+function writeStdoutSync(text: string): void {
+  const data = Buffer.from(`${text}\n`);
+  let offset = 0;
+  while (offset < data.length) {
+    try {
+      offset += writeSync(1, data, offset);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EAGAIN') return; // EPIPE 等：管道已关闭，不把下游退出变成命令失败
+      // 管道缓冲已满：主线程上唯一可用的同步睡眠是 Atomics.wait（1 ms 后重试）
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+    }
+  }
+}
+
+/**
  * 「参数层就能判定的错误」的统一出口：`--json` 只回一行 `{ ok:false, error }`（保留原值），
  * 文本模式先说原因再打印整页用法。以前这段在三处各写一遍，三处都把命令行原文直接拼进 stderr——
  * `watch status $'--ch\x1b[31main'` 会把 ESC 原样送进终端。
  */
 function rejectArguments(json: boolean, message: string): never {
   if (json) {
-    console.log(JSON.stringify({ ok: false, error: message }));
+    writeStdoutSync(JSON.stringify({ ok: false, error: message }));
     process.exit(1);
   }
   usage(message);
 }
 
 function fail(json: boolean, message: string, extra?: Record<string, unknown>): never {
-  if (json) console.log(JSON.stringify({ ok: false, error: message, ...extra }));
+  if (json) writeStdoutSync(JSON.stringify({ ok: false, error: message, ...extra }));
   else console.error(escapeControlChars(message));
   process.exit(1);
 }
@@ -206,7 +231,7 @@ function failBlocked(error: HandoffBlockedError | PreflightBlockedError, json: b
     holders: block?.holders,
     hint,
   };
-  if (json) console.log(JSON.stringify(payload));
+  if (json) writeStdoutSync(JSON.stringify(payload));
   else console.error(`[blocked:${code}] ${escapeControlChars(error.message)}\n${escapeControlChars(payload.hint)}`);
   process.exit(1);
 }
@@ -1563,7 +1588,7 @@ async function cmdOpen(
       const checked = await checkOpenInProvider(targetId, toId);
       if (cwdIgnored) checked.warnings = [...(checked.warnings ?? []), cwdIgnored];
       if (json) {
-        console.log(JSON.stringify(checked));
+        writeStdoutSync(JSON.stringify(checked));
         // `checked.ok` 只表示「预检这个动作跑通了」，不是「目标可写」——不可写体现在 `writable`
         // 与 `blocked` 上（桌面端也按这两个字段区分 error / blocked）。以前这里只看 `ok`，
         // 于是同一份预检结论在文本模式 exit 1、`--json` 却 exit 0，脚本靠退出码判断就会被骗过。
