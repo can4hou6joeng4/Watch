@@ -90,15 +90,19 @@ export async function digestFile(filePath: string): Promise<FileDigest | null> {
   return { sha256: createHash('sha256').update(raw).digest('hex'), sizeBytes: info.size };
 }
 
-/** 独占创建备份副本并同步后替换目录项，不沿已有 .bak 链接覆盖其它文件。 */
-async function backupFileAtomic(filePath: string): Promise<void> {
+/**
+ * 独占创建备份副本并同步后替换目录项，不沿已有 .bak 链接覆盖其它文件。
+ * 返回是否真的发布了新备份：源文件在调用前消失时返回 false（新文件没有旧内容可备份），
+ * 调用方据此决定是丢弃还是放回暂存的旧 .bak。
+ */
+async function backupFileAtomic(filePath: string): Promise<boolean> {
   const backupPath = `${filePath}.bak`;
   const tmpPath = path.join(path.dirname(filePath), `.watch-tmp-${randomUUID()}`);
   // EXCL 防止临时名冲突时覆盖既有文件；复制失败后的清理由 copyFile 尝试完成。
   try {
     await copyFile(filePath, tmpPath, constants.COPYFILE_EXCL);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; // 新文件没有旧内容可备份
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; // 新文件没有旧内容可备份
     throw error;
   }
   // 复制完成后的任何失败都必须抛出，不能把临时副本消失误当成新文件。
@@ -117,6 +121,7 @@ async function backupFileAtomic(filePath: string): Promise<void> {
   } finally {
     await rm(tmpPath, { force: true });
   }
+  return true;
 }
 
 type BackupRollback = {
@@ -205,10 +210,11 @@ export async function writeFileAtomic(
     }
     if (opts?.verify) await opts.verify(tmpPath);
     let rollback: BackupRollback | null = null;
+    let backupPublished = false;
     if (opts?.backup) {
       rollback = await stageBackupRollback(filePath);
       try {
-        await backupFileAtomic(filePath);
+        backupPublished = await backupFileAtomic(filePath);
       } catch (error) {
         if (rollback) {
           try {
@@ -234,7 +240,12 @@ export async function writeFileAtomic(
       throw error;
     }
     // 主文件已发布，回滚副本只是暂名，清理失败不改变会话内容；不能把成功报成失败。
-    if (rollback) await rollback.discard().catch(() => {});
+    // 只有新备份真的发布时才丢弃旧备份：目标在快照之后被并发删除时 backupFileAtomic
+    // 没有发布新备份，暂存的旧 .bak 是上一代内容唯一的恢复点，必须放回原位。
+    if (rollback) {
+      if (backupPublished) await rollback.discard().catch(() => {});
+      else await rollback.restore().catch(() => {});
+    }
   } catch (error) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;
@@ -317,10 +328,11 @@ export async function appendFileAtomic(
 
     if (opts?.verify) await opts.verify(tmpPath);
     let rollback: BackupRollback | null = null;
+    let backupPublished = false;
     if (opts?.backup && originalExists) {
       rollback = await stageBackupRollback(filePath);
       try {
-        await backupFileAtomic(filePath);
+        backupPublished = await backupFileAtomic(filePath);
       } catch (error) {
         if (rollback) {
           try {
@@ -346,7 +358,12 @@ export async function appendFileAtomic(
       throw error;
     }
     // 同上：发布成功后清理暂名失败不改写会话内容，不回滚已完成的写入。
-    if (rollback) await rollback.discard().catch(() => {});
+    // 目标在 stat 之后被并发删除时 backupFileAtomic 不发布新备份，暂存的旧 .bak
+    // 必须放回原位而不是丢弃（与 writeFileAtomic 同一判定）。
+    if (rollback) {
+      if (backupPublished) await rollback.discard().catch(() => {});
+      else await rollback.restore().catch(() => {});
+    }
   } catch (error) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw error;

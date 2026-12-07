@@ -34,12 +34,18 @@ export function sameToolInput(a: unknown, b: unknown): boolean {
  * - callId：输入侧已定义的必须出现在解析结果中（builder 生成的 id 不要求反向存在）
  * - `expectToolCall`（可选）：逐值比较工具名与入参。以前同一 callId 下换掉 `Read` 的文件路径
  *   也照样通过；目标侧有受控变换时由适配器给出期望，未提供时保持旧口径（不比入参）。
+ * - `mergedLeadingAssistant`（可选，追加写路径用）：目标 parser 会把相邻助手记录并进上一轮
+ *   （`ensureAssistant`），追加的助手轮因此与目标末轮合为一体。只对首轮放宽为「解析结果是
+ *   期望的超集」：非空文本仍须逐字一致（parser 用最新一条覆盖正文），事件计数只能多不能少，
+ *   callId 仍须齐全，工具入参对合并轮末尾的新调用逐值比较。目标末轮不是助手轮时不会发生
+ *   合并，同一套判定自然退化为严格比较。
  */
 export function assertRoundTrip(
   input: UnifiedTurn[],
   parsed: UnifiedTurn[],
   provider: string,
   expectToolCall?: ToolCallExpectation,
+  opts?: { mergedLeadingAssistant?: boolean },
 ): void {
   const fail = (reason: string): never => {
     throw new Error(`[${provider}] round-trip 校验失败: ${reason}`);
@@ -53,11 +59,19 @@ export function assertRoundTrip(
     const w = wanted[i]!;
     const p = parsed[i]!;
     if (w.role !== p.role) fail(`#${i} role 不一致，期望 ${w.role} 实得 ${p.role}`);
-    if (w.text.trim() !== p.text.trim()) fail(`#${i} (${w.role}) 文本不一致`);
+    const merged = opts?.mergedLeadingAssistant === true && i === 0 && w.role === 'assistant';
+    if (merged) {
+      // 合并轮的正文是最新一条非空文本：期望为空时解析结果可能仍是旧轮正文，无从核对。
+      if (w.text.trim() !== '' && w.text.trim() !== p.text.trim()) fail(`#${i} (${w.role}) 文本不一致`);
+    } else if (w.text.trim() !== p.text.trim()) {
+      fail(`#${i} (${w.role}) 文本不一致`);
+    }
     for (const kind of ['thinking', 'tool_call', 'tool_result'] as const) {
       const wc = (w.events ?? []).filter((e) => e.kind === kind).length;
       const pc = (p.events ?? []).filter((e) => e.kind === kind).length;
-      if (wc !== pc) fail(`#${i} (${w.role}) ${kind} 计数不一致，期望 ${wc} 实得 ${pc}`);
+      if (merged ? pc < wc : wc !== pc) {
+        fail(`#${i} (${w.role}) ${kind} 计数不一致，期望 ${wc} 实得 ${pc}`);
+      }
     }
     const wantIds = (w.events ?? []).map((e) => e.callId).filter((id): id is string => Boolean(id));
     const gotIds = new Set((p.events ?? []).map((e) => e.callId).filter((id): id is string => Boolean(id)));
@@ -66,10 +80,11 @@ export function assertRoundTrip(
     if (expectToolCall) {
       const wantCalls = (w.events ?? []).filter((e) => e.kind === 'tool_call');
       const gotCalls = (p.events ?? []).filter((e) => e.kind === 'tool_call');
-      // 工具调用计数已在上面对齐，这里按写出顺序成对比较。
+      // 工具调用计数已在上面对齐，这里按写出顺序成对比较；合并轮的新调用在解析结果末尾。
+      const paired = merged ? gotCalls.slice(gotCalls.length - wantCalls.length) : gotCalls;
       for (let j = 0; j < wantCalls.length; j++) {
         const wantEvent = wantCalls[j]!;
-        const got = gotCalls[j]!;
+        const got = paired[j]!;
         const want = expectToolCall(wantEvent);
         const label = wantEvent.callId ? `callId: ${wantEvent.callId}` : `第 ${j + 1} 个调用`;
         if (got.name !== want.name) {
@@ -145,11 +160,14 @@ export async function verifyWrittenTurns(opts: {
   expect?: (turns: UnifiedTurn[]) => UnifiedTurn[];
   /** 逐值比较工具名与入参；目标侧有受控变换时由适配器提供（缺省保持旧口径） */
   expectToolCall?: ToolCallExpectation;
+  /** 追加写：首轮助手轮可能与目标末轮合并，按超集判定（见 `assertRoundTrip`） */
+  mergedLeadingAssistant?: boolean;
 }): Promise<void> {
   const expected = opts.expect ? opts.expect(opts.turns) : opts.turns;
+  const roundTripOpts = { mergedLeadingAssistant: opts.mergedLeadingAssistant };
   const parsed = await opts.parse(opts.filePath);
   try {
-    assertRoundTrip(expected, parsed, opts.provider, opts.expectToolCall);
+    assertRoundTrip(expected, parsed, opts.provider, opts.expectToolCall, roundTripOpts);
     return;
   } catch {
     // 退化为后缀比对
@@ -158,13 +176,13 @@ export async function verifyWrittenTurns(opts: {
   if (firstUser < 0) {
     if (parsed.length >= expected.length) {
       try {
-        assertRoundTrip(expected, parsed.slice(parsed.length - expected.length), opts.provider, opts.expectToolCall);
+        assertRoundTrip(expected, parsed.slice(parsed.length - expected.length), opts.provider, opts.expectToolCall, roundTripOpts);
         return;
       } catch {
         // 比对末尾失败，继续抛出全量差异
       }
     }
-    assertRoundTrip(expected, parsed, opts.provider, opts.expectToolCall); // 无 user turn：重抛全量差异
+    assertRoundTrip(expected, parsed, opts.provider, opts.expectToolCall, roundTripOpts); // 无 user turn：重抛全量差异
   }
   // 遍历全部同名 user 候选起点逐一尝试对齐：grok 等会话含历史重放副本时，
   // 固定取「最后一个匹配」会切出残段误报（append 的旧段里也有同名 user）
@@ -174,7 +192,7 @@ export async function verifyWrittenTurns(opts: {
     const t = parsed[i]!;
     if (t.role !== 'user' || t.text.trim() !== needle) continue;
     try {
-      assertRoundTrip(expected.slice(firstUser), parsed.slice(i), opts.provider, opts.expectToolCall);
+      assertRoundTrip(expected.slice(firstUser), parsed.slice(i), opts.provider, opts.expectToolCall, roundTripOpts);
       return;
     } catch (error) {
       lastError = error as Error;
