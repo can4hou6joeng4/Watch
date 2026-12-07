@@ -921,7 +921,10 @@ export function renderWorkManifest(
       lines.push('> 本次没有核对这些文件现在是否还在磁盘上（会话记录的工作目录不可用或没有记录）。');
     } else if (disk.checked === 0 && disk.outside > 0) {
       // 一条都没核对成：说「核对了 0 个」会被读成「都在」，这里要把原因写出来。
-      lines.push(`> 磁盘对照：清单里的文件都在会话目录之外（${disk.outside} 个），本次没有核对。`);
+      // 不能断言「清单里的文件都在会话目录之外」：removed 既不进 checked 也不进 outside，
+      // 同一份文档下面还会列出被补丁删除的目录内文件（第 697 轮）。
+      const removed = disk.removed > 0 ? `；另有 ${disk.removed} 个已被本次会话的补丁删除或移走` : '';
+      lines.push(`> 磁盘对照：清单里 ${disk.outside} 个文件在会话目录之外，本次没有核对它们${removed}。`);
     } else {
       const outside = disk.outside > 0 ? `；另有 ${disk.outside} 个在会话目录之外，没有核对` : '';
       // 「核对了 N 个路径」容易被读成「内容也对得上」：这里只 stat 过路径，文件之后被改过、

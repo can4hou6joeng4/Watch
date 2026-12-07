@@ -568,14 +568,33 @@ function closeOpenBlocks(body: string[]): string[] {
     }
     return visible + line.slice(from);
   };
+  // 缩进代码块（4 空格 / tab）与 blockquote 容器里的字面标签同样不算结构（第 697 轮）。
+  // 缩进代码只在空行或块级结构之后开始：普通段落的续行即使缩进 4 格仍是段落（CommonMark）。
+  let indentedCode = false;
+  let paragraph = false;
+  const startsBlock = (s: string): boolean =>
+    /^\s*(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|<(?:!--|\/?[a-zA-Z])|`{3,}|~{3,})/.test(s);
   // body 的数组元素可以自带换行（一轮正文就是一个元素）：逐个按行扫描，否则围栏永远看不见
-  for (const line of body.flatMap((item) => item.split('\n'))) {
+  for (const rawLine of body.flatMap((item) => item.split('\n'))) {
+    // 剥掉 blockquote 前缀（可嵌套）：引用里的围栏 / 代码块 / 注释按同一套规则识别。
+    // 懒延续行不带 `>`，留在引用外处理，最坏只是保守地多补一个闭合。
+    let line = rawLine;
+    for (;;) {
+      const quote = /^ {0,3}> ?/.exec(line);
+      if (!quote) break;
+      line = line.slice(quote[0].length);
+    }
+    if (indentedCode) {
+      if (line.trim() === '' || /^(?: {4}|\t)/.test(line)) continue;
+      indentedCode = false;
+    }
     if (commentOpen) {
       // 注释里的一切都是惰性文本：围栏不会在这里开启，标签也不生效
       const close = line.indexOf('-->');
       if (close < 0) continue;
       commentOpen = false;
       countTags(stripCodeSpans(line.slice(close + 3)));
+      paragraph = line.trim() !== '' && !startsBlock(line);
       continue;
     }
     const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
@@ -589,6 +608,11 @@ function closeOpenBlocks(body: string[]): string[] {
     // CommonMark：反引号围栏的 info string 不得含反引号，否则这一行只是段落
     if (marker && !(marker[2]![0] === '`' && marker[3]!.includes('`'))) {
       fence = { char: marker[2]![0]!, len: marker[2]!.length, indent: marker[1]! };
+      paragraph = false;
+      continue;
+    }
+    if (!paragraph && /^(?: {4}|\t)/.test(line)) {
+      indentedCode = true;
       continue;
     }
     // 行内的 HTML 注释段先剥离，剩下的可见文本才参与标签计数
@@ -609,6 +633,7 @@ function closeOpenBlocks(body: string[]): string[] {
       i = close + 3;
     }
     countTags(visible);
+    paragraph = line.trim() !== '' && !startsBlock(line);
   }
   // 顺序先内后外：`<!--` 到 `-->` 之间的一切（包括 `</details>`）都会被当成注释文本，
   // 围栏里的行同理。开围栏时 details 只会是围栏外层打开的，所以先关围栏。
