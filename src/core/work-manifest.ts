@@ -320,12 +320,14 @@ export function extractPatchPaths(command: string): string[] {
  * （2026-12-07 审计）。分隔符允许 `-` / `.` 等字符（如 `EOF-1`、`PATCH.1`），
  * 否则捕获到的短 tag 永远等不到结束行（第 571 轮二次复核）。
  */
-function heredocTags(line: string): string[] {
+function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arithmetic: number } {
   const tags: string[] = [];
   let quote: '"' | "'" | null = null;
   // 算术上下文深度（`$(( … ))` / `(( … ))`）：里面的 `<<` 是移位，不是重定向。
   // 不区分的话 `n=$((1 << 4))` 会把 `4))` 当 heredoc tag，后面的真实补丁被整段吞掉。
-  let arithmetic = 0;
+  // 深度由调用方跨行携带：`for ((i=0;` / `i << 2 < 100;` / `i++)); do` 是多行算术，
+  // 每行从 0 重新数会把第二行的 `<<` 当 heredoc，把后面的真实补丁整段剥掉。
+  let arithmetic = arithmeticStart;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (quote) {
@@ -380,17 +382,20 @@ function heredocTags(line: string): string[] {
     tags.push(match[0]);
     i = j + match[0].length - 1;
   }
-  return tags;
+  return { tags, arithmetic };
 }
 
 function stripHeredocBodies(command: string): string {
   const lines = command.split('\n');
   const out: string[] = [];
   let pending: string[] = [];
+  let arithmetic = 0;
   for (const line of lines) {
     if (pending.length === 0) {
       out.push(line);
-      pending = heredocTags(line);
+      const scanned = heredocTags(line, arithmetic);
+      pending = scanned.tags;
+      arithmetic = scanned.arithmetic;
       continue;
     }
     if (line.trim() === pending[0]) pending.shift();
