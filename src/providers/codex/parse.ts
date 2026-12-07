@@ -350,7 +350,7 @@ async function parseCodexLines(
         const text = p.message;
         // 旧版事件可能只带媒体字段、message 为空；有附件内容时不能整条丢掉
         const legacy = legacyUserMedia(p, timestamp);
-        if ((text.trim() === '' && legacy.placeholders.length === 0) || isInternalCodexContext(text)) continue;
+        if ((text.trim() === '' && legacy.placeholders.length === 0 && legacy.events.length === 0) || isInternalCodexContext(text)) continue;
         const normalized = normalizeUserText(stripCodexRequestWrapper(text));
         if (normalized === null) continue;
         // 旧版 event_msg 把附件拆成并行字段（官方 UserMessageEvent 的 images / file_ids /
@@ -359,6 +359,7 @@ async function parseCodexLines(
         sawFallbackUser = true;
         // 同 response_item 时间线：新提问不能继承上一轮的中断 / 错误。
         lastOutcome = null;
+        // placeholders 与 events 互斥（可读媒体只进 events，见 legacyUserMedia），直接拼接。
         const turn: UnifiedTurn = {
           role: 'user',
           text: normalized === '' ? emptyUserTurnText([...legacy.placeholders, ...legacy.events.map((e) => e.summary)].join('\n')) : normalized,
@@ -1085,11 +1086,14 @@ function legacyUserMedia(
       const field = media === 'image' ? 'image_url' : 'audio_url';
       const ref = codexMediaRefFromContentItem({ type: media === 'image' ? 'input_image' : 'input_audio', [field]: entry }, media);
       if (!ref) continue;
-      placeholders.push(codexMediaPlaceholder(ref, media));
       const attachment = codexMediaAttachment(ref, media);
+      // 两份列表互斥：带 attachment 的媒体只进 events（正文占位由事件 summary 提供），
+      // 否则同一占位在空正文拼接时会出现两次（legacy 回退路径实测重复）。
       if (attachment) {
         const placeholder = codexMediaPlaceholder(ref, media);
         events.push({ kind: 'text', summary: placeholder, detail: placeholder, timestamp, provider: 'codex', attachment });
+      } else {
+        placeholders.push(codexMediaPlaceholder(ref, media));
       }
     }
   };

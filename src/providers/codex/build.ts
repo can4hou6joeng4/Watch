@@ -1124,6 +1124,9 @@ export async function importTurnsToCodex(
             provider: 'codex',
             expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
             expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
+            // 目标末轮是助手轮时，追加的助手记录会被 parse 并进那一轮（ensureAssistant）；
+            // 期望只含本次增量，按合并轮超集核对（与 claude 追加分支同一判定）。
+            mergedLeadingAssistant: true,
           }),
       });
       return into;
