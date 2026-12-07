@@ -395,7 +395,9 @@ const WRAPPER_OPTION_ARGS: Record<string, Set<string>> = {
   sudo: new Set(['-u', '-g', '-p', '-C', '-D', '-h', '-r', '-t', '-U', '-T']),
   doas: new Set(['-u', '-C']),
   env: new Set(['-u', '-C', '-S']),
-  nice: new Set(['-n']),
+  // GNU nice 的 --adjustment 是 required_argument：`--adjustment 10` 与 `--adjustment=10` 都合法，
+  // 只登记 -n 会让分开写时的数值被当成命令名，补丁被当 heredoc 数据剥掉。
+  nice: new Set(['-n', '--adjustment']),
   stdbuf: new Set(['-i', '-o', '-e']),
   timeout: new Set(['-s', '-k']),
 };
