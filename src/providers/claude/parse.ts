@@ -643,8 +643,12 @@ function extractRich(
     blocks = [{ type: 'text', text: content }];
   } else if (Array.isArray(content)) {
     blocks = content;
-  } else {
+  } else if (content === undefined) {
     return null;
+  } else {
+    // content 既不是字符串也不是数组（对象 / 数字 / null）：同文件对数组内的坏块会计数披露，
+    // 外层坏形状以前却整条记录静默消失。合成一个未识别块，让占位写进正文、记录仍成为一轮。
+    blocks = [{ type: 'content 不是数组或字符串' }];
   }
   const parts: string[] = [];
   const events: ProcessEvent[] = [];

@@ -231,11 +231,16 @@ export async function parsePiSession(ref: SessionRef, opts?: ParseOptions): Prom
           : '';
     // pi 的 UserMessage.content 类型是 `string | (TextContent | ImageContent)[]`（pi-ai 的 types.ts），
     // 纯字符串以前被 `Array.isArray ? … : []` 折成空数组，整条用户消息连同内容消失。
+    // 对象 / 数字 / null 至今仍走同一条静默路径（用户轮因空文本被跳过，助手回复还会错挂到
+    // 上一条提问上）：外层形状认不出时合成一个未识别块，交给 extractBlocks 的计数占位讲出来，
+    // 消息本身也仍成为一轮（与数组内未知块同口径），不猜它的语义。缺字段维持原样。
     const content = Array.isArray(msg.content)
       ? msg.content
       : typeof msg.content === 'string'
         ? [{ type: 'text', text: msg.content }]
-        : [];
+        : msg.content === undefined
+          ? []
+          : [{ type: 'content 不是数组或字符串' }];
     const extracted = extractBlocks(content, timestamp, argumentErrors);
 
     if (role === 'user') {

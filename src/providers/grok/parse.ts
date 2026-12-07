@@ -49,7 +49,12 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function extractContent(content: unknown): { text: string; unknown: Map<string, number> } {
   const unknown = new Map<string, number>();
   if (typeof content === 'string') return { text: content, unknown };
-  if (!Array.isArray(content)) return { text: '', unknown };
+  if (!Array.isArray(content)) {
+    // null / undefined 是「这条消息没有文本」的正常形状（带 tool_calls 的 assistant 行），
+    // 不计数；对象 / 数字等坏形状以前与它压成同一档，整段内容消失且没有任何披露。
+    if (content !== null && content !== undefined) unknown.set('content 不是数组或字符串', 1);
+    return { text: '', unknown };
+  }
   const parts: string[] = [];
   for (const block of content) {
     const b = asRecord(block);
