@@ -1368,7 +1368,11 @@ export class Store {
    * 单事务保证成对完整；seq 取 sessions.next_seq 并推进。
    */
   appendTurns(sessionId: string, turns: UnifiedTurn[], events: ProcessEvent[]): void {
-    this.db.exec('BEGIN');
+    // BEGIN IMMEDIATE：事务里先 SELECT next_seq 再写。WAL 下延迟事务的读快照一旦
+    // 被别的进程提交过，升级为写事务会立刻得到 SQLITE_BUSY_SNAPSHOT（errcode 517），
+    // busy_timeout 对它无效（桌面端与终端并发时切换记录会整个丢掉）。
+    // 一开始就拿写锁，第二个进程在 busy_timeout 内排队，而不是读旧快照后失败。
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare('SELECT next_seq FROM sessions WHERE id=?').get(sessionId) as
         | { next_seq: number }
@@ -1402,7 +1406,8 @@ export class Store {
 
   /** 切换成功：记审计 + 更新当前指向；连续完全相同的记录不重复落库 */
   recordSwitch(sessionId: string, fromProvider: string | null, fromRef: SessionRef | null, toProvider: string, toRef: SessionRef | null): void {
-    this.db.exec('BEGIN');
+    // 同上：先 SELECT 最近一条 switch_event 再 INSERT / UPDATE，必须用 IMMEDIATE。
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       const last = this.db
         .prepare(
@@ -1802,7 +1807,16 @@ export class Store {
       return found.id;
     }
     if (chainId) throw new Error(this.missingChainMessage(cwd, chainId));
-    return this.createChain(cwd, '默认').id;
+    try {
+      return this.createChain(cwd, '默认').id;
+    } catch (error) {
+      // 并发首次使用：两个进程都查不到链、都建「默认」，后到者撞 UNIQUE(cwd,name)。
+      // 先建好的那条正是它要找的链，复用而不是把整个 handoff 的切换记录丢掉。
+      const raced = this.findActiveChain(cwd);
+      if (!raced) throw error;
+      this.touchChain(raced.id);
+      return raced.id;
+    }
   }
 
   private mustChain(id: string): Chain {
