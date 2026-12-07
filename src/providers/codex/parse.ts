@@ -302,6 +302,8 @@ async function parseCodexLines(
         const text = normalized === '' ? emptyUserTurnText(parsed.placeholders.join('\n')) : normalized;
         hasResponseMessages = true;
         sawUser = true;
+        // 新的提问开始了：上一次中断 / 错误属于上一轮，不能归到这一轮头上。
+        lastOutcome = null;
         const turn: UnifiedTurn = { role: 'user', text, timestamp };
         if (parsed.events.length) turn.events = parsed.events;
         turns.push(turn);
@@ -355,6 +357,8 @@ async function parseCodexLines(
         // local_images / audio）。这里只做占位与披露：local_* 是 Codex 本机路径，
         // 解析期读取它们等于替一条会话日志打开任意文件读取面，不做。
         sawFallbackUser = true;
+        // 同 response_item 时间线：新提问不能继承上一轮的中断 / 错误。
+        lastOutcome = null;
         const turn: UnifiedTurn = {
           role: 'user',
           text: normalized === '' ? emptyUserTurnText([...legacy.placeholders, ...legacy.events.map((e) => e.summary)].join('\n')) : normalized,
