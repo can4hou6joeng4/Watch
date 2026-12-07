@@ -52,8 +52,8 @@ export class HandoffEmptySourceError extends Error {
   }
 }
 
-/** 来源会话读不出来的档位：下一步分别是恢复文件 / 让原生展开副本 / 修权限 / 确认内容 */
-export type SourceReadFailureState = 'missing' | 'compressed' | 'denied' | 'unreadable';
+/** 来源会话读不出来的档位：下一步分别是恢复文件 / 让原生展开副本 / 修权限 / 确认内容 / 取消归档 */
+export type SourceReadFailureState = 'missing' | 'compressed' | 'denied' | 'unreadable' | 'archived';
 
 /**
  * 来源会话读不出来（`switch` / `new` 的链尾来源），本次未写入任何内容。
@@ -2464,6 +2464,9 @@ export async function handoff(
       recordedChainTipRef && expandedChainTipPath
         ? { ...recordedChainTipRef, filePath: expandedChainTipPath }
         : recordedChainTipRef;
+    // 链尾文件存在且可读、只是已归档时记下来：下面的零结果分支要据此给出归档的下一步，
+    // 不能讲成「这个目录里没有会话」。
+    let archivedChainTip: SessionRef | null = null;
     if (resolvedChainTipRef) {
       // 同样只把 ENOENT / ENOTDIR 当「文件已不存在」：读不出来时要说清是权限还是路径，
       // 不能让人以为会话丢了、急着重新 adopt
@@ -2530,6 +2533,9 @@ export async function handoff(
             `——这不代表它已被删除，先修好该存储（权限、路径或库状态）再重试`,
         );
       }
+      if (tipPresence.state === 'present' && tipPresence.isFile && isArchivedSessionPath(resolvedChainTipRef.filePath)) {
+        archivedChainTip = resolvedChainTipRef;
+      }
     }
     // 反查到了新路径时不算零结果：交给下面的来源 / 只读分支处理，这里只对真正的零结果下结论
     if (!mtimeTip) {
@@ -2544,6 +2550,19 @@ export async function handoff(
         throw new Error(
           `无法确认这个目录里有没有可交接的会话：${detail}——这不代表这里没有会话，` +
             `先修好这些会话存储（权限、路径或库状态）再重试；本次未写入任何内容`,
+        );
+      }
+      // 链尾文件存在且可读，只是在归档目录里：原生默认不列出归档会话，扫描于是零结果。
+      // 不能照原句说「请先在…开聊」——会话就在那儿，只是归档了（status 会警告、open 能只读打开）。
+      if (archivedChainTip) {
+        const provider = archivedChainTip.provider;
+        const id = escapeControlChars(archivedChainTip.sessionId);
+        throw new HandoffSourceReadError(
+          `未发现原生会话；而链尾记录的 ${provider} 会话 ${id} 在归档目录（archived_sessions）：${escapeControlChars(archivedChainTip.filePath)}；` +
+            `归档会话原生默认不列出、resume 也不恢复它，所以没有把它当作来源——先在原生里取消归档（恢复）后重试，` +
+            `或只读查看 watch open ${id}，或用 watch chain new <新名字> 另起一条链`,
+          archivedChainTip,
+          'archived',
         );
       }
       // 这一档与「读不出来」不同：文件读得出来，只是归属那一行坏了（Codex 的 `session_meta`
