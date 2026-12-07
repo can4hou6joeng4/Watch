@@ -236,8 +236,23 @@ fn shell_probe(shell: &str) -> (&'static [&'static str], &'static str) {
     }
 }
 
-fn run_shell_probe(shell: &str, args: &[&str], probe: &str) -> Option<String> {
-    let out = Command::new(shell)
+/// 在终端里以「登录 + 交互」shell 执行命令的参数。
+/// csh / tcsh 不接受 `-l` 与 `-c` 同用（实测报 Unknown option: `-l`），而 `-c` 本来就会读
+/// .cshrc；其余 shell 保留 `-l -i -c`，登录交互才会读 .zprofile 与 .zshrc（agent CLI 的 PATH
+/// 多半在那里）。与 shell_probe() 的家族判断一致。
+fn shell_exec_args(shell: &str) -> &'static [&'static str] {
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name == "csh" || name.starts_with("tcsh") {
+        &["-c"]
+    } else {
+        &["-l", "-i", "-c"]
+    }
+}
+
+fn run_shell_probe(shell: &str, args: &[&str], probe: &str) -> Option<String> {    let out = Command::new(shell)
         .args(args)
         .arg(probe)
         .stdin(Stdio::null())
@@ -725,9 +740,10 @@ fn write_launch_script(shell: &str, command: &str) -> Result<PathBuf, String> {
         .unwrap_or(0);
     let path = dir.join(format!("watch-launch-{}-{nanos}.sh", std::process::id()));
     let body = format!(
-        "#!/bin/sh\nrm -f -- {p}\nexec {sh} -l -i -c {cmd}\n",
+        "#!/bin/sh\nrm -f -- {p}\nexec {sh} {flags} {cmd}\n",
         p = sh_quote(&path.to_string_lossy()),
         sh = sh_quote(shell),
+        flags = shell_exec_args(shell).join(" "),
         cmd = sh_quote(&format!("{command}; exec {}", sh_quote(shell))),
     );
     let mut f = fs::OpenOptions::new()
@@ -774,7 +790,7 @@ fn launch_kaku(cwd: &str, command: &str) -> Result<(), String> {
         if !cwd.is_empty() {
             c.arg("--cwd").arg(cwd);
         }
-        c.arg("--").arg(&shell).args(["-l", "-i", "-c"]).arg(&prog);
+        c.arg("--").arg(&shell).args(shell_exec_args(&shell)).arg(&prog);
         c.env("WEZTERM_UNIX_SOCKET", &sock);
         match run_to_completion(c, "Kaku") {
             Ok(()) => return Ok(()),
@@ -792,7 +808,7 @@ fn launch_kaku(cwd: &str, command: &str) -> Result<(), String> {
     if !cwd.is_empty() {
         c.arg("--cwd").arg(cwd);
     }
-    c.arg("--").arg(&shell).args(["-l", "-i", "-c"]).arg(&prog);
+    c.arg("--").arg(&shell).args(shell_exec_args(&shell)).arg(&prog);
     spawn_and_probe(c, "Kaku", std::time::Duration::from_millis(1500))
 }
 
@@ -1104,7 +1120,7 @@ mod tests {
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
         codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_version_problem,
         open_args, parse_cli_json, parse_node_version, pick_usable_node, probe_output_path,
-        run_open_command, run_shell_probe, shell_probe, sort_node_version_dirs,
+        run_open_command, run_shell_probe, shell_exec_args, shell_probe, sort_node_version_dirs,
         validate_terminal_text, OpenPlatform, Path, PathBuf, CSH_PATH_PROBE, FISH_PATH_PROBE,
         POSIX_PATH_PROBE,
     };
@@ -1328,6 +1344,40 @@ mod tests {
         // 认不出的 shell 仍按 Bourne 兼容试一次，失败后由 login_path() 回退。
         assert_eq!(shell_probe("/usr/bin/nu"), (posix, POSIX_PATH_PROBE));
         assert_eq!(shell_probe(""), (posix, POSIX_PATH_PROBE));
+    }
+
+    #[test]
+    fn terminal_exec_args_match_the_shell_family() {
+        let login = &["-l", "-i", "-c"][..];
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh", "/opt/homebrew/bin/fish"] {
+            assert_eq!(shell_exec_args(shell), login, "{shell}");
+        }
+        // csh / tcsh 不接受 -l 与 -c 同用，终端起航脚本不能因此必然失败。
+        for shell in ["/bin/csh", "/bin/tcsh", "/usr/local/bin/tcsh"] {
+            assert_eq!(shell_exec_args(shell), &["-c"][..], "{shell}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_script_runs_the_command_under_csh_when_available() {
+        use std::process::{Command, Stdio};
+        if !Path::new("/bin/csh").exists() {
+            return;
+        }
+        let script = super::write_launch_script("/bin/csh", "echo __WATCH_LAUNCH__").unwrap();
+        // 脚本开头自删除，跑完不留文件；末尾 exec csh 在 stdin 为 null 时读到 EOF 退出。
+        let out = Command::new("/bin/sh")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("__WATCH_LAUNCH__"),
+            "stdout: {} stderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
     }
 
     #[test]
