@@ -534,9 +534,15 @@ function keepCompactAnchor(
  */
 function closeOpenBlocks(body: string[]): string[] {
   const out = [...body];
-  // quoteDepth / indent 记下开围栏时的容器：容器结束（不再有 `>` / 缩进不够）时围栏也随之
-  // 结束（CommonMark 先处理容器块）。否则补出的闭合行会在顶层另开一个围栏，把固定小节吞掉。
-  let fence: { char: string; len: number; indent: string; quoteDepth: number } | null = null;
+  // quoteDepth / containerIndent 记下开围栏时的容器：容器结束（不再有 `>` / 缩进不够）时
+  // 围栏也随之结束（CommonMark 先处理容器块）。否则补出的闭合行会在顶层另开一个围栏，
+  // 把固定小节吞掉。
+  //
+  // 只有**容器**的缩进才是围栏的边界：顶层围栏自身允许缩进 0–3 格，内容行不需要缩进
+  // （第 699 轮：把「内容行缩进小于开围栏缩进」一律当容器结束，会让顶部缩进 2 格的围栏
+  // 在内容顶格时被提前放弃，EOF 不再补闭合，固定小节照样被吞）。列表项的内容缩进由
+  // listStack 跟踪，引用深度由 quoteDepth 跟踪。
+  let fence: { char: string; len: number; indent: string; quoteDepth: number; containerIndent: number } | null = null;
   let details = 0;
   let commentOpen = false;
   // 逐标签按出现顺序结算，`</details>` 不能把计数压成负数：无主的闭合标签会被 HTML
@@ -582,6 +588,12 @@ function closeOpenBlocks(body: string[]): string[] {
   // 缩进代码只在空行或块级结构之后开始：普通段落的续行即使缩进 4 格仍是段落（CommonMark）。
   let indentedCode = false;
   let paragraph = false;
+  // 列表容器的内容缩进栈。CommonMark 先处理容器块：列表项的内容行至少缩进到内容列，
+  // 代码块没有 lazy 延续，所以围栏是否随容器结束只取决于它开在哪一层列表项里。
+  // 顶层围栏的缩进只是开围栏自身的缩进，不是容器，不能当边界。
+  const listStack: number[] = [];
+  const leadingWidth = (s: string): number =>
+    /^[ \t]*/.exec(s)![0].replace(/\t/g, '    ').length;
   const startsBlock = (s: string): boolean =>
     /^\s*(?:#{1,6}(?:\s|$)|[-*+]\s|\d+[.)]\s|<(?:!--|\/?[a-zA-Z])|`{3,}|~{3,})/.test(s);
   // 行内注释扫描：跨行状态记在 commentOpen；同一行「闭合后又重开」也由它继续跟踪，
@@ -631,11 +643,10 @@ function closeOpenBlocks(body: string[]): string[] {
     }
     const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
-      // 容器结束（引用深度变小 / 缩进不够）时围栏也随之结束：这一行按普通行重新处理，
-      // 不能等到末尾再补闭合（补出的行会在顶层另开围栏，把固定小节吞掉）。
+      // 容器结束（引用深度变小 / 列表内容缩进不够）时围栏也随之结束：这一行按普通行重新
+      // 处理，不能等到末尾再补闭合（补出的行会在顶层另开围栏，把固定小节吞掉）。
       const blank = line.trim() === '';
-      const indentWidth = /^[ \t]*/.exec(line)![0].replace(/\t/g, '    ').length;
-      if (!blank && (quoteDepth < fence.quoteDepth || indentWidth < fence.indent.length)) {
+      if (!blank && (quoteDepth < fence.quoteDepth || leadingWidth(line) < fence.containerIndent)) {
         fence = null;
       } else {
         // 关闭围栏：同字符、长度不短于开启、其后只有空白
@@ -645,9 +656,32 @@ function closeOpenBlocks(body: string[]): string[] {
         continue;
       }
     }
+    // 维护列表容器栈：新列表项按标记列入栈（内容列 = 标记列 + 标记宽 + 后随空白）；
+    // 非段落续行的缩进小于当前项的内容列时出栈。懒延续行（paragraph 且不是块级开头）
+    // 仍属于当前项，不能据此结束容器。
+    if (line.trim() !== '') {
+      const listMarker = /^( *)([-*+]|\d{1,9}[.)])([ \t]+)/.exec(line);
+      if (listMarker) {
+        const markerIndent = listMarker[1]!.length;
+        const spaces = listMarker[3]!.replace(/\t/g, '    ').length;
+        // CommonMark：标记后空白超过 4 格时内容列只前进 1 格，其余空白算内容
+        const contentIndent = markerIndent + listMarker[2]!.length + (spaces > 4 ? 1 : spaces);
+        while (listStack.length && listStack[listStack.length - 1]! > markerIndent) listStack.pop();
+        listStack.push(contentIndent);
+      } else if (!paragraph || startsBlock(line)) {
+        const width = leadingWidth(line);
+        while (listStack.length && width < listStack[listStack.length - 1]!) listStack.pop();
+      }
+    }
     // CommonMark：反引号围栏的 info string 不得含反引号，否则这一行只是段落
     if (marker && !(marker[2]![0] === '`' && marker[3]!.includes('`'))) {
-      fence = { char: marker[2]![0]!, len: marker[2]!.length, indent: marker[1]!, quoteDepth };
+      fence = {
+        char: marker[2]![0]!,
+        len: marker[2]!.length,
+        indent: marker[1]!,
+        quoteDepth,
+        containerIndent: listStack.length ? listStack[listStack.length - 1]! : 0,
+      };
       paragraph = false;
       continue;
     }
