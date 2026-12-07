@@ -181,6 +181,18 @@ export async function assertNativeSqliteHome(
   if (canonical !== target.path) throw mismatch();
 }
 
+/** 只按 inode 认领：被替换过的锁文件不属于本次操作，绝不删除（与 release 同一守卫）。 */
+export async function discardOwnImportLock(file: string, identity: { dev: bigint; ino: bigint }): Promise<boolean> {
+  try {
+    const current = await lstat(file, { bigint: true });
+    if (!current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino) return false;
+    await unlink(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Serializes Watch submissions across journals; native clients do not honor this lock. */
 export async function acquireImportTarget(target: ImportTarget, planId: string): Promise<{ release(): Promise<void> }> {
   await assertImportTarget(target.path, target);
@@ -196,14 +208,24 @@ export async function acquireImportTarget(target: ImportTarget, planId: string):
     if (reason) throw new Error(`无法在 Codex 数据目录里创建导入锁 ${escapeControlChars(file)}：${reason}`);
     throw error;
   }
-  let identity: { dev: bigint; ino: bigint };
+  let identity: { dev: bigint; ino: bigint } | undefined;
   try {
     identity = await handle.stat({ bigint: true });
     await handle.writeFile(JSON.stringify({ planId, pid: process.pid, createdAt: new Date().toISOString() }) + '\n');
     await handle.sync();
-  } finally {
-    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => {});
+    // 锁是刚用 'wx' 建出来的：写内容失败（磁盘满 / I/O）还留着它，之后每次导入都会撞 EEXIST，
+    // 永远停在「进行中或结果未知」。只在能确认仍是本 inode 时删除，替换过的锁留给人工。
+    const discarded = identity ? await discardOwnImportLock(file, identity) : false;
+    const leftover = discarded
+      ? '刚建立的锁文件已清理'
+      : `刚建立的导入锁 ${escapeControlChars(file)} 没能确认归属，没有自动删除，请人工核对`;
+    const reason = describeWriteFailureReason(error);
+    if (reason) throw new Error(`无法写入 Codex 导入锁 ${escapeControlChars(file)}：${reason}；${leftover}，再重试`);
+    throw error;
   }
+  await handle.close();
   return {
     release: async () => {
       // Never remove a replacement lock that may belong to another operation.
