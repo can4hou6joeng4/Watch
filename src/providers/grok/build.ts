@@ -1095,7 +1095,7 @@ export async function importTurnsToGrok(
         filePath: tmp,
         turns,
         provider: 'grok',
-        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t)),
+        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t), { dropLeadingUntilUser: true }),
         expectToolCall: expectGrokToolCall,
       }),
   });

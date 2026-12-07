@@ -13,7 +13,7 @@ import { inspectCwd, type CwdInspection } from '../../core/cwd.js';
 import { parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, isMissingPathError } from '../../core/read-text.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, userTurnTextForWrite } from '../../core/rich.js';
-import { expectAttachmentPlaceholders, verifyWrittenTurns } from '../../core/verify.js';
+import { expectAttachmentPlaceholders, expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
 import { parseKimiSession } from './parse.js';
 import type { ImportTurnsOpts } from '../adapter.js';
 import { cliDetectFailedBlock, cliMissingBlock, PreflightBlockedError } from '../adapter.js';
@@ -918,7 +918,7 @@ export async function importTurnsToKimi(
         filePath: tmp,
         turns,
         provider: 'kimi',
-        expect: expectAttachmentPlaceholders,
+        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t)),
         expectToolCall: expectKimiToolCall,
       }),
   });

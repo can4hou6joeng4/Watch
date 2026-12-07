@@ -8,7 +8,7 @@ import { appendFileAtomic, writeFileAtomic } from '../../core/atomic.js';
 import { clipCodePointsToWidth, escapeControlChars } from '../../core/display.js';
 import { providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
-import { verifyWrittenTurns } from '../../core/verify.js';
+import { expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
 import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScript, toCodexToolName, turnHasContent, usableBashWorkdir } from '../../core/rich.js';
 import { codexUserTurnContent } from './media.js';
 import { isCompressedRolloutPath } from './compressed.js';
@@ -1048,7 +1048,7 @@ export async function importTurnsToCodex(
           filePath: tmp,
           turns,
           provider: 'codex',
-          expect: expectCodexRoundTrip,
+          expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
           expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
         }),
     });
@@ -1102,7 +1102,7 @@ export async function importTurnsToCodex(
             filePath: tmp,
             turns,
             provider: 'codex',
-            expect: expectCodexRoundTrip,
+            expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
             expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
           }),
       });
@@ -1129,7 +1129,7 @@ export async function importTurnsToCodex(
         filePath: tmp,
         turns,
         provider: 'codex',
-        expect: expectCodexRoundTrip,
+        expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
         expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
       }),
   });

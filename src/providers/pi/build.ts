@@ -372,7 +372,7 @@ export async function importTurnsToPi(
         filePath: tmp,
         turns,
         provider: 'pi',
-        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t)),
+        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t), { dropLeadingUntilUser: true }),
         expectToolCall: expectPiToolCall,
       }),
   });
