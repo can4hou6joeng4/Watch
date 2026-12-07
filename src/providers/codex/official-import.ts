@@ -636,7 +636,12 @@ export class OfficialCodexImport {
       if (!claimed) throw error;
       // Any error after submission may hide partial success; retain the claim permanently.
       outcome = { ...outcome, status: 'uncertain', code: 'import_outcome_requires_review' };
-      await this.deps.jobs.save(planId, outcome);
+      try {
+        await this.deps.jobs.save(planId, outcome);
+      } catch {
+        // started.json 已留下崩溃安全的 uncertain 依据；这里再抛会把 uncertain 契约（无 error 键、exit 2）
+        // 变成 exit 1 的原始错误，用户看到 errno 而不是「结果需要人工复核」。
+      }
     } finally {
       // A submitted but uncertain operation keeps the target locked, even across new plan IDs.
       await rpc?.close();

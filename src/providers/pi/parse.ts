@@ -278,12 +278,17 @@ export async function parsePiSession(ref: SessionRef, opts?: ParseOptions): Prom
     const stop = msg.stopReason;
     const failed = stop === 'error' || stop === 'aborted' || stop === 'length';
     const hasContent = extracted.text.trim() !== '' || extracted.events.length > 0;
+    // 空 content 的**流式占位**不建轮：pending / deferred 是还没写完的暂态，toolUse 正常
+    // 应当带 toolCall 内容。建出来只会被当成一条空回复，并让每次交接都报假增量。
+    if (!hasContent && (stop === 'pending' || stop === 'deferred' || stop === 'toolUse')) continue;
     if (failed && !hasContent) {
       readPiStopReason(msg, failures, false);
       if (timestamp) lastFailureTimestamp = timestamp;
       tailFailure = true;
       continue;
     }
+    // `stop` / 缺省的空记录仍保留：Watch 自己写出的失败承载轮就是空 assistant，
+    // 原生也可能以一条空回复结束；跳过会让 round-trip 与再次交接永远差一轮。
     readPiStopReason(msg, failures, hasContent);
 
     // Pi build 会把有 tool 的 assistant final text 拆成一条独立 message 跟在 toolResult 后面，

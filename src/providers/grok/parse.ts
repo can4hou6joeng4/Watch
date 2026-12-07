@@ -1,6 +1,6 @@
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { ToolResultPairing } from '../../core/tool-pairing.js';
-import { iterateFileLines } from '../../core/read-text.js';
+import { iterateFileLines, readRegularFileText } from '../../core/read-text.js';
 import { dirname, join } from 'node:path';
 import { ensureAssistant, formatUnknownTypeCounts, normalizeUserText, preUserRecordsNote, pushEvent, stripEmptyEvents, summarize, WATCH_CONTEXT_DISCLOSURE_PREFIX } from '../../core/rich.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
@@ -407,7 +407,8 @@ async function attachGrokSidecars(
 
 async function readGrokCreatedAt(filePath: string): Promise<string | null> {
   try {
-    const summary = parseJsonObject(await readFile(join(dirname(filePath), 'summary.json'), 'utf8'));
+    // 不能直接 readFile：summary.json 被 FIFO 占住时 open 会永久等待写端。
+    const summary = parseJsonObject(await readRegularFileText(join(dirname(filePath), 'summary.json')));
     return typeof summary?.created_at === 'string' && summary.created_at ? summary.created_at : null;
   } catch {
     return null;

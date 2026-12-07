@@ -9,7 +9,7 @@ import path from 'node:path';
 import { writeFileAtomic } from '../../core/atomic.js';
 import { assertDataDirectory, providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
-import { describePathReadFailureReason, probeSessionReadable, readTextOrEmpty } from '../../core/read-text.js';
+import { describePathReadFailureReason, probeSessionReadable, readRegularFileText, readTextOrEmpty } from '../../core/read-text.js';
 import { verifyWrittenTurns, expectAttachmentPlaceholders } from '../../core/verify.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, mergeConsecutiveAssistant, userTurnTextForWrite } from '../../core/rich.js';
 import { parseGrokSession, parseToolArguments } from './parse.js';
@@ -289,22 +289,26 @@ async function readRawChatLines(filePath: string): Promise<{ pieces: string[]; c
   return { pieces, chatMsgCount };
 }
 
+type SummaryRead = { summary: Record<string, unknown> | null; problem?: string };
+
 /**
- * 读 `summary.json`；读不出来与「没有摘要」是两件事。
+ * 读 `summary.json` 并保留「为什么读不出来」；读不出来与「没有摘要」是两件事。
  *
  * `write` 为 true 时（`importTurnsToGrok` 的末尾）读失败必须抛出：那里会拿返回值 `?? {…}`
  * 重建摘要再 `writeFileAtomic` 覆盖原文件——`EACCES` 等被 `.catch(() => '')` 吞成空串后，
  * 原生摘要里的 `generated_title` / `next_trace_turn` / 创建时间等字段会被 Watch 重建的版本
  * 静默替换，而 chat / updates 两条日志早已写好，用户只会看到「转入成功、摘要变了」。
- * 读路径（列表 / 反查 / 身份探测）继续用 null 表示「这份摘要不可用」，由各自的分档披露。
+ * 读路径（列表 / 反查）把原因放进 `problem` 由调用方披露；身份探测只要摘要本身。
+ *
+ * 读取走 `readRegularFileText()`：FIFO 上 `readFile` 会永久阻塞，不能直接打开。
  */
-async function readSummary(
+async function readSummaryDetail(
   filePath: string,
   opts: { write?: boolean } = {},
-): Promise<Record<string, unknown> | null> {
+): Promise<SummaryRead> {
   let raw: string;
   try {
-    raw = await readFile(filePath, 'utf8');
+    raw = await readRegularFileText(filePath);
   } catch (error) {
     // 写路径只认 ENOENT（旧会话目录没有 summary.json，可以重建）；`ENOTDIR` 说明路径本身坏了，
     // 不能当成「还没有摘要」——同 codex 官方导入对 `config.toml` 的既有教训。
@@ -313,20 +317,34 @@ async function readSummary(
         `读取既有 Grok 会话摘要失败：${describePathReadFailureReason(error)}（${escapeControlChars(filePath)}）；未写入，避免用重建的摘要覆盖原生字段`,
       );
     }
-    return null;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { summary: null };
+    return {
+      summary: null,
+      problem: `Grok 会话摘要读不出来：${describePathReadFailureReason(error)}（${escapeControlChars(filePath)}）`,
+    };
   }
   // 非对象 summary（`"bad"` / `42` / `[]`）以前被当成对象返回，随后 `summary.updated_at = now`
   // 在严格模式下抛 TypeError；按「读不出可用摘要」处理，由调用方重建。
   // 写路径不能重建：半截 JSON / 0 字节 / 非对象都是内容已损坏，重建会覆盖原生字段
   // （`generated_title` 等），与上面「读失败抛错」同一档取舍——只有 ENOENT 才是可重建的「没有摘要」。
   const parsed = parseJsonObject(raw);
-  if (opts.write && parsed === null) {
-    throw new Error(
-      `读取既有 Grok 会话摘要失败：文件内容解析不出对象（可能被截断或写坏）：${escapeControlChars(filePath)}；` +
-        '未写入，避免用重建的摘要覆盖原生字段——可从备份恢复该文件；确认它确实可丢弃时删除它再重试（chat_history / updates 不受影响）',
-    );
+  if (parsed === null) {
+    const problem = `Grok 会话摘要解析不出对象（可能被截断或写坏）：${escapeControlChars(filePath)}`;
+    if (opts.write) {
+      throw new Error(
+        `${problem}；未写入，避免用重建的摘要覆盖原生字段——可从备份恢复该文件；确认它确实可丢弃时删除它再重试（chat_history / updates 不受影响）`,
+      );
+    }
+    return { summary: null, problem };
   }
-  return parsed;
+  return { summary: parsed };
+}
+
+async function readSummary(
+  filePath: string,
+  opts: { write?: boolean } = {},
+): Promise<Record<string, unknown> | null> {
+  return (await readSummaryDetail(filePath, opts)).summary;
 }
 
 /** 本机最近的 grok 会话 summary.json（按 mtime 降序）；用于探测原生身份 */
@@ -408,6 +426,9 @@ async function readModelFingerprint(chatPath: string, modelId: string): Promise<
 
 /** 读文件尾部（最多 maxBytes），用于大 chat_history 的元数据探测 */
 async function readTail(filePath: string, maxBytes: number): Promise<string> {
+  // 先判类型：FIFO 的 open 会一直等写端，连 handle.stat() 都走不到。
+  const info = await stat(filePath);
+  if (!info.isFile()) throw new Error('不是普通文件（可能是命名管道 FIFO，打开会一直等待写端）');
   const handle = await open(filePath, 'r');
   try {
     const { size } = await handle.stat();
@@ -501,7 +522,8 @@ async function listGrokGroupSessions(
   for (const id of entries) {
     const summaryPath = path.join(dir, id, 'summary.json');
     const chatPath = path.join(dir, id, 'chat_history.jsonl');
-    const summary = await readSummary(summaryPath);
+    const summaryRead = await readSummaryDetail(summaryPath);
+    const summary = summaryRead.summary;
     const updatedAtRaw =
       summary?.updated_at ?? summary?.last_active_at ?? summary?.created_at;
     let updatedAt = 0;
@@ -516,7 +538,9 @@ async function listGrokGroupSessions(
     // 却把它算成健康的一条、`warnings` 一个字都没有。`stat` 成功不代表读得出来（`chmod 000` 照常返回），
     // 所以只 `stat` 不够：判据与 `open` / `switch` / recent 映射命中共用 `probeSessionReadable()`
     // （open + fstat，不读内容），0 字节也由它统一判成「内容已丢失」。
-    let previewError: string | undefined;
+    // 摘要读不出来（权限 / FIFO / 半截 JSON）时照样列出会话，但必须带原因：
+    // 否则标题与时间的消失看起来与「原生没有摘要」一模一样。
+    let previewError: string | undefined = summaryRead.problem;
     if (!updatedAt) {
       // 旧版 Grok 会话目录没有 summary.json，用 chat_history.jsonl mtime 兜底，否则排序全 0 不稳定。
       // 但「读不出来」不能再写成 mtime=0：那会把一条会话变成「1970 年修改过」的事实——`sessions`
@@ -530,7 +554,8 @@ async function listGrokGroupSessions(
           throw Object.assign(new Error('不是普通文件'), { code: 'NOT_REGULAR_FILE' });
         }
         updatedAt = st.mtimeMs;
-        previewError = (await probeSessionReadable(chatPath)) ?? undefined;
+        const chatProblem = (await probeSessionReadable(chatPath)) ?? undefined;
+        previewError = [previewError, chatProblem].filter(Boolean).join('；') || undefined;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         // 残留的会话目录（没有 chat_history.jsonl）不是会话，跳过即可
@@ -582,7 +607,7 @@ async function listGrokGroupSessions(
 export async function findGrokSessionById(
   sessionId: string,
   sessionsRoot?: string,
-): Promise<{ ref: SessionRef; updatedAt: number; preview?: string } | null> {
+): Promise<{ ref: SessionRef; updatedAt: number; preview?: string; warnings?: string[] } | null> {
   // 根目录解析失败（GROK_HOME 相对路径 / 数据根被文件占住）不是「这家没有这个会话」：
   // 必须按 SessionLookupFailureError 上报，否则 open 的第一句仍是「未找到会话」
   let root: string;
@@ -622,7 +647,8 @@ export async function findGrokSessionById(
         notRegularFile.push(escapeControlChars(chatPath));
         continue;
       }
-      const summary = await readSummary(path.join(sessionDir, 'summary.json'));
+      const summaryRead = await readSummaryDetail(path.join(sessionDir, 'summary.json'));
+      const summary = summaryRead.summary;
       const summaryCwd = asJsonObject(summary?.info)?.cwd;
       // summary 的 cwd 同样是磁盘上的不可信输入：相对路径 / 控制字符会让 resume 命令 cd 到
       // 别的地方或把转义序列打进终端。不可用时按「没记录」处理，回退到分组名与 .cwd。
@@ -655,6 +681,8 @@ export async function findGrokSessionById(
         ref: { provider: 'grok', sessionId, filePath: chatPath, cwd },
         updatedAt: st.mtimeMs,
         preview,
+        // 摘要读不出来不影响这条会话能否打开，但标题 / 身份信息会缺：不能静默。
+        ...(summaryRead.problem ? { warnings: [summaryRead.problem] } : {}),
       };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;

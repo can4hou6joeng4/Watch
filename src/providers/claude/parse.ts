@@ -82,6 +82,11 @@ export async function parseClaudeSession(ref: SessionRef): Promise<UnifiedTurn[]
   // 首条主线用户消息之前的助手记录 / 纯工具结果记录：只计数，循环结束后披露（第 252 轮）。
   const preUser = { assistant: 0, process: 0 };
   const lastTextEvents = new Map<UnifiedTurn, ProcessEvent>();
+  // Claude Code 把一条助手回复按 content block 拆成多行，每行都带同一份完整 usage，
+  // 信息层 `claudeSessionUsage()` 按 message.id 取最大一份。搬运层若不做同样的事，
+  // 同一 message.id 的行被中途消息 / 其它记录拆到两个助手轮时，写进目标会话的用量会翻倍
+  // （第 695 轮审计：来源信息层 {100,10}，转入后目标读回 {200,20}）。
+  const usageByMessageId = new Map<string, { turn: UnifiedTurn; usage: TokenUsage }>();
   const continuation: ClaudeContinuationCounts = { count: 0, malformed: 0, sessionId: null };
   // 用户中途发来的消息（顶层 attachment / queued_command）：当场插成用户轮，之后到达的助手记录
   // 经 `ensureAssistant()` 另起一轮，就是这条插话的续写。推迟到循环结束后再插会排到续写**之后**
@@ -143,6 +148,9 @@ export async function parseClaudeSession(ref: SessionRef): Promise<UnifiedTurn[]
     const r = record as Record<string, unknown>;
     const type = r.type;
     const timestamp = typeof r.timestamp === 'string' ? r.timestamp : '';
+    // 元记录与侧链记录不属于主线对话：失败 / 中止记录同样要在这里挡掉，
+    // 否则侧链的一次 API 失败会被算进本会话的失败披露、甚至补出一个空助手轮（第 695 轮审计）。
+    if (r.isMeta === true || r.isSidechain === true) continue;
     // Claude Code 的失败记录有两族，都不能静默：
     // ① 顶层 `system` + `subtype: "api_error"`：请求失败（429 / 503 等）与重试耗尽时写入，
     //    本机 59 条里 49 条是 503 十次重试耗尽，44 条会话以「用户轮 + 尾部 api_error」收尾；
@@ -244,7 +252,27 @@ export async function parseClaudeSession(ref: SessionRef): Promise<UnifiedTurn[]
       }
       if (timestamp) last.timestamp = timestamp;
       const usage = readUsage(r.message);
-      if (usage) last.usage = usage;
+      if (usage) {
+        // 与信息层同一口径：同一 message.id 只留合计最大的一份（多行是同一份 usage 的重复）。
+        // 没有 id 的记录（顶层 result.usage 之类）仍各自累加。
+        const message = r.message as Record<string, unknown> | undefined;
+        const messageId = typeof message?.id === 'string' ? message.id : '';
+        if (!messageId) {
+          last.usage = usage;
+        } else {
+          const prev = usageByMessageId.get(messageId);
+          const total = usage.inputTokens + usage.outputTokens;
+          if (!prev) {
+            last.usage = usage;
+            usageByMessageId.set(messageId, { turn: last, usage });
+          } else if (total > prev.usage.inputTokens + prev.usage.outputTokens) {
+            // 只清掉这份 id 自己写下的旧值，不碰同一轮上别的来源
+            if (prev.turn.usage === prev.usage) prev.turn.usage = undefined;
+            last.usage = usage;
+            usageByMessageId.set(messageId, { turn: last, usage });
+          }
+        }
+      }
     }
   }
   // 先去重并合并助手轮，再只移除合并后的最终正文事件；此前各段正文仍需保留为过程文本。

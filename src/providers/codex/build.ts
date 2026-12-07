@@ -13,7 +13,7 @@ import { ENCRYPTED_THINKING, codexToolInput, extractExecCommand, isCodexExecScri
 import { codexUserTurnContent } from './media.js';
 import { isCompressedRolloutPath } from './compressed.js';
 import { describePathReadFailureReason, isArchivedSessionPath, isMissingPathError, iterateFileLines } from '../../core/read-text.js';
-import { isLegacyEventMsgRollout, parseCodexSession, parseToolInput } from './parse.js';
+import { addUsage, isLegacyEventMsgRollout, parseCodexSession, parseToolInput } from './parse.js';
 import { codexSessionUsage } from './usage.js';
 import {
   lookupCodexStateThread,
@@ -402,6 +402,19 @@ async function canonicalPathKey(filePath: string): Promise<string> {
   }
 }
 
+function withoutZstSuffix(filePath: string): string {
+  return filePath.endsWith('.jsonl.zst') ? filePath.slice(0, -'.zst'.length) : filePath;
+}
+
+/**
+ * 两份路径是否指向同一份 rollout：明文与同名 `.jsonl.zst` 是同一份的两种形态
+ *（原生 `existing_rollout_path()` 也这样看，读取侧 read-authority.ts 的 `sameRolloutPath` 同口径）。
+ * 状态库行指向压缩副本、同名明文已展开时，直接比较原路径会把它误判成另一份 rollout。
+ */
+async function sameRolloutPathKey(a: string, b: string): Promise<boolean> {
+  return (await canonicalPathKey(withoutZstSuffix(a))) === (await canonicalPathKey(withoutZstSuffix(b)));
+}
+
 /**
  * Codex 追加 / 重写目标前的资格守卫（第 673 轮）。
  *
@@ -461,7 +474,6 @@ export async function assertCodexAppendTarget(ref: SessionRef): Promise<void> {
   // 原生状态库与同 thread 的兄弟 rollout 都跟会话文件自己的数据目录走：
   // 链映射可能来自设置过另一个 CODEX_HOME 的那次命令（第 307 轮的锁路径同源）。
   const home = codexHomeForSessionFile(ref.filePath) ?? codexDir();
-  const boundKey = await canonicalPathKey(ref.filePath);
 
   const superseded = (currentPath: string, authority: string, currentMode: CodexHistoryMode): never => {
     const paginatedNote =
@@ -548,9 +560,8 @@ export async function assertCodexAppendTarget(ref: SessionRef): Promise<void> {
       const rowPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(home, rawPath);
       const meta = await readCodexRolloutMetaSummary(rowPath);
       if (meta.ok && (meta.sessionId === null || meta.sessionId === threadId)) {
-        const rowKey = await canonicalPathKey(rowPath);
         const currentMode = combineHistoryModes(declared, meta.historyMode);
-        if (rowKey !== boundKey) {
+        if (!(await sameRolloutPathKey(rowPath, ref.filePath))) {
           superseded(rowPath, `状态库 ${escapeControlChars(lookup.dbPath)} 的 threads.rollout_path`, currentMode);
         }
         if (currentMode === 'paginated') paginated();
@@ -608,7 +619,7 @@ export async function assertCodexAppendTarget(ref: SessionRef): Promise<void> {
         '先修复原生状态库 state_*.sqlite 的可读性（权限或损坏），或让该线程只保留一份 rollout 后重试',
       );
     }
-    if (scanned.length === 1 && (await canonicalPathKey(scanned[0]!)) !== boundKey) {
+    if (scanned.length === 1 && !(await sameRolloutPathKey(scanned[0]!, ref.filePath))) {
       const onlyMeta = await readCodexRolloutMetaSummary(scanned[0]!);
       superseded(scanned[0]!, '文件名顺序（状态库不可读时的原生回退）', onlyMeta.ok ? onlyMeta.historyMode : 'unknown');
     }
@@ -619,7 +630,7 @@ export async function assertCodexAppendTarget(ref: SessionRef): Promise<void> {
   // 状态库不存在 / 没有这条线程：原生按文件名顺序（时间戳 → rollout id）回退。
   const candidates = scanned.length > 0 ? scanned : [ref.filePath];
   const newest = candidates[candidates.length - 1]!;
-  if ((await canonicalPathKey(newest)) !== boundKey) {
+  if (!(await sameRolloutPathKey(newest, ref.filePath))) {
     const newestMeta = await readCodexRolloutMetaSummary(newest);
     superseded(
       newest,
@@ -783,7 +794,10 @@ export function buildCodexLines(
       });
       turn = { turnId, startedAt };
     } else {
-      turnUsage = t.usage;
+      // 同一用户轮内的多条助手记录各自可能带用量（一次用户提问可以有多次模型调用）：
+      // 累加，与解析侧对同一轮多条 token_count 的 addUsage 同口径。后一条没有用量时
+      // 不得把前面已经累计到的真实用量清掉。
+      if (t.usage) turnUsage = addUsage(turnUsage, t.usage);
       turnIncomplete = t.incomplete === true;
       if (!turn) {
         if (requireUser) continue; // assistant 前无进行中 turn，跳过

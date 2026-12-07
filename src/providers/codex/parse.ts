@@ -616,7 +616,8 @@ function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-function addUsage(prev: TokenUsage | undefined, add: TokenUsage): TokenUsage {
+/** 两份增量用量相加；`prev` 缺省即 `add` 本身。写出侧（build.ts）与解析侧共用同一份口径。 */
+export function addUsage(prev: TokenUsage | undefined, add: TokenUsage): TokenUsage {
   if (!prev) return { inputTokens: add.inputTokens, outputTokens: add.outputTokens };
   return { inputTokens: prev.inputTokens + add.inputTokens, outputTokens: prev.outputTokens + add.outputTokens };
 }

@@ -100,6 +100,8 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
   // 只是同一句提问的回声（可能缺附件占位），再收一次就会变成连续两个用户轮。
   let sawTurnPrompt = false;
   const loopTextTurns = new Set<UnifiedTurn>();
+  // 已有 usage.record 的助手轮：step.end 是同一轮拆出的中间量，之后不得覆盖它们。
+  const recordUsageTurns = new Set<UnifiedTurn>();
   let unreadableCompactions = 0;
   // 旧格式（1.0）里 Watch 没有解析的记录：非 user / assistant 的消息，以及带 toolCalls 的助手消息。
   // 这些记录里的工具调用不会进入交接，必须计数披露，不能让人以为旧日志已被完整还原。
@@ -194,7 +196,7 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
       if (role === 'assistant') {
         const last = ensureAssistant(turns, timestamp, 'kimi');
         // 1.4 日志可能两者并存：同一段回答不能因回退读取再写一遍
-        if (loopTextTurns.has(last) && last.text === text) continue;
+        if (loopTextTurns.has(last) && (last.text === text || sameTextIgnoringWhitespace(last.text, text))) continue;
         last.text = last.text ? `${last.text}\n\n${text}` : text;
         tailEventSeq += 1;
         state = 'assistant';
@@ -236,6 +238,10 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
         });
         continue;
       }
+      // 已知内部事件（step.begin / llm.* / permission.* …）不带对话内容：不能为它们
+      // 建空助手轮、也不能推进 tailEventSeq，否则 turn.ended 的失败标记会被这个空轮
+      // 藏掉（第 692 轮审计：step.begin + turn.ended(cancelled) 不再报尾部中止）。
+      if (isIgnoredLoopEvent(asString(event.type))) continue;
       // loop 事件属于 assistant turn；若当前刚进入 user，则创建 assistant
       if (state === 'user' || state === 'idle') {
         state = 'assistant';
@@ -255,6 +261,7 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
         },
         (key) => unknownLoopEvents.set(key, (unknownLoopEvents.get(key) ?? 0) + 1),
         pairing,
+        recordUsageTurns,
       );
       if (event.type === 'content.part' && asRecord(event.part)?.type === 'text') loopTextTurns.add(last);
       continue;
@@ -286,7 +293,16 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
       // 取它会用中间值覆盖这一轮的真实用量，且结果取决于记录顺序。
       if (typeof r.usageScope === 'string' && r.usageScope !== 'turn') continue;
       const usage = usageFromRecord(asRecord(r.usage));
-      if (usage && turns.at(-1)?.role === 'assistant') turns.at(-1)!.usage = usage;
+      const last = turns.at(-1);
+      if (usage && last?.role === 'assistant') {
+        // 同一轮可以有多条 usage.record（多次 API 调用）：信息层 kimiSessionUsage()
+        // 逐条相加，这里同样相加，不能只留最后一条（第 692 轮审计）。
+        const prior = recordUsageTurns.has(last) ? last.usage : undefined;
+        last.usage = prior
+          ? { inputTokens: prior.inputTokens + usage.inputTokens, outputTokens: prior.outputTokens + usage.outputTokens }
+          : usage;
+        recordUsageTurns.add(last);
+      }
       continue;
     }
 
@@ -475,6 +491,14 @@ export function promptOriginKind(origin: unknown): string | null {
   return typeof origin === 'string' ? origin : asString(asRecord(origin)?.kind);
 }
 
+/**
+ * 1.4 日志里 loop 正文与 append_message 回声的段落拼接口不同（\n\n vs \n）：
+ * 只用于「是不是同一段回答」的比较，归一空白；保留的正文仍是 loop 侧原文。
+ */
+function sameTextIgnoringWhitespace(a: string, b: string): boolean {
+  return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
+}
+
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((v) => (typeof v === 'string' ? v : '')).filter((s) => s !== '');
@@ -562,6 +586,10 @@ function extractUserInput(
  */
 const IGNORED_LOOP_EVENT = /^(?:llm|permission|plugin|token_counting|interaction)\./;
 
+function isIgnoredLoopEvent(loopType: string | null): boolean {
+  return loopType === 'step.begin' || (loopType !== null && IGNORED_LOOP_EVENT.test(loopType));
+}
+
 function processLoopEvent(
   event: Record<string, unknown>,
   turn: UnifiedTurn,
@@ -569,19 +597,22 @@ function processLoopEvent(
   onUnknownPart: (partType: string) => void,
   onUnknownEvent: (key: string) => void,
   pairing: ToolResultPairing,
+  recordUsageTurns: ReadonlySet<UnifiedTurn>,
 ): void {
   const loopType = asString(event.type);
   if (!loopType) {
     onUnknownEvent('（空类型）');
     return;
   }
-  if (loopType === 'step.begin' || IGNORED_LOOP_EVENT.test(loopType)) return;
+  if (isIgnoredLoopEvent(loopType)) return;
   const base = { timestamp, provider: 'kimi' as const };
 
   // 我们 build 把用量写在 step.end 的 usage 字段（最后一个 step 覆盖前一个）
   if (loopType === 'step.end') {
     const usage = usageFromRecord(asRecord(event.usage));
-    if (usage) turn.usage = usage;
+    // 同一轮已有 usage.record 时以它为准（信息层同口径）；没有时取最后一个 step.end，
+    // 写出侧把同一份用量挂在多个 step 上，逐条累加会翻倍。
+    if (usage && !recordUsageTurns.has(turn)) turn.usage = usage;
     return;
   }
 
