@@ -48,50 +48,88 @@ fn node_on_path() -> bool {
 /// Windows：优先 PATH（返回 "node" 交给 OS 解析），失败再查固定安装目录；
 /// 其它平台：保持 which / Homebrew / nvm 兜底。
 fn resolve_node() -> Result<PathBuf, String> {
+    let candidates = node_candidates();
+    if candidates.is_empty() {
+        return Err(if cfg!(target_os = "windows") {
+            "找不到 node，请安装 Node.js 或将其加入 PATH".into()
+        } else {
+            "找不到 node，请从终端启动 desktop:dev".into()
+        });
+    }
+    // 只按存在性取第一个候选会让 PATH 首位的旧 node 挡住 nvm / Homebrew 里的可用版本：
+    // 逐个校验版本，第一个满足 ≥22.13 的胜出。
+    pick_usable_node(candidates, ensure_node_version)
+}
+
+/// 按优先级收集 node 候选（去重）。Windows：PATH → Program Files → LOCALAPPDATA；
+/// 其它平台：which → Homebrew → nvm（语义版本降序）。
+fn node_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
     if cfg!(target_os = "windows") {
         if node_on_path() {
-            return Ok(PathBuf::from("node"));
+            push(PathBuf::from("node"));
         }
-        let mut cands: Vec<PathBuf> = vec!["C:\\Program Files\\nodejs\\node.exe".into()];
+        push(PathBuf::from("C:\\Program Files\\nodejs\\node.exe"));
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            cands.push(PathBuf::from(&local).join("Programs\\nodejs\\node.exe"));
+            push(PathBuf::from(&local).join("Programs\\nodejs\\node.exe"));
         }
-        for cand in cands {
-            if cand.exists() {
-                return Ok(cand);
-            }
-        }
-        return Err("找不到 node，请安装 Node.js 或将其加入 PATH".into());
+        return candidates;
     }
 
     if let Ok(out) = Command::new("which").arg("node").output() {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !p.is_empty() {
-                return Ok(PathBuf::from(p));
+                push(PathBuf::from(p));
             }
         }
     }
     for cand in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] {
         if PathBuf::from(cand).exists() {
-            return Ok(PathBuf::from(cand));
+            push(PathBuf::from(cand));
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("无法解析 HOME")?;
-    let nvm = home.join(".nvm/versions/node");
-    if let Ok(entries) = fs::read_dir(nvm) {
-        let mut vers: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        sort_node_version_dirs(&mut vers);
-        if let Some(bin) = vers
-            .into_iter()
-            .rev()
-            .map(|v| v.join("bin/node"))
-            .find(|p| p.exists())
-        {
-            return Ok(bin);
+    if let Some(home) = std::env::var_os("HOME") {
+        let nvm = PathBuf::from(home).join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(nvm) {
+            let mut vers: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            sort_node_version_dirs(&mut vers);
+            for bin in vers
+                .into_iter()
+                .rev()
+                .map(|v| v.join("bin/node"))
+                .filter(|p| p.exists())
+            {
+                push(bin);
+            }
         }
     }
-    Err("找不到 node，请从终端启动 desktop:dev".into())
+    candidates
+}
+
+/// 逐个候选跑版本校验，返回第一个可用的；全部不可用时返回第一条错误
+///（版本过低比「执行不了」更可操作，先到先得即可）。
+fn pick_usable_node(
+    candidates: Vec<PathBuf>,
+    mut check: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let mut first_error: Option<String> = None;
+    for candidate in candidates {
+        match check(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| "找不到 node，请安装 Node.js 或将其加入 PATH".into()))
 }
 
 /// nvm 目录按语义版本升序：字典序会把 `v9.11.2` 排在 `v22.13.0` 之后，`.rev()` 时优先选中旧版本。
@@ -619,7 +657,7 @@ fn write_launch_script(shell: &str, command: &str) -> Result<PathBuf, String> {
         "#!/bin/sh\nrm -f -- {p}\nexec {sh} -l -i -c {cmd}\n",
         p = sh_quote(&path.to_string_lossy()),
         sh = sh_quote(shell),
-        cmd = sh_quote(&format!("{command}; exec {shell}")),
+        cmd = sh_quote(&format!("{command}; exec {}", sh_quote(shell))),
     );
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -650,7 +688,8 @@ fn escape_applescript(s: &str) -> String {
 fn launch_kaku(cwd: &str, command: &str) -> Result<(), String> {
     let bin = kaku_cli().ok_or("找不到 Kaku.app（/Applications 或 ~/Applications）")?;
     let shell = login_shell();
-    let prog = format!("{command}; exec {shell}");
+    // 内层 exec 也要引用：-c 字符串由目标 shell 再解析一遍，含空白的 SHELL 会被切词。
+    let prog = format!("{command}; exec {}", sh_quote(&shell));
     let mut last_err = String::new();
     for sock in kaku_sockets() {
         if std::os::unix::net::UnixStream::connect(&sock).is_err() {
@@ -993,8 +1032,8 @@ mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
         codex_thread_url, is_plan_id, is_uuid, node_version_problem, open_args, parse_cli_json,
-        parse_node_version, run_open_command, sort_node_version_dirs, validate_terminal_text,
-        OpenPlatform, PathBuf,
+        parse_node_version, pick_usable_node, run_open_command, sort_node_version_dirs,
+        validate_terminal_text, OpenPlatform, Path, PathBuf,
     };
 
     #[test]
@@ -1147,6 +1186,34 @@ mod tests {
         assert!(node_version_problem((22, 13, 0)).is_none());
         assert!(node_version_problem((22, 14, 2)).is_none());
         assert!(node_version_problem((24, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn falls_back_to_a_later_node_candidate_when_the_first_is_too_old() {
+        // PATH 首位的旧 node 不能挡住 nvm / Homebrew 里的可用版本。
+        let candidates = vec![
+            PathBuf::from("/old/node"),
+            PathBuf::from("/good/node"),
+            PathBuf::from("/also-good/node"),
+        ];
+        let picked = pick_usable_node(candidates, |path| {
+            if path == Path::new("/old/node") {
+                Err("需要 Node ≥ 22.13（当前 18.20.0）".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(picked, PathBuf::from("/good/node"));
+
+        // 全部不可用：保留第一条真实错误，而不是吞成一句「找不到」。
+        let error =
+            pick_usable_node(vec![PathBuf::from("/old/node")], |_| Err("版本过低".into()))
+                .unwrap_err();
+        assert_eq!(error, "版本过低");
+
+        // 空候选：给出安装提示而不是 Ok。
+        assert!(pick_usable_node(Vec::new(), |_| Ok(())).is_err());
     }
 
     #[test]
