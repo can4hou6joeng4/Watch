@@ -2389,6 +2389,8 @@ async function cmdPrompt(
     // 取值已做 trim + 小写归一（`--profile " FULL "` 可用），所以这里只剩真正拼错的情况。
     usage(`--profile 只接受 ${PROMPT_PROFILES.join(' / ')}，收到: ${escapeControlChars(profileRaw ?? '')}`);
   }
+  // provider id 是注册表键，归一无损（与 switch / adopt / open / new 同一约定）。
+  if (provider !== undefined) provider = trimUserKey(provider);
   if (provider && !getAdapter(provider)) fail(json, unknownProviderMessage(provider));
 
   const diagnostics: string[] = [];
@@ -2915,6 +2917,8 @@ async function cmdInspect(
   cwdGiven = false,
 ): Promise<void> {
   if (!sessionId) usage('inspect 需要会话 id；先用 watch sessions / watch recent 找到它，例：watch inspect <session-id>');
+  // 与 prompt 同一约定：provider id 是注册表键，首尾空白归一无损。
+  if (provider !== undefined) provider = trimUserKey(provider);
   if (provider && !getAdapter(provider)) fail(json, unknownProviderMessage(provider));
 
   const diagnostics: string[] = [];
