@@ -2536,6 +2536,18 @@ export async function handoff(
       if (tipPresence.state === 'present' && tipPresence.isFile && isArchivedSessionPath(resolvedChainTipRef.filePath)) {
         archivedChainTip = resolvedChainTipRef;
       }
+      // 文件存在、可读、没归档，却不在本轮的扫描列表里：多半是 Agent 的数据目录设置变了
+      // （CLAUDE_CONFIG_DIR / CODEX_HOME / GROK_HOME / KIMI_CODE_HOME / PI_…）。不能落回
+      // 「请先在任一受支持的 Agent 里开聊」——会话明明还在，那句话会把人引去新开会话。
+      if (tipPresence.state === 'present' && tipPresence.isFile && !archivedChainTip && chainTipAdapter?.sharedSessionFile !== true) {
+        throw new HandoffSourceReadError(
+          `未发现原生会话；而链尾记录的 ${resolvedChainTipRef.provider} 会话 ${escapeControlChars(resolvedChainTipRef.sessionId)} 的文件仍然存在且可读（${escapeControlChars(resolvedChainTipRef.filePath)}），只是这一轮的扫描列表里没有它：` +
+            `多半是 ${resolvedChainTipRef.provider} 的数据目录设置变了（环境变量或默认目录），先确认它仍指向当初接上这条链时的目录再重试；` +
+            `也可以 watch open ${escapeControlChars(resolvedChainTipRef.sessionId)} 只读查看这条会话，或在原生 CLI 里新开一个会话`,
+          resolvedChainTipRef,
+          'unreadable',
+        );
+      }
     }
     // 反查到了新路径时不算零结果：交给下面的来源 / 只读分支处理，这里只对真正的零结果下结论
     if (!mtimeTip) {

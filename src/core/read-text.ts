@@ -12,6 +12,12 @@ import { escapeControlChars } from './display.js';
  */
 export async function readTextOrEmpty(filePath: string, label = '既有会话文件'): Promise<string> {
   try {
+    // 先判类型再读：FIFO 没有写端时 open 会永久阻塞（stat 本身不会）。stat 成功不代表能读。
+    // 目录仍交给 readFile 给出 EISDIR，保留既有的「该路径是目录，不是文件」分档。
+    const info = await stat(filePath);
+    if (!info.isFile() && !info.isDirectory()) {
+      throw new Error('不是普通文件（可能是命名管道 FIFO，打开会一直等待写端）');
+    }
     return await readFile(filePath, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
@@ -97,6 +103,23 @@ function decodeUtf8Head(bytes: Buffer): string {
 }
 
 /**
+ * 读取一个「应当是普通文件」的小文件；路径不是普通文件时拒绝，绝不 open。
+ *
+ * FIFO（命名管道）没有写端时 open 会永久阻塞：`summary.json` 这类元数据文件被同名管道占住，
+ * `sessions` / `open` / `prompt` 会全部挂起（第 695 轮审计实测）。`stat` 成功不代表是普通文件，
+ * 所以先判类型再 `readFile`；错误保留原始 errno，非普通文件抛中文说明（无 errno，调用方的
+ * `describePathReadFailureReason()` 会原样展示它）。
+ */
+export async function readRegularFileText(filePath: string): Promise<string> {
+  const info = await stat(filePath);
+  // 目录不在这里拒绝：交给 readFile 给出 EISDIR，错误分档与改动前一致。
+  if (!info.isFile() && !info.isDirectory()) {
+    throw new Error('不是普通文件（可能是命名管道 FIFO，打开会一直等待写端）');
+  }
+  return readFile(filePath, 'utf8');
+}
+
+/**
  * 流式逐行读取文本文件（含最后一行不以换行结尾的情况）。
  *
  * 为什么需要它：会话文件可以大到超过 V8 的字符串上限（约 512 MB），`readFile(path, 'utf8')`
@@ -109,6 +132,13 @@ function decodeUtf8Head(bytes: Buffer): string {
  * 不需要额外监听器（与 `createInterface` 同步用法不同）。
  */
 export async function* iterateFileLines(filePath: string): AsyncGenerator<string> {
+  // createReadStream 对 FIFO 的 open 会一直等到写端出现；先 stat 拒绝非普通文件，
+  // 错误形状与后续逐行读取失败一致（保留 errno，非普通文件给中文说明）。
+  // 目录放行：createReadStream 读它会给 EISDIR，保留既有的中文分档。
+  const info = await stat(filePath);
+  if (!info.isFile() && !info.isDirectory()) {
+    throw new Error(`不是普通文件（可能是命名管道 FIFO 或设备文件）：${escapeControlChars(filePath)}`);
+  }
   const stream = createReadStream(filePath, { encoding: 'utf8' });
   const rl = createInterface({ input: stream, crlfDelay: Infinity });
   try {

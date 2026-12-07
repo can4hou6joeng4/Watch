@@ -356,7 +356,11 @@ const WATCH_MARKER_TABLES = ['turn_events', 'switch_events', 'messages_fts', 'se
 
 function looksLikeWatchStore(tables: readonly string[]): boolean {
   const has = (name: string): boolean => tables.includes(name);
-  if (WATCH_MARKER_TABLES.some(has)) return true;
+  // 单张同名表不认领：`search_index` / `messages_fts` / `turn_events` 这类名字别的应用也可能用，
+  // 只凭一张就接管会把 Watch 的表建进别人的库并把对方库迁移坏（第 695 轮审计实测）。
+  // 真正的 Watch 库从 v1 起一次建出全部标记表；首次建库被中断只落下 0～1 张时宁可拒绝，
+  // 错误文案已给出「备份后挪走让它重建」的下一步，不能反过来赌它是我们的。
+  if (WATCH_MARKER_TABLES.filter(has).length >= 2) return true;
   // 半途建库可能只落下最初的几张表：三张同时出现才认领，单张 `sessions` 不够
   return has('sessions') && has('turns') && has('chains');
 }
@@ -444,7 +448,14 @@ function mapIndexedSessionRows(rows: IndexedSessionRow[]): IndexedSessionRecord[
  */
 function withPeekSearchIndex<T>(dbPath: string, run: (db: DatabaseSync) => T): T | null {
   if (!dbPath || dbPath === ':memory:') return null;
-  const head = readSqliteFileHead(dbPath);
+  let head: ReturnType<typeof readSqliteFileHead>;
+  try {
+    head = readSqliteFileHead(dbPath);
+  } catch {
+    // 这是只读补句，承诺「库不存在 / 读不出来都返回空」：符号链接成环（ELOOP）、I/O 错误等
+    // stat 失败不能让 watch prompt / inspect 整条命令失败（第 695 轮审计实测 ELOOP 原样冒出）。
+    return null;
+  }
   if (head.kind !== 'file' || head.size === 0 || !head.hasMagic) return null;
   if (head.userVersion > SCHEMA_VERSION) return null;
   const probe = probeSqliteTables(dbPath);
@@ -934,7 +945,9 @@ export class Store {
       for (const raw of opts.texts) {
         const clipped = clipCodePoints(raw.replace(/\s+/g, ' ').trim(), FTS_TEXT_LIMIT);
         if (clipped.truncated) truncatedTexts += 1;
-        if (clipped.text.length < 2) continue;
+        // 只跳过空文本。以前连 1 个字符的文本也跳过：trigram 的 MATCH 确实要 ≥3 字符，
+        // 但短查询走 searchShort 的 LIKE，索引里没有这一行就永远搜不到（第 695 轮审计）。
+        if (!clipped.text) continue;
         ins.run(clipped.text, opts.sessionId, opts.provider, opts.cwd, opts.filePath);
       }
       if (typeof opts.mtimeMs === 'number' && typeof opts.size === 'number') {
