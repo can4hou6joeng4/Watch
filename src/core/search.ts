@@ -1,7 +1,7 @@
 import { stat } from 'node:fs/promises';
 import { resolve as pathResolve } from 'node:path';
 import type { SearchHit, Store } from './store.js';
-import { describeStoreErrorReason } from './store.js';
+import { FTS_TEXT_LIMIT, describeStoreErrorReason } from './store.js';
 import type { UnifiedTurn } from './types.js';
 import type { ParseStats, ProviderAdapter } from '../providers/adapter.js';
 import type { EmptiedSession } from './session-coverage.js';
@@ -176,6 +176,11 @@ export async function reindexCwd(
     // 以及首个中断说明。两者随游标一起复用，文件没变时披露不能消失。
     let truncatedSessions = 0;
     let firstTruncatedNote = '';
+    // 单条文本超过 FTS_TEXT_LIMIT 时只索引前段：超出部分搜不到，必须像坏行一样披露，
+    // 且随游标复用（文件没变的下一次 search 不能又回到静默的「无结果」）。
+    let clippedSessions = 0;
+    let clippedTexts = 0;
+    let firstClippedPath = '';
     let unreadable = 0;
     let firstUnreadable = '';
     let occupied = 0;
@@ -209,13 +214,27 @@ export async function reindexCwd(
         continue;
       }
       const cached = stats.get(s.ref.sessionId);
-      if (cached && cached.filePath === s.ref.filePath && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      // truncatedTexts 为 NULL 的是 v10 之前的旧游标：截断事实未知，不能当作「没有截断」复用，
+      // 让它按新口径重新解析一次。
+      if (
+        cached &&
+        cached.truncatedTexts !== null &&
+        cached.filePath === s.ref.filePath &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.size === st.size
+      ) {
         // 文件没变，复用既有索引；坏行数也一起复用（v7 起记在游标行上）——不这么做的话，
         // 披露只会在「恰好触发重建索引」的那一条命令里出现一次，之后又变回静默的「无结果」
         if (cached.badLines > 0) {
           badLineSessions += 1;
           badLines += cached.badLines;
           firstBadLines ||= escapeControlChars(s.ref.filePath);
+        }
+        const cachedTruncated = cached.truncatedTexts ?? 0;
+        if (cachedTruncated > 0) {
+          clippedSessions += 1;
+          clippedTexts += cachedTruncated;
+          firstClippedPath ||= escapeControlChars(s.ref.filePath);
         }
         // 视图外记录数与坏行同理记在游标上：文件没变时不再核对，但披露不能消失。
         // 第 679 轮：回溯中断的说明也随游标复用——否则「文件没变」会把断链永久讲成干净旁支。
@@ -275,8 +294,9 @@ export async function reindexCwd(
         const bad = badScan.count;
         // 写索引与解析分开计：磁盘满 / 库只读时 `reindexSession` 会抛错，把它算进
         // 「解析失败」会让人去查会话文件，而会话文件一行都没坏——真问题在本地库这一侧
+        let truncatedTexts = 0;
         try {
-          store.reindexSession({
+          truncatedTexts = store.reindexSession({
             cwd,
             sessionId: s.ref.sessionId,
             provider: adapter.id,
@@ -286,7 +306,7 @@ export async function reindexCwd(
             size: st.size,
             badLines: bad,
             ...(outsideView ? { outsideView } : {}),
-          });
+          }).truncatedTexts;
         } catch (error) {
           writeFailed += 1;
           firstWriteError ||= describeStoreErrorReason(error);
@@ -297,6 +317,11 @@ export async function reindexCwd(
           badLineSessions += 1;
           badLines += bad;
           firstBadLines ||= escapeControlChars(s.ref.filePath);
+        }
+        if (truncatedTexts > 0) {
+          clippedSessions += 1;
+          clippedTexts += truncatedTexts;
+          firstClippedPath ||= escapeControlChars(s.ref.filePath);
         }
       } catch (error) {
         /* 单文件失败不阻断；不记录游标，下轮重试 */
@@ -326,6 +351,12 @@ export async function reindexCwd(
         `${adapter.id} 有 ${badLineSessions} 个会话的文件里有 ${badLines} 行无法解析（截断或损坏），` +
           `这些行的内容没有进索引，搜不到（首个：${firstBadLines}）——先确认该文件是否被截断，` +
           `可从备份恢复后重新 search`,
+      );
+    }
+    if (clippedSessions > 0) {
+      warnings?.push(
+        `${adapter.id} 有 ${clippedSessions} 个会话里有 ${clippedTexts} 条消息超过单条索引上限 ${FTS_TEXT_LIMIT} 字符，` +
+          `只有前段进了索引，超出部分搜不到（首个：${firstClippedPath}）`,
       );
     }
     if (badScanFailed > 0) {

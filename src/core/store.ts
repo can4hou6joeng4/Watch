@@ -85,7 +85,7 @@ export function chainsSameDirectoryHint(rows: ChainsElsewhere[]): string {
 }
 
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 const REQUIRED_TABLES = ['sessions', 'turns', 'switch_events', 'turn_events', 'chains', 'messages_fts', 'search_index'] as const;
 
 /**
@@ -104,7 +104,8 @@ export type IndexedOutsideView = {
   truncated?: string;
 };
 
-const FTS_TEXT_LIMIT = 8192;
+/** 单条文本进搜索索引时的码点上限；超出部分不索引，由 `truncated_texts` 游标披露 */
+export const FTS_TEXT_LIMIT = 8192;
 /** 搜索返回的命中上限；单个会话最多占 MAX_PER_SESSION 条，避免一场对话淹没其它会话 */
 const MAX_HITS = 40;
 /** 命中数撞到 MAX_HITS 只说明「至少这么多」：调用方据此披露结果被截断 */
@@ -307,7 +308,10 @@ export function isStoreError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   if (typeof code === 'string' && /^ERR_SQLITE_|^SQLITE_/.test(code)) return true;
   const raw = error instanceof Error ? error.message : String(error);
-  return /no such table|no such column|has no column named|not a database|malformed|disk I\/O error|unable to open database file|database is (locked|busy)/i.test(
+  // 消息兜底只认 SQLite 自己的原文（这些句子都以它开头）。不能用裸子串：链名、会话 id
+  // 等用户输入会被拼进业务错误，「链名已存在: malformed」命中 /malformed/ 后
+  // describeStoreOpenFailure() 会建议用户删掉 watch.db，而库其实完好。
+  return /^(?:no such table|no such column|[^:\n]+ has no column named|file is not a database|database disk image is malformed|disk I\/O error|unable to open database file|database is (?:locked|busy)|database table is locked)/i.test(
     raw,
   );
 }
@@ -546,6 +550,7 @@ export class Store {
       6: () => this.migrateV7(),
       7: () => this.migrateV8(),
       8: () => this.migrateV9(),
+      9: () => this.migrateV10(),
     };
     while (version < SCHEMA_VERSION) {
       const step = steps[version];
@@ -732,6 +737,18 @@ export class Store {
     this.db.exec("DELETE FROM search_index WHERE provider = 'pi'");
   }
 
+  private migrateV10(): void {
+    // v10: 单条文本超过 FTS_TEXT_LIMIT 时只索引前段，超出部分搜不到（`clipCodePoints()` 的
+    // truncated 以前被直接丢弃）。与 bad_lines / outside_view 同因：截断只在本轮重新解析时
+    // 发生，文件没变就复用游标，不落在游标上会让披露只在重建索引的那一次出现。
+    // 旧游标没有这个事实，列留 NULL 表示「未知」：search 的复用条件拒绝 NULL，让每条旧游标
+    // 在下次遇到时各自重建一次，而不是整表清空把无关 provider 的索引也逼着重读大文件。
+    const cols = this.db.prepare('PRAGMA table_info(search_index)').all() as { name: string }[];
+    if (!cols.some((c) => c.name === 'truncated_texts')) {
+      this.db.exec('ALTER TABLE search_index ADD COLUMN truncated_texts INTEGER');
+    }
+  }
+
   private migrateV3(): void {
     const ddl = (tokenizer: string) => `
       CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -902,7 +919,7 @@ export class Store {
     badLines?: number;
     /** `parse()` 的视图之外还有多少原生记录（这些记录没有进索引）；只在写游标时记录 */
     outsideView?: IndexedOutsideView;
-  }): void {
+  }): { truncatedTexts: number } {
     opts = { ...opts, cwd: normalizePath(opts.cwd) };
     // 先删后插：磁盘满 / 库只读时插到一半失败，旧索引已被删掉、游标也没更新，
     // 这一轮 search 就会少掉整整一条会话，而用户看到的只是「无结果」。
@@ -913,10 +930,12 @@ export class Store {
       const ins = this.db.prepare(
         'INSERT INTO messages_fts (text, session_id, provider, cwd, file_path) VALUES (?,?,?,?,?)',
       );
+      let truncatedTexts = 0;
       for (const raw of opts.texts) {
-        const text = clipCodePoints(raw.replace(/\s+/g, ' ').trim(), FTS_TEXT_LIMIT).text;
-        if (text.length < 2) continue;
-        ins.run(text, opts.sessionId, opts.provider, opts.cwd, opts.filePath);
+        const clipped = clipCodePoints(raw.replace(/\s+/g, ' ').trim(), FTS_TEXT_LIMIT);
+        if (clipped.truncated) truncatedTexts += 1;
+        if (clipped.text.length < 2) continue;
+        ins.run(clipped.text, opts.sessionId, opts.provider, opts.cwd, opts.filePath);
       }
       if (typeof opts.mtimeMs === 'number' && typeof opts.size === 'number') {
         this.recordIndexedSession(
@@ -928,9 +947,11 @@ export class Store {
           opts.size,
           opts.badLines ?? 0,
           opts.outsideView,
+          truncatedTexts,
         );
       }
       this.db.exec('COMMIT');
+      return { truncatedTexts };
     } catch (error) {
       this.rollbackQuietly();
       throw error;
@@ -1021,13 +1042,15 @@ export class Store {
     size: number,
     badLines = 0,
     outsideView?: IndexedOutsideView,
+    truncatedTexts = 0,
   ): void {
     this.db
       .prepare(
         `INSERT INTO search_index
            (cwd, provider, session_id, file_path, mtime_ms, size, bad_lines,
-            outside_view, outside_view_messages, outside_view_hint, outside_view_truncated)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            outside_view, outside_view_messages, outside_view_hint, outside_view_truncated,
+            truncated_texts)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(cwd, provider, session_id) DO UPDATE SET
            file_path = excluded.file_path,
            mtime_ms = excluded.mtime_ms,
@@ -1036,7 +1059,8 @@ export class Store {
            outside_view = excluded.outside_view,
            outside_view_messages = excluded.outside_view_messages,
            outside_view_hint = excluded.outside_view_hint,
-           outside_view_truncated = excluded.outside_view_truncated`,
+           outside_view_truncated = excluded.outside_view_truncated,
+           truncated_texts = excluded.truncated_texts`,
       )
       .run(
         this.normCwd(cwd),
@@ -1050,6 +1074,7 @@ export class Store {
         outsideView?.messages ?? 0,
         outsideView?.hint ?? '',
         outsideView?.truncated ?? '',
+        truncatedTexts,
       );
   }
 
@@ -1059,12 +1084,21 @@ export class Store {
     provider: string,
   ): Map<
     string,
-    { filePath: string; mtimeMs: number; size: number; badLines: number; outsideView?: IndexedOutsideView }
+    {
+      filePath: string;
+      mtimeMs: number;
+      size: number;
+      badLines: number;
+      outsideView?: IndexedOutsideView;
+      /** 超过单条索引上限、只索引了前段的文本条数；NULL = v10 之前的旧游标，未知 */
+      truncatedTexts: number | null;
+    }
   > {
     const rows = this.db
       .prepare(
         `SELECT session_id, file_path, mtime_ms, size, bad_lines,
-                outside_view, outside_view_messages, outside_view_hint, outside_view_truncated
+                outside_view, outside_view_messages, outside_view_hint, outside_view_truncated,
+                truncated_texts
          FROM search_index WHERE cwd=? AND provider=?`,
       )
       .all(this.normCwd(cwd), provider) as {
@@ -1077,6 +1111,7 @@ export class Store {
       outside_view_messages: number;
       outside_view_hint: string;
       outside_view_truncated: string;
+      truncated_texts: number | null;
     }[];
     return new Map(
       rows.map((row) => [
@@ -1086,6 +1121,7 @@ export class Store {
           mtimeMs: row.mtime_ms,
           size: row.size,
           badLines: row.bad_lines,
+          truncatedTexts: row.truncated_texts,
           ...(row.outside_view > 0
             ? {
                 outsideView: {
