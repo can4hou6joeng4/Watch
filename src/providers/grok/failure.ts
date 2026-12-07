@@ -102,7 +102,9 @@ function attributePendingRetries(counts: GrokFailureCounts, stop: string): void 
 export function readGrokTurnCompleted(update: Record<string, unknown>, counts: GrokFailureCounts): boolean {
   counts.turnCompletions += 1;
   const stop = typeof update.stop_reason === 'string' ? update.stop_reason : '';
-  if (stop) counts.lastStopReason = stop;
+  // 每条 turn_completed 都重写，缺字段要清空而不是沿用上一轮：否则更早一次的失败会被
+  // 说成「最后一轮以失败结束」，tailFailure 也跟着错。
+  counts.lastStopReason = stop;
   // 重试按「出现在哪条 turn_completed 之前」归属到轮次（第 256 轮）。
   attributePendingRetries(counts, stop);
   if (stop === 'error') {
