@@ -691,9 +691,16 @@ export function claudeCarriedBashTimeout(event: ProcessEvent, value: unknown): n
  * 且不超过 2147483.647 秒（`MAX_TIMEOUT_MS` 2^31−1 毫秒）。Claude 来源的毫秒值 ÷ 1000
  * 换算成秒（Claude 的上限 600000 毫秒 → 600 秒，必在 Pi 值域内）；其余来源不换算。
  */
+/** pi-ai bash schema 的超时上限（秒）：`MAX_TIMEOUT_MS` 2^31−1 毫秒。 */
+export const PI_BASH_MAX_TIMEOUT_SECONDS = 2147483.647;
+
 export function piBashTimeoutFromClaude(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined;
-  return value / 1000;
+  const seconds = value / 1000;
+  // 超出 Pi 上限的值不能写出：pi-ai 的 resolveTimeoutMs() 对超限值直接抛
+  // `Invalid timeout: maximum is 2147483.647 seconds`，该工具调用一旦执行就失败。
+  if (seconds > PI_BASH_MAX_TIMEOUT_SECONDS) return undefined;
+  return seconds;
 }
 
 /**
@@ -1186,7 +1193,7 @@ export function countBashControlLoss(
   let workdirs = 0;
   let timeouts = 0;
   let backgrounds = 0;
-  if (id !== 'codex' && id !== 'claude') return { workdirs, timeouts, backgrounds };
+  if (id !== 'codex' && id !== 'claude' && id !== 'pi') return { workdirs, timeouts, backgrounds };
   for (const turn of turns) {
     for (const event of turn.events ?? []) {
       if (event.kind !== 'tool_call') continue;
@@ -1199,6 +1206,10 @@ export function countBashControlLoss(
         if (hasBashTimeout(obj)) timeouts += 1;
         if (BASH_BACKGROUND_KEYS.some((key) => obj[key] === true)) backgrounds += 1;
         if (typeof obj.workdir === 'string' && obj.workdir.trim() && !usableBashWorkdir(obj.workdir)) workdirs += 1;
+      } else if (id === 'pi') {
+        // Pi 的 bash 超时以秒计：只有 Claude 来源的毫秒值会被换算，换算不了（越界）就是损失。
+        if (event.provider !== 'claude' || name !== 'Bash') continue;
+        if (hasBashTimeout(obj) && piBashTimeoutFromClaude(obj.timeout) === undefined) timeouts += 1;
       } else {
         if (toClaudeToolName(name) !== 'Bash') continue;
         if (typeof obj.workdir === 'string' && obj.workdir.trim()) workdirs += 1;
@@ -1227,7 +1238,9 @@ export function describeBashControlLoss(
   const display = escapeControlChars(target.displayName);
   const reason = id === 'codex'
     ? `${display} 的 exec 脚本用 tools.exec_command 重建，它没有超时 / 后台字段（yield_time_ms 只是等待窗口），工作目录只带绝对路径`
-    : `${display} 的 Bash 入参没有工作目录字段，超时只保留能确认单位的毫秒值（Claude 来源按原值、Pi 来源按秒换算，范围 1000–600000），其它来源的单位或越界值无法确认`;
+    : id === 'pi'
+      ? `${display} 的 bash 超时以秒计、上限 ${PI_BASH_MAX_TIMEOUT_SECONDS} 秒，Claude 来源的毫秒值换算后越界时会被丢弃（pi-ai 会直接拒绝超限值）`
+      : `${display} 的 Bash 入参没有工作目录字段，超时只保留能确认单位的毫秒值（Claude 来源按原值、Pi 来源按秒换算，范围 1000–600000），其它来源的单位或越界值无法确认`;
   return (
     `来源会话有 ${parts.join('、')}不会随这次交接写进目标：${reason}；` +
     `这些调用的命令本身照常写入，需要当时的执行条件时请回来源会话核对`

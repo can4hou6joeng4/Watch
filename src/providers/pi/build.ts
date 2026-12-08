@@ -226,7 +226,15 @@ export function piToolArguments(ev: ProcessEvent): { record: Record<string, unkn
   const wrapped = toolInputAsRecord(ev.input, 'input');
   if (wrapped.wrapped || ev.provider !== 'claude' || ev.name !== 'Bash') return wrapped;
   const timeout = piBashTimeoutFromClaude(wrapped.record.timeout);
-  if (timeout === undefined) return wrapped;
+  if (timeout === undefined) {
+    // 数值超时换算不了（越界 / 非正）：丢掉这个键，别把 Claude 的毫秒原值当秒写出，
+    // 否则 Pi 的 resolveTimeoutMs() 会直接拒绝该调用。损失由 describeBashControlLoss 计数。
+    if (typeof wrapped.record.timeout === 'number') {
+      const { timeout: _dropped, ...rest } = wrapped.record;
+      return { record: rest, wrapped: false };
+    }
+    return wrapped;
+  }
   return { record: { ...wrapped.record, timeout }, wrapped: false };
 }
 
