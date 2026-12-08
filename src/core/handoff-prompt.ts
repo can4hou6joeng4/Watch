@@ -588,6 +588,18 @@ function closeOpenBlocks(body: string[]): string[] {
   // 缩进代码只在空行或块级结构之后开始：普通段落的续行即使缩进 4 格仍是段落（CommonMark）。
   let indentedCode = false;
   let paragraph = false;
+  // CommonMark 的 HTML 块（类型 1–7）：块级标签 / 注释等开头的行之后，直到空行都是原始 HTML。
+  // 块内的 4 格缩进行是 HTML 续行而不是缩进代码，块内的 `<details>` / 注释照常结算（第 706 轮）。
+  let htmlBlock = false;
+  const htmlBlockStart =
+    /^ {0,3}(?:<!--|<\?|<![A-Za-z]|<!\[CDATA\[)/;
+  const htmlBlockTag =
+    /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i;
+  // 类型 7：任意完整标签（开标签可带属性）独占一行。
+  const htmlBlockLoneTag =
+    /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+  const startsHtmlBlock = (s: string): boolean =>
+    htmlBlockStart.test(s) || htmlBlockTag.test(s) || htmlBlockLoneTag.test(s);
   // 列表容器的内容缩进栈。CommonMark 先处理容器块：列表项的内容行至少缩进到内容列，
   // 代码块没有 lazy 延续，所以围栏是否随容器结束只取决于它开在哪一层列表项里。
   // 顶层围栏的缩进只是开围栏自身的缩进，不是容器，不能当边界。
@@ -647,6 +659,16 @@ function closeOpenBlocks(body: string[]): string[] {
       paragraph = line.trim() !== '' && !startsBlock(line);
       continue;
     }
+    if (htmlBlock) {
+      // HTML 块延续到空行；里面的缩进行是原始 HTML，标签与注释仍要结算。
+      if (line.trim() === '') {
+        htmlBlock = false;
+        paragraph = false;
+        continue;
+      }
+      countTags(scanComments(stripCodeSpans(line)));
+      continue;
+    }
     const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       // 容器结束（引用深度变小 / 列表内容缩进不够）时围栏也随之结束：这一行按普通行重新
@@ -697,6 +719,7 @@ function closeOpenBlocks(body: string[]): string[] {
     }
     // 行内的 HTML 注释段先剥离，剩下的可见文本才参与标签计数
     countTags(scanComments(stripCodeSpans(line)));
+    if (startsHtmlBlock(line)) htmlBlock = true;
     paragraph = line.trim() !== '' && !startsBlock(line);
   }
   // 顺序先内后外：`<!--` 到 `-->` 之间的一切（包括 `</details>`）都会被当成注释文本，
