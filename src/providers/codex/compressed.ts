@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import type { Transform } from 'node:stream';
 import * as zlib from 'node:zlib';
 import { escapeControlChars } from '../../core/display.js';
@@ -126,6 +127,12 @@ async function* linesWithOffsets(chunks: AsyncIterable<Buffer>, acceptBareCr = f
 /** 按实际字节位置读取祖先；不会从已解码的字符串反推源文件长度。 */
 export async function* iterateRolloutLinesWithOffsets(filePath: string): AsyncGenerator<RolloutLinePosition> {
   if (!isCompressedRolloutPath(filePath)) {
+    // 与 iterateFileLines 同口径：FIFO / 设备文件不能交给 createReadStream（open 会永久阻塞）。
+    // stat 失败时不抢先改写错误，交给流保持原有 errno 语义。
+    const info = await stat(filePath).catch(() => null);
+    if (info && !info.isFile()) {
+      throw new Error(`不是普通文件（可能是命名管道 FIFO 或设备文件），拒绝读取：${escapeControlChars(filePath)}`);
+    }
     const stream = createReadStream(filePath);
     try {
       yield* linesWithOffsets(stream, true);

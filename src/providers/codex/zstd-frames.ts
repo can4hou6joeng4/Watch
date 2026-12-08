@@ -1,6 +1,8 @@
 import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { PassThrough, Readable, type Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { escapeControlChars } from '../../core/display.js';
 
 /**
  * zstd 帧拼接解码（第 674 轮）。
@@ -152,6 +154,18 @@ export async function* decodeZstdFrames(
   filePath: string,
   factory: () => Transform,
 ): AsyncGenerator<Buffer> {
+  // FIFO / 设备文件在 open 上会永久阻塞或无限读入，必须先判类型（与 read-text.ts 同口径）。
+  // stat 本身失败时不抢先改写错误：交给 createReadStream 保持原有 errno 语义。
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) {
+      throw new ZstdFrameStructureError(
+        `不是普通文件（可能是命名管道 FIFO 或设备文件），拒绝读取：${escapeControlChars(filePath)}`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof ZstdFrameStructureError) throw error;
+  }
   const source = createReadStream(filePath);
   const reader = new ByteSource(source);
   try {
