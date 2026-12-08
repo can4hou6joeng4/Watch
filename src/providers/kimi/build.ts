@@ -835,7 +835,9 @@ function eventToWireLines(ev: ProcessEvent, turnId: string, stepUuid: string, ti
           step: 1,
           stepUuid,
           toolCallId: callId,
-          name: ev.name ?? 'tool',
+          // 空名归一为 tool：parser 的 asString 拒绝空串并把调用当「缺少 name」丢弃，
+          // 只写空名会让写后校验的 tool_call 计数永远对不上（与 Codex / OpenCode 同一处理）。
+          name: ev.name || 'tool',
           args: ev.input ?? {},
         },
         time: t,
@@ -870,7 +872,8 @@ function eventToWireLines(ev: ProcessEvent, turnId: string, stepUuid: string, ti
  * 写后校验的期望：Kimi 的 `args` 接受任意 JSON 值，写入用 `ev.input ?? {}`，回读原样返回。
  */
 export function expectKimiToolCall(ev: ProcessEvent): { name: unknown; input: unknown } {
-  return { name: ev.name ?? 'tool', input: ev.input ?? {} };
+  // 与写出侧同一归一：空名写成 tool，回读也是 tool。
+  return { name: ev.name || 'tool', input: ev.input ?? {} };
 }
 
 export async function importTurnsToKimi(

@@ -155,7 +155,9 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
       const extracted = extractUserInput(r, timestamp);
       if (extracted === null) continue;
       const normalized = normalizeUserText(extracted.text);
-      if (normalized === null) continue;
+      // '' 与 null 同等处理：写后校验的期望投影（core/verify.ts 的 expectNormalizedUserText）
+      // 对 falsy 文本整轮丢弃，保留空轮会让合法写入被自己的 round-trip 判成轮数不一致。
+      if (!normalized) continue;
       sawTurnPrompt = true;
       promptUserTexts.add(normalized);
       turns.push({
@@ -211,7 +213,7 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
         continue;
       }
       const normalized = normalizeUserText(text);
-      if (normalized === null) continue;
+      if (!normalized) continue;
       turns.push({ role: 'user', text: normalized, timestamp });
       tailEventSeq += 1;
       state = 'user';
