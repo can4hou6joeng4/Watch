@@ -20,9 +20,9 @@ function collectStrings(value, out, translatable, key, parent, cellIndex) {
   if (typeof value === 'string') {
     if (value) {
       out.add(value);
-      // 结构性取值（slug / type / tone / url、代码块的 language、行数组的结构列）翻译时原样保留，
-      // 不应要求语言包为它们建条目（第 708 轮审计：改来源 URL 或新增代码块就让所有默认语言失败）
-      if (!isStructuralKey(key, parent, cellIndex)) translatable.add(value);
+      // 结构性取值（slug / type / tone / url、代码块的 language、行数组的结构列、语言标签与来源日期）
+      // 翻译时原样保留，不应要求语言包为它们建条目（第 708 / 712 轮审计）
+      if (!isStructuralKey(key, parent, cellIndex, value)) translatable.add(value);
     }
     return;
   }

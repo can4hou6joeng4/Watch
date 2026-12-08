@@ -40,11 +40,21 @@ const STRUCTURAL_CELLS = new Map([
 
 const isStructuralCell = (key, cellIndex) => cellIndex !== undefined && STRUCTURAL_CELLS.get(key)?.has(cellIndex) === true;
 
-export const isStructuralKey = (key, parent, cellIndex) =>
-  STRUCTURAL_KEYS.has(key) || (key === 'language' && parent?.type === 'code') || isStructuralCell(key, cellIndex);
+// 语言标签与 ISO 日期是标识而不是文案：`content.lang` 进 `<html lang>`，指南来源的
+// `sources[].accessed` 是访问日期。按 key + 值形状判定，而不是全局豁免 key 名
+// （第 708 轮：`language` 在代码块里是标识、在语言菜单里是标题）。
+const LANG_TAG = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+export const isStructuralKey = (key, parent, cellIndex, value) =>
+  STRUCTURAL_KEYS.has(key)
+  || (key === 'language' && parent?.type === 'code')
+  || (key === 'lang' && typeof value === 'string' && LANG_TAG.test(value))
+  || (key === 'accessed' && typeof value === 'string' && ISO_DATE.test(value))
+  || isStructuralCell(key, cellIndex);
 
 const mapValue = (value, dictionary, locale, key, parent, cellIndex) => {
-  if (typeof value === 'string') return isStructuralKey(key, parent, cellIndex) ? value : mapString(value, dictionary, locale);
+  if (typeof value === 'string') return isStructuralKey(key, parent, cellIndex, value) ? value : mapString(value, dictionary, locale);
   if (Array.isArray(value)) {
     return value.map((item) =>
       Array.isArray(item)
