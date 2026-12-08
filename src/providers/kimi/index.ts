@@ -272,7 +272,7 @@ export async function findKimiSessionById(
       throw new SessionLookupFailureError(
         'incomplete',
         `Kimi 会话索引 ${escapeControlChars(idxFile)} 里有 ${unparsable} 行无法解析，磁盘上还有 ${missingLocations} 个位置读不出来` +
-          `（里面可能正有会话 ${sessionId}）：${escapeControlChars(disk.rootFault ?? disk.faults[0]!)}；` +
+          `（里面可能正有会话 ${escapeControlChars(sessionId)}）：${escapeControlChars(disk.rootFault ?? disk.faults[0]!)}；` +
           '无法确认这个会话是否存在——先确认索引能否从备份恢复、这些位置能否恢复可读性，再重试',
       );
     }

@@ -240,6 +240,17 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
         });
         continue;
       }
+      // step.end 只带用量与步骤标记，本身不是对话内容：它不能建空助手轮（写出侧会跳过
+      // 无正文无事件的轮次，round-trip 失败），也不能推进 tailEventSeq / 把 state 推到
+      // assistant，否则其后 turn.ended 的失败标记会被这个空轮藏掉（第 708 轮审计）。
+      // 但用量仍要挂上：已有助手轮且没有 usage.record 时取最后一个 step.end（写出侧把
+      // 同一份用量挂在多个 step 上，逐条累加会翻倍）；没有助手轮就没有载体，宁可不挂。
+      if (event.type === 'step.end') {
+        const usage = usageFromRecord(asRecord(event.usage));
+        const last = turns.at(-1);
+        if (usage && last?.role === 'assistant' && !recordUsageTurns.has(last)) last.usage = usage;
+        continue;
+      }
       // 已知内部事件（step.begin / llm.* / permission.* …）不带对话内容：不能为它们
       // 建空助手轮、也不能推进 tailEventSeq，否则 turn.ended 的失败标记会被这个空轮
       // 藏掉（第 692 轮审计：step.begin + turn.ended(cancelled) 不再报尾部中止）。
@@ -263,7 +274,6 @@ export async function parseKimiSession(ref: SessionRef): Promise<UnifiedTurn[]> 
         },
         (key) => unknownLoopEvents.set(key, (unknownLoopEvents.get(key) ?? 0) + 1),
         pairing,
-        recordUsageTurns,
       );
       if (event.type === 'content.part' && asRecord(event.part)?.type === 'text') loopTextTurns.add(last);
       continue;
@@ -583,7 +593,7 @@ function extractUserInput(
 /**
  * 已知但不需要搬运的 loop 事件族：llm.* 是模型流式增量、permission / plugin /
  * token_counting / interaction 是客户端内部状态，逐条计数会在每个正常会话上产生假披露。
- * step.begin 是 Watch 自己写出的步骤标记（step.end 由下面读取用量）。其余类型一律进入
+ * step.begin 是 Watch 自己写出的步骤标记（step.end 在调用方只挂用量、不建轮）。其余类型一律进入
  * 一次性聚合披露；新增已知内部类型时在这里补，不要靠“反正也没人看”静默跳过。
  */
 const IGNORED_LOOP_EVENT = /^(?:llm|permission|plugin|token_counting|interaction)\./;
@@ -599,7 +609,6 @@ function processLoopEvent(
   onUnknownPart: (partType: string) => void,
   onUnknownEvent: (key: string) => void,
   pairing: ToolResultPairing,
-  recordUsageTurns: ReadonlySet<UnifiedTurn>,
 ): void {
   const loopType = asString(event.type);
   if (!loopType) {
@@ -608,15 +617,6 @@ function processLoopEvent(
   }
   if (isIgnoredLoopEvent(loopType)) return;
   const base = { timestamp, provider: 'kimi' as const };
-
-  // 我们 build 把用量写在 step.end 的 usage 字段（最后一个 step 覆盖前一个）
-  if (loopType === 'step.end') {
-    const usage = usageFromRecord(asRecord(event.usage));
-    // 同一轮已有 usage.record 时以它为准（信息层同口径）；没有时取最后一个 step.end，
-    // 写出侧把同一份用量挂在多个 step 上，逐条累加会翻倍。
-    if (usage && !recordUsageTurns.has(turn)) turn.usage = usage;
-    return;
-  }
 
   if (loopType === 'content.part') {
     const part = asRecord(event.part);
