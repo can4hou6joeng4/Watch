@@ -1,13 +1,18 @@
 import type { SessionRef, TokenUsage } from '../../core/types.js';
 import { describeSessionReadFailure } from '../../core/read-text.js';
-import { iterateRolloutLines } from './compressed.js';
+import { CodexLineageReader, resolveCodexLineage, scanCodexRolloutHeader } from './lineage.js';
 
 export async function codexSessionUsage(ref: SessionRef): Promise<TokenUsage | null> {
   let last: TokenUsage | null = null;
   try {
     // 逐行流式读取：整份 `readFile` 在超过 V8 字符串上限（约 512 MB）时抛 `Invalid string length`，
     // 那会把「读不出来」和「这家没有用量」混成一档（这里统一翻成读取失败，交给调用方披露）
-    for await (const line of iterateRolloutLines(ref.filePath)) {
+    // 分页历史（第 672 轮）：链尾文件只带自己的增量，更早的 token_count 在祖先分片里。
+    // 只读 ref.filePath 会把祖先的累计用量静默丢掉，报成「这条会话没有用量数据」（第 712 轮）。
+    const scanned = await scanCodexRolloutHeader(ref.filePath);
+    const lineage = await resolveCodexLineage(ref.filePath, scanned.header);
+    const reader = new CodexLineageReader(lineage, scanned.rest ?? undefined);
+    for await (const line of reader.lines()) {
       if (!line.trim()) continue;
       let parsed: unknown;
       try {
@@ -26,6 +31,12 @@ export async function codexSessionUsage(ref: SessionRef): Promise<TokenUsage | n
       const total = info?.total_token_usage ?? payload?.total_token_usage;
       const u = pick(total);
       if (u) last = u;
+    }
+    // 分片没读全、又一条 token_count 都没读到：不能把「没读完」讲成「没有用量数据」。
+    // 已经有累计值时不拒绝（total 是累计数，读到的最后一条是真实下界），但没读到必须让
+    // 调用方记成读取失败而不是 0 用量（sessionUsage 没有 warnings 通道）。
+    if (reader.issues.length > 0 && last === null) {
+      throw new Error(`Codex 分片历史没有完整并入（${reader.issues.length} 处），无法确认这条会话的用量`);
     }
   } catch (error) {
     // 读不出来不等于「这家原生没有 usage 字段」：交给调用方按原因披露（chainUsage / open 都会写进 warnings）
