@@ -4236,7 +4236,15 @@ async function main(): Promise<void> {
     const rest = process.argv.slice(2);
     for (let i = 0; i < rest.length; i += 1) {
       const token = rest[i]!;
-      if (token === '--') break;
+      if (token === '--') {
+        // `--` 之后全是位置参数，第一个就是命令名（与 parseArgs 一致）：
+        // `watch -- import-codex list` 也必须分派，不能因为分隔符落在命令前就报未知命令。
+        if (rest[i + 1] === 'import-codex') {
+          await runImportCodex([...rest.slice(0, i), ...rest.slice(i + 2)]);
+          return;
+        }
+        break;
+      }
       if (token.startsWith('-') && token !== '-') {
         // 取值选项的下一个 token 是值，不是命令名（`--chain import-codex` 不能当成子命令）
         if (!token.includes('=') && VALUE_FLAGS.includes(token.slice(2))) i += 1;
