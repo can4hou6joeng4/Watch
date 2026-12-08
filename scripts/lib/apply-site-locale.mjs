@@ -28,12 +28,30 @@ const mapString = (value, dictionary, locale) => {
 // （第 708 轮审计：按 key 名全局豁免让 9 种语言的菜单标题回落英文）。
 const STRUCTURAL_KEYS = new Set(['slug', 'type', 'tone', 'url']);
 
-export const isStructuralKey = (key, parent) =>
-  STRUCTURAL_KEYS.has(key) || (key === 'language' && parent?.type === 'code');
+// 行数组里的结构列：这些值不是文案，而是渲染用的标识。
+// mechanismItems 每行是 [icon 名, 标题, 正文]（build-site 直接拼 /icons.svg#<名>）；
+// paths 每行是 [路径, 入口, 证据, 分类, 状态]（分类同时是 data-category、徽章颜色与筛选键）。
+// 语言包会把它们当普通词收录（de.json 里 search / limited 本就是独立键），译走后图标消失、
+// 徽章变色、筛选一行不剩，而 site:locales 与 site:build 都不报错。
+const STRUCTURAL_CELLS = new Map([
+  ['mechanismItems', new Set([0])],
+  ['paths', new Set([3])],
+]);
 
-const mapValue = (value, dictionary, locale, key, parent) => {
-  if (typeof value === 'string') return isStructuralKey(key, parent) ? value : mapString(value, dictionary, locale);
-  if (Array.isArray(value)) return value.map((item) => mapValue(item, dictionary, locale, key, parent));
+const isStructuralCell = (key, cellIndex) => cellIndex !== undefined && STRUCTURAL_CELLS.get(key)?.has(cellIndex) === true;
+
+export const isStructuralKey = (key, parent, cellIndex) =>
+  STRUCTURAL_KEYS.has(key) || (key === 'language' && parent?.type === 'code') || isStructuralCell(key, cellIndex);
+
+const mapValue = (value, dictionary, locale, key, parent, cellIndex) => {
+  if (typeof value === 'string') return isStructuralKey(key, parent, cellIndex) ? value : mapString(value, dictionary, locale);
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      Array.isArray(item)
+        // 行数组：外层下标是行号，只有内层下标是列位置
+        ? item.map((cell, column) => mapValue(cell, dictionary, locale, key, parent, column))
+        : mapValue(item, dictionary, locale, key, parent));
+  }
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value).map(([childKey, item]) => [childKey, mapValue(item, dictionary, locale, childKey, value)]));
   }
@@ -51,6 +69,12 @@ export function loadLocaleDictionary(file) {
   const dictionary = JSON.parse(readFileSync(file, 'utf8'));
   if (!dictionary || typeof dictionary !== 'object' || Array.isArray(dictionary)) {
     throw new Error(`translation file is not an object: ${file}`);
+  }
+  // 空串 / null 以前会被 mapString 原样返回：页面静默变空白，或者在下游的
+  // `t.updated.includes(...)` 处炸成 TypeError（把缺翻译伪装成代码崩溃）。
+  const bad = Object.entries(dictionary).filter(([, value]) => typeof value !== 'string' || value.trim() === '');
+  if (bad.length) {
+    throw new Error(`translation file has ${bad.length} empty or non-string entries (first: ${JSON.stringify(bad[0][0])}): ${file}`);
   }
   return dictionary;
 }

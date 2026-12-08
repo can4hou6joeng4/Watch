@@ -90,6 +90,9 @@ for (const locale of Object.keys(publishedLocales)) {
   content[locale] = { ...translateContent(content.en, dictionary, locale), lang: publishedLocales[locale].hreflang };
 }
 const guides = authoredGuides.map((guide) => {
+  // 草稿不渲染（页面清单、首页索引与页脚都只取 published），也不能因为缺一条草稿译文
+  // 让整轮构建在 translateGuideLocale 里抛错。
+  if (guide.status !== 'published') return guide;
   const localized = { ...guide.locales };
   for (const locale of Object.keys(publishedLocales)) {
     if (authoredLocales.has(locale)) continue;

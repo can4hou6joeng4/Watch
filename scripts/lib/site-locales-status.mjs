@@ -16,18 +16,24 @@ export const CHROME_FALLBACK = new Set([
   'Return to Watch Home', 'Download Watch Desktop',
 ]);
 
-function collectStrings(value, out, translatable, key, parent) {
+function collectStrings(value, out, translatable, key, parent, cellIndex) {
   if (typeof value === 'string') {
     if (value) {
       out.add(value);
-      // 结构性取值（slug / type / tone / url、代码块的 language）翻译时原样保留，
+      // 结构性取值（slug / type / tone / url、代码块的 language、行数组的结构列）翻译时原样保留，
       // 不应要求语言包为它们建条目（第 708 轮审计：改来源 URL 或新增代码块就让所有默认语言失败）
-      if (!isStructuralKey(key, parent)) translatable.add(value);
+      if (!isStructuralKey(key, parent, cellIndex)) translatable.add(value);
     }
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out, translatable, key, parent);
+    for (const item of value) {
+      if (Array.isArray(item)) {
+        for (const [column, cell] of item.entries()) collectStrings(cell, out, translatable, key, parent, column);
+      } else {
+        collectStrings(item, out, translatable, key, parent);
+      }
+    }
     return;
   }
   if (value && typeof value === 'object') {
@@ -38,6 +44,9 @@ function collectStrings(value, out, translatable, key, parent) {
 /**
  * 英文源串全集：首页等内容取 `content.en`，指南取每个 `guide.locales.en`（与 build-site 一致）。
  * 同时返回每句所属的指南 id，方便报告里按指南分组。
+ *
+ * 只收已发布指南：草稿不会被渲染，它的英文段落在语言包里本就不该有译文；
+ * 全量收集会让默认发布语言因「缺一条草稿文案」而拒绝构建（第 711 轮审计）。
  */
 export function collectEnglishStrings(contentEn, guideList) {
   const strings = new Set();
@@ -46,6 +55,7 @@ export function collectEnglishStrings(contentEn, guideList) {
   collectStrings(contentEn, strings, translatable);
   const owner = new Map();
   for (const guide of guideList) {
+    if (guide.status !== 'published') continue;
     const own = new Set();
     const ownTranslatable = new Set();
     collectStrings(guide.locales.en, own, ownTranslatable);
@@ -107,8 +117,10 @@ export function localeTokenIssues(dictionary) {
 
 /** 一个语言包相对英文源的缺口：缺哪些源串（按指南分组）、以及孤儿键 */
 export function localeGaps(dictionary, english) {
-  // 只要求翻译真正会被翻译的源串：结构性取值 mapValue 原样保留，语言包不为它们建条目
-  const missing = [...english.translatable].filter((text) => !CHROME_FALLBACK.has(text) && !Object.hasOwn(dictionary, text));
+  // 只要求翻译真正会被翻译的源串：结构性取值 mapValue 原样保留，语言包不为它们建条目。
+  // 键存在还不够：空串 / null 会被 mapString 原样返回，页面静默变空白或在下游抛 TypeError。
+  const hasUsable = (text) => Object.hasOwn(dictionary, text) && typeof dictionary[text] === 'string' && dictionary[text].trim() !== '';
+  const missing = [...english.translatable].filter((text) => !CHROME_FALLBACK.has(text) && !hasUsable(text));
   const orphans = Object.keys(dictionary).filter((key) => !english.strings.has(key));
   const byGuide = new Map();
   for (const text of missing) {
