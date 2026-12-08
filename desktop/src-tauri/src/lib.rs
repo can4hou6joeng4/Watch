@@ -49,17 +49,57 @@ fn node_on_path() -> bool {
 /// 其它平台：保持 which / Homebrew / nvm 兜底。
 fn resolve_node() -> Result<PathBuf, String> {
     let candidates = node_candidates();
-    if candidates.is_empty() {
+    let first = if candidates.is_empty() {
         // 打包版没有「desktop:dev」可启动：这里只能给用户能照做的安装建议。
-        return Err(if cfg!(target_os = "windows") {
-            "找不到 node，请安装 Node.js 22.13 或更高版本，或将其加入 PATH".into()
+        Err(if cfg!(target_os = "windows") {
+            "找不到 node，请安装 Node.js 22.13 或更高版本，或将其加入 PATH".to_string()
         } else {
-            "找不到 node，请安装 Node.js 22.13 或更高版本（Homebrew / nvm 均可），并确保它在 PATH 中".into()
-        });
+            "找不到 node，请安装 Node.js 22.13 或更高版本（Homebrew / nvm 均可），并确保它在 PATH 中".to_string()
+        })
+    } else {
+        // 只按存在性取第一个候选会让 PATH 首位的旧 node 挡住 nvm / Homebrew 里的可用版本：
+        // 逐个校验版本，第一个满足 ≥22.13 的胜出。
+        pick_usable_node(candidates, ensure_node_version)
+    };
+    if first.is_ok() {
+        return first;
     }
-    // 只按存在性取第一个候选会让 PATH 首位的旧 node 挡住 nvm / Homebrew 里的可用版本：
-    // 逐个校验版本，第一个满足 ≥22.13 的胜出。
-    pick_usable_node(candidates, ensure_node_version)
+    // Finder / Dock 启动的 GUI 进程只有 launchd 的最小 PATH：fnm / Volta / asdf 装的 node
+    // 只在登录 shell 的 PATH 里（run_cli_json 稍后注入给 tsx 子进程的也正是它）。定位 node
+    // 必须与子进程的 PATH 同源，否则用户明明装着 Node 却拿到安装提示。只在失败路径上探一次；
+    // 仍失败时返回第一次的错误（版本过低比「找不到」更可操作）。
+    if !cfg!(target_os = "windows") {
+        if let Some(path) = shell_path() {
+            let extra = node_candidates_in_path(path, |candidate| candidate.is_file());
+            if !extra.is_empty() {
+                if let Ok(node) = pick_usable_node(extra, ensure_node_version) {
+                    return Ok(node);
+                }
+            }
+        }
+    }
+    first
+}
+
+/// 从一条 PATH 字符串里收集 node 候选（去重）。
+/// 登录 shell 的 PATH 可能是 GUI 进程看不到的目录，这里只认真实存在的文件。
+fn node_candidates_in_path(path: &str, exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let (separator, name) = if cfg!(target_os = "windows") {
+        (';', "node.exe")
+    } else {
+        (':', "node")
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in path.split(separator) {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(dir).join(name);
+        if exists(&candidate) && !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 /// 按优先级收集 node 候选（去重）。Windows：PATH → Program Files → LOCALAPPDATA；
@@ -647,9 +687,35 @@ fn kaku_cli() -> Option<PathBuf> {
 
 /// 用户登录 shell；起终端时用它包一层 `-l -i -c`：登录 + 交互才会读 .zprofile 与 .zshrc，
 /// 各家 agent CLI（nvm / Homebrew 装的）的 PATH 多半在 .zshrc 里，只 `-l -c` 会找不到命令。
+/// `$SHELL` 可能是已删除 / 不可执行的路径（卸载了 Homebrew fish 而登录 shell 没改）：原样
+/// exec 会让终端打开、命令却从不执行，而终端进程本身仍返回成功。这里先校验，不可用时按
+/// shell_path() 探针同一顺序退回系统 Bourne 兼容 shell。
 #[cfg(not(target_os = "windows"))]
 fn login_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into())
+    pick_login_shell(std::env::var("SHELL").ok().as_deref(), is_executable_file)
+}
+
+/// 只接受绝对路径且可执行的 `$SHELL`；否则退回系统里常见的 Bourne 兼容 shell。
+#[cfg(not(target_os = "windows"))]
+fn pick_login_shell(shell: Option<&str>, executable: impl Fn(&Path) -> bool) -> String {
+    if let Some(shell) = shell {
+        if Path::new(shell).is_absolute() && executable(Path::new(shell)) {
+            return shell.to_string();
+        }
+    }
+    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        .into_iter()
+        .find(|fallback| executable(Path::new(fallback)))
+        .unwrap_or("/bin/sh")
+        .to_string()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 /// 等子进程结束并按退出码判定；stderr 非空时原文返回（如 osascript 的「找不到应用程序」）
@@ -1118,11 +1184,11 @@ pub fn run() {
 mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
-        codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_version_problem,
-        open_args, parse_cli_json, parse_node_version, pick_usable_node, probe_output_path,
-        run_open_command, run_shell_probe, shell_exec_args, shell_probe, sort_node_version_dirs,
-        validate_terminal_text, OpenPlatform, Path, PathBuf, CSH_PATH_PROBE, FISH_PATH_PROBE,
-        POSIX_PATH_PROBE,
+        codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_candidates_in_path,
+        node_version_problem, open_args, parse_cli_json, parse_node_version, pick_usable_node,
+        probe_output_path, run_open_command, run_shell_probe, shell_exec_args, shell_probe,
+        sort_node_version_dirs, validate_terminal_text, OpenPlatform, Path, PathBuf, CSH_PATH_PROBE,
+        FISH_PATH_PROBE, POSIX_PATH_PROBE,
     };
 
     #[test]
@@ -1157,6 +1223,38 @@ mod tests {
         assert_eq!(fixed_node_candidates(|_| true, Some(local)).len(), 2);
         // LOCALAPPDATA 缺失时只剩 Program Files 一条
         assert_eq!(fixed_node_candidates(|_| true, None).len(), 1);
+    }
+
+    #[test]
+    fn collects_node_candidates_from_a_login_path() {
+        // POSIX 分隔符：只保留存在的 node，按 PATH 顺序去重。
+        #[cfg(not(target_os = "windows"))]
+        {
+            let found = node_candidates_in_path("/gone:/opt/homebrew/bin:/opt/homebrew/bin:/usr/bin", |candidate| {
+                candidate == Path::new("/opt/homebrew/bin/node") || candidate == Path::new("/usr/bin/node")
+            });
+            assert_eq!(
+                found,
+                vec![PathBuf::from("/opt/homebrew/bin/node"), PathBuf::from("/usr/bin/node")],
+            );
+            assert!(node_candidates_in_path("", |_| true).is_empty());
+            assert!(node_candidates_in_path("/a:/b", |_| false).is_empty());
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn falls_back_when_the_login_shell_is_missing() {
+        use super::pick_login_shell;
+        let zsh = Path::new("/bin/zsh");
+        // $SHELL 指向已删除的 shell：退回系统里存在的第一个 Bourne 兼容 shell。
+        assert_eq!(pick_login_shell(Some("/opt/homebrew/bin/fish"), |p| p == zsh), "/bin/zsh");
+        // 相对路径不是合法登录 shell。
+        assert_eq!(pick_login_shell(Some("zsh"), |p| p == zsh), "/bin/zsh");
+        // 可用的 $SHELL 原样保留。
+        assert_eq!(pick_login_shell(Some("/usr/local/bin/fish"), |_| true), "/usr/local/bin/fish");
+        // 一个都不可执行时仍给出兜底路径。
+        assert_eq!(pick_login_shell(None, |_| false), "/bin/sh");
     }
 
     #[test]
