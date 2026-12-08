@@ -452,6 +452,24 @@ for (const { page, html } of renderedPages) {
   // 模板里的空缩进行会留行尾空白，`git diff --check` 会拒收：写盘前统一去掉（对 <pre> 也无损）
   writeIfChanged(path.join(dir, 'index.html'), html.replace(/[ \t]+$/gm, ''));
 }
+// 构建只写不删会让下线的页面 / 被移除语言的旧页面继续留在 site/ 里被部署
+// （_headers 已不再给它们发 Content-Language，页面还会继承别的语言块）。
+// 只清理生成的 index.html，静态资源与手工文件一概不碰；清完的空目录一并删掉。
+const expectedPages = new Set(renderedPages.map(({ page }) => path.join(site, page.path.slice(1), 'index.html')));
+let prunedPages = 0;
+const pruneStalePages = (dir) => {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      pruneStalePages(full);
+      if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+    } else if (entry.isFile() && entry.name === 'index.html' && !expectedPages.has(full)) {
+      fs.rmSync(full);
+      prunedPages += 1;
+    }
+  }
+};
+pruneStalePages(site);
 const notFound = Object.entries(publishedLocales).map(([locale, meta]) => { const t = content[locale]; return `<section lang="${meta.hreflang}"><span class="eyebrow">404 / NOT FOUND</span><h1>${t.notFound}</h1><p>${t.notFoundText}</p><a href="${meta.path}" class="primary-button">${t.back}${icon('arrow-right')}</a></section>`; }).join('');
 writeIfChanged(path.join(site, '404.html'), `<!DOCTYPE html><html lang="${publishedLocales.zh.hreflang}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>404 · Watch</title><link rel="stylesheet" href="/style.css"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="icon" href="/favicon.ico" sizes="any"></head><body class="not-found"><a class="brand" href="/"><img class="brand-mark" src="/watch-mark.svg" alt="" width="30" height="15">Watch</a><main>${notFound}</main></body></html>`);
 writeIfChanged(path.join(site, 'sitemap.xml'), sitemap);
@@ -525,5 +543,5 @@ writeIfChanged(path.join(site, 'llms.txt'), llmsText);
 writeIfChanged(path.join(site, 'llms-full.txt'), generateLlmsFull({ guides, siteUrl, maintainer, siteDate, packageVersion }));
 const headers = fs.readFileSync(path.join(site, '_headers'), 'utf8').split(/\n(?=\/)/).filter((block) => !/^\/[a-z-]+\/\*\n  ! Content-Language/.test(block)).join('\n').trimEnd();
 writeIfChanged(path.join(site, '_headers'), `${headers}\n${Object.entries(publishedLocales).filter(([locale]) => publishedLocales[locale].path !== '/').map(([, meta]) => `\n${meta.path}*\n  ! Content-Language\n  Content-Language: ${meta.hreflang}`).join('')}\n`);
-console.log(`Generated ${pageManifest.length} canonical pages, sitemap, 404, llms-full.txt, shared CSS, Lucide sprites and provider assets.`);
+console.log(`Generated ${pageManifest.length} canonical pages, sitemap, 404, llms-full.txt, shared CSS, Lucide sprites and provider assets.${prunedPages ? ` Removed ${prunedPages} stale page(s).` : ''}`);
 

@@ -24,13 +24,18 @@ const mapString = (value, dictionary, locale) => {
 
 // 结构性字段永远不翻译：语言包会把 table / info / steps 这类枚举值当普通词收录，
 // 译走后 renderBlock 的 switch 匹配不到英文 type，整块内容被静默丢弃（构建也不报错）。
-const STRUCTURAL_KEYS = new Set(['slug', 'type', 'tone', 'language', 'url']);
+// `language` 只在代码块里是结构标识；content 里的 `language` 是语言菜单标题，必须照常翻译
+// （第 708 轮审计：按 key 名全局豁免让 9 种语言的菜单标题回落英文）。
+const STRUCTURAL_KEYS = new Set(['slug', 'type', 'tone', 'url']);
 
-const mapValue = (value, dictionary, locale, key) => {
-  if (typeof value === 'string') return STRUCTURAL_KEYS.has(key) ? value : mapString(value, dictionary, locale);
-  if (Array.isArray(value)) return value.map((item) => mapValue(item, dictionary, locale));
+export const isStructuralKey = (key, parent) =>
+  STRUCTURAL_KEYS.has(key) || (key === 'language' && parent?.type === 'code');
+
+const mapValue = (value, dictionary, locale, key, parent) => {
+  if (typeof value === 'string') return isStructuralKey(key, parent) ? value : mapString(value, dictionary, locale);
+  if (Array.isArray(value)) return value.map((item) => mapValue(item, dictionary, locale, key, parent));
   if (value && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([childKey, item]) => [childKey, mapValue(item, dictionary, locale, childKey)]));
+    return Object.fromEntries(Object.entries(value).map(([childKey, item]) => [childKey, mapValue(item, dictionary, locale, childKey, value)]));
   }
   return value;
 };

@@ -7,6 +7,8 @@
  * 记号（CLI 参数 / 环境变量）另由 `localeTokenIssues()` 判定：缺键会被构建拦住，记号被翻译走不会。
  */
 
+import { isStructuralKey } from './apply-site-locale.mjs';
+
 /** 由 chrome 表兜底、不要求出现在语言包里的固定文案 */
 export const CHROME_FALLBACK = new Set([
   'Language', 'Home', 'Frequently Asked Questions', 'Official Sources & Acceptance Records',
@@ -14,17 +16,22 @@ export const CHROME_FALLBACK = new Set([
   'Return to Watch Home', 'Download Watch Desktop',
 ]);
 
-function collectStrings(value, out) {
+function collectStrings(value, out, translatable, key, parent) {
   if (typeof value === 'string') {
-    if (value) out.add(value);
+    if (value) {
+      out.add(value);
+      // 结构性取值（slug / type / tone / url、代码块的 language）翻译时原样保留，
+      // 不应要求语言包为它们建条目（第 708 轮审计：改来源 URL 或新增代码块就让所有默认语言失败）
+      if (!isStructuralKey(key, parent)) translatable.add(value);
+    }
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out);
+    for (const item of value) collectStrings(item, out, translatable, key, parent);
     return;
   }
   if (value && typeof value === 'object') {
-    for (const item of Object.values(value)) collectStrings(item, out);
+    for (const [childKey, item] of Object.entries(value)) collectStrings(item, out, translatable, childKey, value);
   }
 }
 
@@ -34,15 +41,19 @@ function collectStrings(value, out) {
  */
 export function collectEnglishStrings(contentEn, guideList) {
   const strings = new Set();
-  collectStrings(contentEn, strings);
+  // 需要翻译的源串（出现至少一处非结构性位置）；结构性取值仍在 strings 里，用于孤儿键判定
+  const translatable = new Set();
+  collectStrings(contentEn, strings, translatable);
   const owner = new Map();
   for (const guide of guideList) {
     const own = new Set();
-    collectStrings(guide.locales.en, own);
+    const ownTranslatable = new Set();
+    collectStrings(guide.locales.en, own, ownTranslatable);
     for (const text of own) owner.set(text, guide.id);
     for (const text of own) strings.add(text);
+    for (const text of ownTranslatable) translatable.add(text);
   }
-  return { strings, owner };
+  return { strings, owner, translatable };
 }
 
 /**
@@ -56,7 +67,7 @@ export function guideVersionHistoryIssues(guideList) {
       const value = guide.locales?.[locale];
       if (!value) continue;
       const strings = new Set();
-      collectStrings(value, strings);
+      collectStrings(value, strings, new Set());
       for (const text of strings) {
         const token = text.match(/\bv0\.1\.\d+\b/i)?.[0];
         if (token) issues.push({ guide: guide.id, locale, token, text: text.slice(0, 120) });
@@ -96,7 +107,8 @@ export function localeTokenIssues(dictionary) {
 
 /** 一个语言包相对英文源的缺口：缺哪些源串（按指南分组）、以及孤儿键 */
 export function localeGaps(dictionary, english) {
-  const missing = [...english.strings].filter((text) => !CHROME_FALLBACK.has(text) && !Object.hasOwn(dictionary, text));
+  // 只要求翻译真正会被翻译的源串：结构性取值 mapValue 原样保留，语言包不为它们建条目
+  const missing = [...english.translatable].filter((text) => !CHROME_FALLBACK.has(text) && !Object.hasOwn(dictionary, text));
   const orphans = Object.keys(dictionary).filter((key) => !english.strings.has(key));
   const byGuide = new Map();
   for (const text of missing) {
