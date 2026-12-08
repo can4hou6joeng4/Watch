@@ -228,7 +228,7 @@ export async function findClaudeSessionById(
   if (unreadable.length) {
     throw new SessionLookupFailureError(
       'incomplete',
-      `在 ${escapeControlChars(root)} 下没找到会话 ${sessionId}，但有 ${unreadable.length} 个位置读不出来，无法确认它是否存在：${unreadable[0]}`,
+      `在 ${escapeControlChars(root)} 下没找到会话 ${escapeControlChars(sessionId)}，但有 ${unreadable.length} 个位置读不出来，无法确认它是否存在：${unreadable[0]}`,
     );
   }
   return null;

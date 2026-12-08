@@ -250,7 +250,7 @@ export async function findKimiSessionById(
   if (unreadable.length) {
     throw new SessionLookupFailureError(
       'found-unreadable',
-      `Kimi 索引里有会话 ${sessionId}，但读不出它的会话文件，无法确认它是否可用：${escapeControlChars(unreadable[0])}`,
+      `Kimi 索引里有会话 ${escapeControlChars(sessionId)}，但读不出它的会话文件，无法确认它是否可用：${escapeControlChars(unreadable[0])}`,
     );
   }
   // 索引里有些行损坏时，这个 id 可能正是随着坏行一起丢掉的那一条：磁盘上有它的目录，
@@ -261,7 +261,7 @@ export async function findKimiSessionById(
     if (disk.wirePath) {
       throw new SessionLookupFailureError(
         'incomplete',
-        `Kimi 会话索引 ${escapeControlChars(idxFile)} 里有 ${unparsable} 行无法解析，磁盘上存在会话 ${sessionId} 的目录（${escapeControlChars(disk.wirePath)}），` +
+        `Kimi 会话索引 ${escapeControlChars(idxFile)} 里有 ${unparsable} 行无法解析，磁盘上存在会话 ${escapeControlChars(sessionId)} 的目录（${escapeControlChars(disk.wirePath)}），` +
           '但它在索引里的那条记录已经损坏，读不出它属于哪个工作目录，因此无法确认它是否可用；' +
           '这不代表这个会话不存在——先确认索引文件能否从备份恢复（别直接删掉它）再重试',
       );

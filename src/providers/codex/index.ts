@@ -763,7 +763,7 @@ export async function findCodexSessionById(
     if (walkErrors.length) {
       throw new SessionLookupFailureError(
         'incomplete',
-        `在 ${escapeControlChars(root)} 下没找到会话 ${sessionId}，但有 ${walkErrors.length} 个位置读不出来，无法确认它是否存在：${escapeControlChars(walkErrors[0])}`,
+        `在 ${escapeControlChars(root)} 下没找到会话 ${escapeControlChars(sessionId)}，但有 ${walkErrors.length} 个位置读不出来，无法确认它是否存在：${escapeControlChars(walkErrors[0])}`,
       );
     }
     return null;

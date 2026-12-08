@@ -496,7 +496,9 @@ export async function importTurnsToClaude(
   }
   // 回读时 ensureAssistant 会把相邻 assistant 记录并成一轮；写入前先收敛，否则期望比
   // 回读多一轮，合法导入被自己的 round-trip 校验拒绝（与 grok / opencode 导出同一处理）。
-  turns = mergeConsecutiveAssistant(turns);
+  // 先丢弃无内容轮再合并：写出循环会跳过它们，夹在两条 assistant 之间的空用户轮若不先
+  // 丢掉，合并不会发生、回读却被并成一轮，期望与回读仍差一轮（第 707 轮审计实测）。
+  turns = mergeConsecutiveAssistant(turns.filter(turnHasContent));
   const projectsDir = claudeProjectsDir();
   const identity = await detectClaudeIdentity(projectsDir);
 
