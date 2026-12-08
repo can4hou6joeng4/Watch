@@ -10,6 +10,7 @@ import { describeEmptySessionFile, describePathReadFailureReason, isMissingPathE
 import type { TextHeadDetail } from '../../core/read-text.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { cliOutputPreview, clipCodePoints, escapeControlChars } from '../../core/display.js';
+import { sameDirectorySync } from '../../core/cwd.js';
 import { SessionLookupFailureError } from '../adapter.js';
 import { directoryWriteChecks } from '../directory-preflight.js';
 import type { ProviderAdapter } from '../adapter.js';
@@ -46,17 +47,14 @@ export async function findLatestClaudeSession(
       `无法列出 Claude 会话目录 ${escapeControlChars(projectDir)}：${describePathReadFailureReason(error)}`,
     );
   }
-  let best: { filePath: string; sessionId: string; updatedAt: number } | null = null;
+  const candidates: { filePath: string; sessionId: string; updatedAt: number }[] = [];
   for (const entry of entries) {
     if (!UUID_JSONL.test(entry)) continue;
     const filePath = path.join(projectDir, entry);
     try {
       const st = await stat(filePath);
       if (!st.isFile()) continue;
-      const updatedAt = st.mtimeMs;
-      if (!best || updatedAt > best.updatedAt) {
-        best = { filePath, sessionId: entry.replace(/\.jsonl$/i, ''), updatedAt };
-      }
+      candidates.push({ filePath, sessionId: entry.replace(/\.jsonl$/i, ''), updatedAt: st.mtimeMs });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       // 与 listClaudeSessions 同一规则：只有文件确实不在才跳过，读不出来要抛出
@@ -66,11 +64,24 @@ export async function findLatestClaudeSession(
       );
     }
   }
-  if (!best) return null;
-  return {
-    ref: { provider: 'claude', sessionId: best.sessionId, filePath: best.filePath, cwd },
-    updatedAt: best.updatedAt,
-  };
+  // 编码目录名不可逆（`/a/b-c`、`/a/b_c`、`/a/b/c` 都是 `-a-b-c`）：归属以文件内容里的 cwd 为准。
+  // 读得出且是别的目录 → 跳过；读不出来 → 保持旧行为（无法确认归属，但不谎称它属于别处），
+  // 它可能就是本目录的会话，下游仍有 0 字节 / 可读性守卫。
+  candidates.sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const candidate of candidates) {
+    const detail = await claudeSessionCwdDetail(candidate.filePath);
+    if (detail.cwd && !sameDirectorySync(detail.cwd, cwd)) continue;
+    return {
+      ref: {
+        provider: 'claude',
+        sessionId: candidate.sessionId,
+        filePath: candidate.filePath,
+        cwd: detail.cwd ?? cwd,
+      },
+      updatedAt: candidate.updatedAt,
+    };
+  }
+  return null;
 }
 
 export type ClaudeCwdDetail = {
@@ -252,16 +263,25 @@ export async function listClaudeSessions(
       `无法读取 Claude 会话目录 ${escapeControlChars(projectDir)}：${describePathReadFailureReason(error)}`,
     );
   }
-  const items: { ref: SessionRef; updatedAt: number }[] = [];
+  const items: { ref: SessionRef; updatedAt: number; ownershipError?: string }[] = [];
   for (const entry of entries) {
     if (!UUID_JSONL.test(entry)) continue;
     const filePath = path.join(projectDir, entry);
     try {
       const st = await stat(filePath);
       if (!st.isFile()) continue;
+      // 编码目录名不可逆（`/a/b-c` 与 `/a/b/c` 同名）：归属以文件内容里的 cwd 为准。
+      // 读得出且是别的目录 → 不是这个项目的会话，跳过；读不出来 → 保留（它可能正是本目录的），
+      // 但把「无法确认归属」带进 previewError 披露，不能静默当成已确认。
+      const detail = await claudeSessionCwdDetail(filePath);
+      if (detail.cwd && !sameDirectorySync(detail.cwd, cwd)) continue;
+      const ownershipError = detail.cwd
+        ? undefined
+        : `无法确认它属于哪个工作目录（${detail.error ?? '文件里没有 cwd'}）`;
       items.push({
-        ref: { provider: 'claude', sessionId: entry.replace(/\.jsonl$/i, ''), filePath, cwd },
+        ref: { provider: 'claude', sessionId: entry.replace(/\.jsonl$/i, ''), filePath, cwd: detail.cwd ?? cwd },
         updatedAt: st.mtimeMs,
+        ...(ownershipError ? { ownershipError } : {}),
       });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -275,9 +295,10 @@ export async function listClaudeSessions(
   }
   items.sort((a, b) => b.updatedAt - a.updatedAt);
   return Promise.all(
-    items.slice(0, CLAUDE_LIST_LIMIT).map(async (item) => {
+    items.slice(0, CLAUDE_LIST_LIMIT).map(async ({ ownershipError, ...item }) => {
       const { text, error } = await claudeFirstUserText(item.ref.filePath);
-      return { ...item, preview: text ?? undefined, ...(error ? { previewError: error } : {}) };
+      const previewError = [ownershipError, error].filter(Boolean).join('；');
+      return { ...item, preview: text ?? undefined, ...(previewError ? { previewError } : {}) };
     }),
   );
 }
