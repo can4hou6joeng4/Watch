@@ -1191,7 +1191,14 @@ async function cmdAdopt(
   // `--session` 的首尾空白在这里去掉：下面 `all.find((s) => s.ref.sessionId === sessionId)`
   // 是精确比较，不归一就会「id 一个字符都没抄错、只是从表格里连空格复制了」却回「找不到会话」。
   // 会话 id 是各家 CLI 生成的 UUID，去掉首尾空白不可能指向另一条会话（见 `src/core/cli-input.ts`）
-  if (sessionId !== undefined) sessionId = trimUserKey(sessionId);
+  if (sessionId !== undefined) {
+    sessionId = trimUserKey(sessionId);
+    // 显式给了却是纯空白，与「没给」是两件事：静默当成没给会改绑最新会话，
+    // 提示还会说「未指定 --session」——用户明明指定了（第 708 轮审计）。
+    if (!sessionId) {
+      throw new Error('--session 需要会话 id，不能是空白；不带 --session 才会按最新会话自动接入。本次未写入任何内容');
+    }
+  }
   // provider id 同理：注册表键固定小写、无空白，归一无损（与 cmdSwitch 同一段论证）
   providerId = trimUserKey(providerId);
   const store = openStore();
@@ -1565,6 +1572,11 @@ async function cmdOpen(
   // 与 cmdSwitch 同一段论证；会话 id（targetId / fromId）的归一在 `src/open.ts` 里做。
   if (providerId !== undefined) providerId = trimUserKey(providerId);
   if (toId !== undefined) toId = trimUserKey(toId);
+  // 显式给出的选项不能是纯空白：静默当成「没给」时，`--from <id> --to '   '` 会绕过下面的
+  // 互斥守卫并实际执行并入，用户却以为自己同时指定了 --to（第 708 轮审计）。
+  if (providerId !== undefined && !providerId) fail(json, '--provider 需要 provider id，不能是空白；例：--provider codex');
+  if (toId !== undefined && !toId) fail(json, '--to 需要 provider id，不能是空白；例：--to codex');
+  if (fromId !== undefined && !trimUserKey(fromId)) fail(json, '--from 需要会话 id，不能是空白；不带 --from 才是只打开目标会话');
   // open 按 session id 全局反查，目录由会话自身记录决定；显式给的 --cwd 不参与任何一步。
   // 静默忽略会让人以为「只在某个目录里查」——必须说出来。
   const cwdIgnored = cwdGiven
@@ -4216,9 +4228,26 @@ async function main(): Promise<void> {
     return;
   }
   if (HELP_COMMAND_ALIASES.includes(first)) usage();
-  if (first === 'import-codex') {
-    await runImportCodex(process.argv.slice(3));
-    return;
+  // import-codex 在主 CLI 参数解析之前分派，但它自己的解析器同样接受 --json 等选项。
+  // 以前只认 argv[2]，`watch --json import-codex list` 会被判成未知命令，而 usage 里
+  // 明明列着 import-codex（第 708 轮审计）。这里找出第一个非选项 token（跳过选项及其
+  // 取值），它若就是 import-codex，就把其余参数原序交给它自己的解析器。
+  {
+    const rest = process.argv.slice(2);
+    for (let i = 0; i < rest.length; i += 1) {
+      const token = rest[i]!;
+      if (token === '--') break;
+      if (token.startsWith('-') && token !== '-') {
+        // 取值选项的下一个 token 是值，不是命令名（`--chain import-codex` 不能当成子命令）
+        if (!token.includes('=') && VALUE_FLAGS.includes(token.slice(2))) i += 1;
+        continue;
+      }
+      if (token === 'import-codex') {
+        await runImportCodex([...rest.slice(0, i), ...rest.slice(i + 1)]);
+        return;
+      }
+      break;
+    }
   }
   const { cmd, target, extra, rest, json, cwd, session, chain, from, provider, to, profile, last, sinceCompact, resetIndex, includeCompressed, check, strict, limit, usedFlags, cwdGiven, positional } = parseArgs(process.argv);
   if (cmd) {
