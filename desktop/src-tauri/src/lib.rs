@@ -480,10 +480,21 @@ async fn resolve_cwd(session_id: String) -> Result<Value, String> {
         .map_err(|e| format!("resolve_cwd 任务失败: {e}"))?
 }
 
-/// 获取最近记录的会话列表（等价 `watch recent --json`）
+/// 组装 `recent` 的参数：子进程 cwd 固定为 CORE_ROOT，不给 `--cwd` 时
+/// 原生扫描会按仓库根过滤，列出的不是用户项目的会话。
+fn recent_args(cwd: Option<&str>) -> Vec<String> {
+    let mut args = vec!["recent".to_string(), "--json".into()];
+    if let Some(cwd) = cwd {
+        args.push("--cwd".into());
+        args.push(cwd.into());
+    }
+    args
+}
+
+/// 获取最近记录的会话列表（等价 `watch recent --json --cwd <cwd>`）
 #[tauri::command]
-async fn list_recent_sessions() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_cli_json(&["recent", "--json"]))
+async fn list_recent_sessions(cwd: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_cli_json_owned(recent_args(cwd.as_deref())))
         .await
         .map_err(|e| format!("list_recent_sessions 任务失败: {e}"))?
 }
@@ -1205,12 +1216,14 @@ pub fn run() {
 mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
-        codex_thread_url, escape_csh_history, fixed_node_candidates, is_plan_id, is_uuid, node_candidates_in_path,
+        codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_candidates_in_path,
         node_version_problem, open_args, parse_cli_json, parse_node_version, pick_usable_node,
-        probe_output_path, run_open_command, run_shell_probe, shell_exec_args, shell_probe,
-        sort_node_version_dirs, validate_terminal_text, OpenPlatform, Path, PathBuf, CSH_PATH_PROBE,
-        FISH_PATH_PROBE, POSIX_PATH_PROBE,
+        probe_output_path, recent_args, run_open_command, run_shell_probe, shell_exec_args,
+        shell_probe, sort_node_version_dirs, validate_terminal_text, OpenPlatform, Path, PathBuf,
+        CSH_PATH_PROBE, FISH_PATH_PROBE, POSIX_PATH_PROBE,
     };
+    #[cfg(not(target_os = "windows"))]
+    use super::escape_csh_history;
 
     #[test]
     fn keeps_user_session_ids_after_the_option_separator() {
@@ -1222,6 +1235,16 @@ mod tests {
         assert_eq!(
             open_args("--to", Some("codex"), true),
             expected(&["open", "--to", "codex", "--check", "--json", "--", "--to"]),
+        );
+    }
+
+    #[test]
+    fn recent_args_passes_the_project_cwd_only_when_known() {
+        // 来源会话还没解析出来时保持全局列表；有 cwd 才能让 recent 列出用户项目的会话
+        assert_eq!(recent_args(None), vec!["recent".to_string(), "--json".into()]);
+        assert_eq!(
+            recent_args(Some("/Users/me/项目")),
+            vec!["recent", "--json", "--cwd", "/Users/me/项目"],
         );
     }
 
@@ -1477,6 +1500,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn escapes_bang_history_expansion_only_for_csh_family() {
         assert_eq!(escape_csh_history("echo a!b", "/bin/csh"), "echo a\\!b");

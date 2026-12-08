@@ -114,7 +114,7 @@ export default function App() {
     // 扫描中先清空旧结果：刷新按钮与首次加载共用这份状态，不能再把上一轮列表显示成当前状态
     setRecent(recentStateLoading<Recent>());
     try {
-      const data = await invoke<{ ok?: unknown; error?: unknown; sessions?: unknown; warnings?: unknown; unavailable?: unknown; truncated?: unknown; total?: unknown }>('list_recent_sessions');
+      const data = await invoke<{ ok?: unknown; error?: unknown; sessions?: unknown; warnings?: unknown; unavailable?: unknown; truncated?: unknown; total?: unknown }>('list_recent_sessions', { cwd: demo ? undefined : source?.cwd });
       if (version !== recentRequest.current) return;
       // ok:false / 内容不合契约都走这里：失败时清空旧列表与截断计数，不能把上一轮结果当本次刷新
       setRecent(recentStateFromView<Recent>(recentView(data)));
@@ -124,10 +124,13 @@ export default function App() {
       setRecent(recentStateFromError(message(error)));
     }
   }
+  // 近期会话跟随来源会话的工作目录：选中、清除或切换来源后重新加载。
+  // 子进程 cwd 固定为仓库根，不传 --cwd 时列的是仓库根的会话而不是用户项目的。
+  // 演示模式的示例 cwd 不传（那会让真实扫描一个不存在的目录）。
+  useEffect(() => { void loadRecents(); }, [demo, source?.cwd]);
   useEffect(() => {
     if (!native()) return;
     let cancelled = false;
-    void loadRecents();
     // 列不出终端时下拉框只剩系统终端：mode 也必须跟着退回可用值，否则界面显示 terminal、
     // 实际仍拿保存过的 kaku/iterm2 去启动（必然失败）。copy 不受影响。
     const fallbackTerminals = () => {
