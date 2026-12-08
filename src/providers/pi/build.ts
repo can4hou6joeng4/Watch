@@ -318,7 +318,9 @@ export async function importTurnsToPi(
 
   if (!hasSessionHeader) {
     const ts = new Date().toISOString();
-    pieces.push(JSON.stringify({ type: 'session', version: 3, id: sessionId, timestamp: ts, cwd }));
+    // header 必须是文件的第一个条目：追加进无头文件时把新头写到末尾（旧实现）会让
+    // 原生 Pi 永远打不开这条会话。既有行原样保留、顺序不变，只把合成头放到最前面。
+    pieces.unshift(JSON.stringify({ type: 'session', version: 3, id: sessionId, timestamp: ts, cwd }));
     // 上游 `_appendEntry` 的 parentId 取 leafId，空会话的叶是 null；header 不是树节点。
     // 追加分支此时 parentId 已是文件最后一条非 session 记录（header 缺失或坏掉时也会走到这里）：
     // 清成 null 会让新记录另起一棵根，Pi 重新打开时旧对话全部退出默认分支，而警告仍说接在旧末条下。

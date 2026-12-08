@@ -125,7 +125,10 @@ async function listPiSessionDirectory(
 
 function sessionIdFromName(name: string): string {
   const base = name.replace(/\.jsonl$/i, '');
-  const us = base.lastIndexOf('_');
+  // 文件名是 `<ISO 时间戳>_<sessionId>`，时间戳段不含下划线：必须按第一个下划线切。
+  // 用 lastIndexOf 会把含下划线的 sessionId（adopt --session 可绑定任意 id）截断成尾巴，
+  // 列表去重与 findById 后缀匹配因此互相矛盾（`a_b` 与 `b` 被当成同一条）。
+  const us = base.indexOf('_');
   return us >= 0 ? base.slice(us + 1) : base;
 }
 
@@ -232,7 +235,9 @@ export async function findPiSessionById(
       }
       continue;
     }
-    const hit = files.find((f) => f.endsWith('.jsonl') && f.slice(0, -'.jsonl'.length).endsWith(`_${sessionId}`));
+    // 与列表同一解析（第一个下划线之后才是 id）：只按 `_${sessionId}` 后缀匹配会让
+    // id `b` 命中文件 `..._a_b.jsonl`（真实 id 是 `a_b`），与列表给出的 id 不一致。
+    const hit = files.find((f) => f.endsWith('.jsonl') && sessionIdFromName(f) === sessionId);
     if (!hit) continue;
     const filePath = path.join(root, dir, hit);
     let st;
