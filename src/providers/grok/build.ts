@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { resolveCli } from '../../core/platform.js';
@@ -6,7 +6,7 @@ import { escapeControlChars, hasControlChars } from '../../core/display.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { writeFileAtomic } from '../../core/atomic.js';
+import { describeWriteFailureReason, writeFileAtomic } from '../../core/atomic.js';
 import { assertDataDirectory, providerDirectoryFromEnv } from '../../core/provider-directory.js';
 import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, probeSessionReadable, readRegularFileText, readTextOrEmpty } from '../../core/read-text.js';
@@ -1101,57 +1101,103 @@ export async function importTurnsToGrok(
   // 读既有 ACP 行必须早于任何写入：updates.jsonl 读不出来时整次拒绝，
   // 不能留下「chat_history 已改、updates 没变」的半写状态（原生 /resume 读的是 updates）
   const existingUpdates = opts?.replace ? [] : await readRawLines(updatesPath);
+  // 新会话模式没有 .bak：chat 回滚要用它写入前的原文（createEmptyGrokSession 刚写的系统行）
+  const preWriteChat = into ? null : await readFile(chatPath, 'utf8');
 
-  await writeFileAtomic(chatPath, pieces.join('\n') + '\n', {
-    backup: Boolean(into?.filePath),
-    verify: async (tmp) =>
-      verifyWrittenTurns({
-        parse: (p) => parseGrokSession({ ...ref, filePath: p }),
-        filePath: tmp,
-        turns,
-        provider: 'grok',
-        expect: expectGrokRoundTrip,
-        expectToolCall: expectGrokToolCall,
-      }),
-  });
-
-  // ACP 日志：原生 /resume 与 session restore 读这里；追加时保留既有行（与 chat_history 对称）
-  const updateLines = buildGrokUpdateLines(turns, ref.sessionId, modelId, countUserChunks(existingUpdates), Date.now());
-  const nextUpdates = [...existingUpdates, ...updateLines];
-  if (updateLines.length > 0 || opts?.replace) {
-    await writeFileAtomic(updatesPath, nextUpdates.join('\n') + (nextUpdates.length ? '\n' : ''), {
-      backup: Boolean(into?.filePath),
+  // 一次导入横跨 chat_history / updates / summary 三份文件，每个 writeFileAtomic 各自提交：
+  // 第二个失败时第一个已经落盘，而 describeWriteFailureReason() 对 errno 固定附加
+  // 「本次未写入任何内容」；原生 /resume 读的 updates 仍是旧内容，重试又会因 chat 已有增量被跳过。
+  // 所以记下已提交的写入，失败时逆序回滚：into 模式每份都有上一代 .bak，用 rename 原子换回
+  // （不占磁盘，磁盘满时也能成功）；新会话模式恢复 chat 原文、删除新建的 updates。
+  const committed: { filePath: string; restore: () => Promise<void> }[] = [];
+  const writeInTransaction = async (
+    filePath: string,
+    content: string,
+    extra?: { verify?: (tmpPath: string) => Promise<void> },
+  ): Promise<void> => {
+    const withBackup = Boolean(into?.filePath);
+    await writeFileAtomic(filePath, content, { backup: withBackup, ...extra });
+    committed.push({
+      filePath,
+      restore: withBackup
+        ? () => rename(`${filePath}.bak`, filePath)
+        : filePath === chatPath
+          ? () => writeFileAtomic(chatPath, preWriteChat ?? '')
+          : () => rm(filePath, { force: true }),
     });
-  }
-
-  const summary = existingSummary ?? {
-    info: { id: ref.sessionId, cwd },
-    session_summary: `Imported - ${isoNow()}`,
-    created_at: isoNow(),
   };
-  const now = isoNow();
-  summary.updated_at = now;
-  summary.last_active_at = now;
-  summary.num_messages = pieces.length;
-  summary.num_chat_messages = chatMsgCount;
-  summary.current_model_id = modelId;
-  summary.grok_home = path.dirname(sessionsRoot ?? grokSessionsRoot());
-  // 身份字段只在缺失时补：已有原生会话的 agent_name / effort 属于它自己的创建者，不覆盖
-  if (typeof summary.agent_name !== 'string' || !summary.agent_name) summary.agent_name = identity.agentName;
-  if (typeof summary.reasoning_effort !== 'string' || !summary.reasoning_effort) {
-    summary.reasoning_effort = identity.reasoningEffort;
+  const rollbackCommitted = async (error: unknown): Promise<never> => {
+    const failures: string[] = [];
+    for (const item of [...committed].reverse()) {
+      try {
+        await item.restore();
+      } catch (restoreError) {
+        const reason = describeWriteFailureReason(restoreError)
+          ?? escapeControlChars(restoreError instanceof Error ? restoreError.message : String(restoreError));
+        failures.push(`${escapeControlChars(item.filePath)}（${reason}）`);
+      }
+    }
+    if (failures.length === 0) throw error;
+    // 回滚失败时不能保持 errno code：调用方会再拼一句「本次未写入任何内容」，那句话已是假的
+    const reason = describeWriteFailureReason(error)
+      ?? escapeControlChars(error instanceof Error ? error.message : String(error));
+    throw new Error(
+      `写入 Grok 会话失败：${reason}；并且有文件回滚失败：${failures.join('、')}。这些文件可能处于半写状态，先核对内容再重试`,
+    );
+  };
+
+  try {
+    await writeInTransaction(chatPath, pieces.join('\n') + '\n', {
+      verify: async (tmp) =>
+        verifyWrittenTurns({
+          parse: (p) => parseGrokSession({ ...ref, filePath: p }),
+          filePath: tmp,
+          turns,
+          provider: 'grok',
+          expect: expectGrokRoundTrip,
+          expectToolCall: expectGrokToolCall,
+        }),
+    });
+
+    // ACP 日志：原生 /resume 与 session restore 读这里；追加时保留既有行（与 chat_history 对称）
+    const updateLines = buildGrokUpdateLines(turns, ref.sessionId, modelId, countUserChunks(existingUpdates), Date.now());
+    const nextUpdates = [...existingUpdates, ...updateLines];
+    if (updateLines.length > 0 || opts?.replace) {
+      await writeInTransaction(updatesPath, nextUpdates.join('\n') + (nextUpdates.length ? '\n' : ''));
+    }
+
+    const summary = existingSummary ?? {
+      info: { id: ref.sessionId, cwd },
+      session_summary: `Imported - ${isoNow()}`,
+      created_at: isoNow(),
+    };
+    const now = isoNow();
+    summary.updated_at = now;
+    summary.last_active_at = now;
+    summary.num_messages = pieces.length;
+    summary.num_chat_messages = chatMsgCount;
+    summary.current_model_id = modelId;
+    summary.grok_home = path.dirname(sessionsRoot ?? grokSessionsRoot());
+    // 身份字段只在缺失时补：已有原生会话的 agent_name / effort 属于它自己的创建者，不覆盖
+    if (typeof summary.agent_name !== 'string' || !summary.agent_name) summary.agent_name = identity.agentName;
+    if (typeof summary.reasoning_effort !== 'string' || !summary.reasoning_effort) {
+      summary.reasoning_effort = identity.reasoningEffort;
+    }
+    if (typeof summary.sandbox_profile !== 'string' || !summary.sandbox_profile) {
+      summary.sandbox_profile = identity.sandboxProfile;
+    }
+    if (!summary.info || typeof summary.info !== 'object' || Array.isArray(summary.info)) {
+      summary.info = { id: ref.sessionId, cwd };
+    } else {
+      (summary.info as Record<string, unknown>).id = ref.sessionId;
+      (summary.info as Record<string, unknown>).cwd = cwd;
+    }
+    // summary 由 chat 派生、可再生：chat 写成功后再写，半写窗口内 chat 始终完整。
+    // 它同样在事务里：失败时把已提交的 chat / updates 回滚，不留半写状态。
+    await writeFileAtomic(summaryPath, JSON.stringify(summary, null, 2));
+  } catch (error) {
+    await rollbackCommitted(error);
   }
-  if (typeof summary.sandbox_profile !== 'string' || !summary.sandbox_profile) {
-    summary.sandbox_profile = identity.sandboxProfile;
-  }
-  if (!summary.info || typeof summary.info !== 'object' || Array.isArray(summary.info)) {
-    summary.info = { id: ref.sessionId, cwd };
-  } else {
-    (summary.info as Record<string, unknown>).id = ref.sessionId;
-    (summary.info as Record<string, unknown>).cwd = cwd;
-  }
-  // summary 由 chat 派生、可再生：chat 写成功后再写，半写窗口内 chat 始终完整
-  await writeFileAtomic(summaryPath, JSON.stringify(summary, null, 2));
 
   return ref;
 }
