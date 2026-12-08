@@ -392,8 +392,18 @@ async function inspectWorktreeAt(cwd: string): Promise<WorktreeInspection> {
   }
 
   let commondirRaw: string;
+  const commondirPath = join(gitDir, 'commondir');
   try {
-    commondirRaw = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim();
+    // 与 grok 的 `.cwd` 读取同一标准：先判普通文件。FIFO 没有写端时 open 会永久阻塞，
+    // 指向 /dev/zero 的链接则会一直读下去，两者都不能交给 readFile。
+    const st = await stat(commondirPath);
+    if (!st.isFile()) {
+      return {
+        state: 'unknown',
+        reason: `commondir 不是普通文件（可能是命名管道 FIFO 或设备文件），拒绝读取：${showPathInMessage(commondirPath)}`,
+      };
+    }
+    commondirRaw = (await readFile(commondirPath, 'utf8')).trim();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     // 没有 commondir：子模块 / gitdir 指向别处，不是链接工作树——这是读到了结论，不是读不出来
@@ -431,8 +441,17 @@ type HeadInspection =
  */
 async function inspectGitHead(gitDir: string): Promise<HeadInspection> {
   let head: string;
+  const headPath = join(gitDir, 'HEAD');
   try {
-    head = (await readFile(join(gitDir, 'HEAD'), 'utf8')).trim();
+    // HEAD 可能是 FIFO（无写端时 open 永久等待）或指向 /dev/zero 的链接；先判普通文件。
+    const st = await stat(headPath);
+    if (!st.isFile()) {
+      return {
+        state: 'unknown',
+        reason: `HEAD 不是普通文件（可能是命名管道 FIFO 或设备文件），拒绝读取：${showPathInMessage(headPath)}`,
+      };
+    }
+    head = (await readFile(headPath, 'utf8')).trim();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return { state: 'unknown', reason: '.git 目录里没有 HEAD' };
