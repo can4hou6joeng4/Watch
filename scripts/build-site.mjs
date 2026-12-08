@@ -23,11 +23,13 @@ const decisionMatrix = llmsText.match(/## Intent-to-Route Decision Matrix\n([\s\
 if (!decisionMatrix) throw new Error('[site-build] llms.txt 源缺少接力路径决策表');
 const localeDir = path.join(root, 'scripts/lib/site-locales');
 const authoredLocales = new Set(['zh', 'en']);
-// 默认发布的语言清单来自 site-content.mjs（测试共用同一份）；WATCH_ALL_LOCALES=1 才会把已登记的全都纳入判定。
-const activeLocaleList = process.env.WATCH_ALL_LOCALES ? Object.keys(locales) : defaultLocaleList;
+// 默认发布的语言清单来自 site-content.mjs（测试共用同一份）；只有 WATCH_ALL_LOCALES=1 才把已登记的全都纳入判定。
+// 不能按真值判断：`=0` / `=false` 这种显式关闭也会打开预览模式，反而让缺包被静默跳过。
+const allLocalesPreview = process.env.WATCH_ALL_LOCALES === '1';
+const activeLocaleList = allLocalesPreview ? Object.keys(locales) : defaultLocaleList;
 // 默认发布的翻译语言缺文件或缺键时，停止构建以免发布不完整的站点。
 // WATCH_ALL_LOCALES=1 用于预览，允许跳过缺失的语言。
-const strictLocales = new Set(process.env.WATCH_ALL_LOCALES ? [] : defaultLocaleList.filter((locale) => !authoredLocales.has(locale)));
+const strictLocales = new Set(allLocalesPreview ? [] : defaultLocaleList.filter((locale) => !authoredLocales.has(locale)));
 const english = collectEnglishStrings(content.en, authoredGuides);
 // 用户指南写当前行为，逐版本说明只进 Releases；否则每次发版都要回头改旧文案，
 // 漏改的「从 v0.1.x 起」会长期留在站点上。构建时直接拦住，语言包 completeness 检查也共用同一判据。
