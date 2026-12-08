@@ -32,7 +32,7 @@ function basename(path?: string) { return path?.replace(/[/\\]+$/, '').split(/[/
 function tokens(value?: number) { return value == null ? '—' : value >= 1000 ? `${(value / 1000).toFixed(1)}k` : String(value); }
 function relativeTime(value: number) { const minutes = Math.max(0, Math.floor((Date.now() - value) / 60000)); return minutes < 1 ? '刚刚' : minutes < 60 ? `${minutes} 分钟前` : minutes < 1440 ? `${Math.floor(minutes / 60)} 小时前` : `${Math.floor(minutes / 1440)} 天前`; }
 function message(error: unknown) { return error instanceof Error ? error.message : String(error); }
-function initialMode(): LaunchMode { try { const value = localStorage.getItem('watch-launch-mode'); return value && value in terminalLabels ? value as LaunchMode : 'terminal'; } catch { return 'terminal'; } }
+function initialMode(): LaunchMode { try { const value = localStorage.getItem('watch-launch-mode'); return value && Object.prototype.hasOwnProperty.call(terminalLabels, value) ? value as LaunchMode : 'terminal'; } catch { return 'terminal'; } }
 function demoPlan(): CodexImportResult { return { ok: true, planId: 'a'.repeat(64), status: 'prepared', canConfirm: true, desktop: 'demo-only', warnings: ['工具调用与结果在目标侧可能降级为文本；不代表结构化工具历史完整保留。'], plan: { source: { provider: 'claude', sessionId: DEMO_ID, cwd: demoSource.cwd, filePath: '/demo/source.jsonl' }, cliVersion: 'codex-cli 0.153.4', codexHome: '/demo/codex', desktopProject: { name: 'Watch', legacyProjectId: 'demo', nativeProjectId: 'demo', rootPaths: [demoSource.cwd] } }, outcome: null }; }
 
 export default function App() {
