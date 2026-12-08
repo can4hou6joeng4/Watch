@@ -530,20 +530,31 @@ export async function classifyOtherContainerHits(
     let currentPath: string;
     try {
       currentPath = adapter.sharedContainerPath();
-    } catch {
-      // 当前库路径都解析不出来时无法判断谁在另一个库：不标，别把没查成讲成另一个库
+    } catch (error) {
+      // 当前库路径都解析不出来时无法判断谁在另一个库：不标，但「没判定」必须说出来，
+      // 否则命中看起来完全可用，用户打开时才发现打不开。
+      warnings.push(
+        `无法解析当前 ${adapter.displayName} 库路径（${escapeControlChars(error instanceof Error ? error.message : String(error))}），` +
+          '本次没有判定命中的库归属：这些命中既未标记为跨库、也未删除，打开前先确认库可用',
+      );
       continue;
     }
     const seen = new Set<string>();
     const paths = new Map<string, number>();
+    let unconfirmed = 0;
+    let unconfirmedReason = '';
     for (const h of providerHits) {
       if (seen.has(h.sessionId)) continue;
       seen.add(h.sessionId);
       if (pathResolve(h.filePath) === pathResolve(currentPath)) continue;
       try {
         if (await adapter.findById(h.sessionId)) continue; // 路径变了但会话在当前库里（改名 / 软链）
-      } catch {
-        continue; // 反查没查成：无法确认
+      } catch (error) {
+        // 反查没查成：无法确认属于哪个库。不标（别把没查成讲成另一个库），但计数披露，
+        // 与 reindexCwd 对同一失败「保留旧行并警告」的处置一致。
+        unconfirmed += 1;
+        if (!unconfirmedReason) unconfirmedReason = error instanceof Error ? error.message : String(error);
+        continue;
       }
       marked.set(otherContainerHitKey(h.provider, h.sessionId), {
         provider: adapter.id,
@@ -553,6 +564,12 @@ export async function classifyOtherContainerHits(
         currentPath,
       });
       paths.set(h.filePath, (paths.get(h.filePath) ?? 0) + 1);
+    }
+    if (unconfirmed) {
+      warnings.push(
+        `搜索命中里有 ${unconfirmed} 条会话无法确认属于当前还是另一个 ${adapter.displayName} 库：按 id 反查当前库失败（${escapeControlChars(unconfirmedReason)}）；` +
+          '这些命中既未标记为跨库、也未删除，打开前先确认库可用',
+      );
     }
     if (!paths.size) continue;
     const sorted = [...paths.entries()].sort((a, b) => b[1] - a[1]);
