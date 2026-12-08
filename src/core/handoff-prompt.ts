@@ -588,21 +588,33 @@ function closeOpenBlocks(body: string[]): string[] {
   // 缩进代码只在空行或块级结构之后开始：普通段落的续行即使缩进 4 格仍是段落（CommonMark）。
   let indentedCode = false;
   let paragraph = false;
-  // CommonMark 的 HTML 块（类型 1–7）：块级标签 / 注释等开头的行之后，直到空行都是原始 HTML。
-  // 块内的 4 格缩进行是 HTML 续行而不是缩进代码，块内的 `<details>` / 注释照常结算（第 706 轮）。
-  let htmlBlock = false;
+  // CommonMark 的 HTML 块（类型 1–7）：类型 1–5 在固定结束标记处结束（可以就在开启行），
+  // 类型 6/7 延续到空行。块内的 4 格缩进行是 HTML 续行而不是缩进代码，块内的
+  // `<details>` / 注释照常结算（第 706 轮；开启行的结束标记与 EOF 结算见第 713 轮）。
+  let htmlBlock: { close: RegExp | null; closeSource: string | null } | null = null;
   const htmlBlockStart =
     /^ {0,3}(?:<!--|<\?|<![A-Za-z]|<!\[CDATA\[)/;
+  // 类型 1：<script>/<pre>/<style>/<textarea>，在对应的结束标签处结束
+  const htmlBlockType1 = /^ {0,3}<(script|pre|style|textarea)(?=[\s>]|$)/i;
   const htmlBlockTag =
     /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/i;
   // 类型 7：任意完整标签（开标签可带属性）独占一行。
   const htmlBlockLoneTag =
     /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
-  const startsHtmlBlock = (s: string): boolean =>
-    htmlBlockStart.test(s) || htmlBlockTag.test(s) || htmlBlockLoneTag.test(s);
+  // 开启一个 HTML 块时的结束条件：类型 1–5 给固定标记，类型 6/7 没有（空行结束）。
+  const htmlBlockStartInfo = (s: string): { close: RegExp | null; closeSource: string | null } | null => {
+    const type1 = htmlBlockType1.exec(s);
+    if (type1) return { close: new RegExp(`</${type1[1]}>`, 'i'), closeSource: `</${type1[1]}>` };
+    if (/^ {0,3}<!--/.test(s)) return { close: /-->/, closeSource: '-->' };
+    if (/^ {0,3}<\?/.test(s)) return { close: /\?>/, closeSource: '?>' };
+    if (/^ {0,3}<!\[CDATA\[/.test(s)) return { close: /\]\]>/, closeSource: ']]>' };
+    if (/^ {0,3}<![A-Za-z]/.test(s)) return { close: />/, closeSource: '>' };
+    if (htmlBlockTag.test(s) || htmlBlockLoneTag.test(s)) return { close: null, closeSource: null };
+    return null;
+  };
   // CommonMark：除类型 7 外的 HTML 块都能打断段落，类型 7 不能。
   const htmlBlockType7 = (s: string): boolean =>
-    !htmlBlockStart.test(s) && !htmlBlockTag.test(s) && htmlBlockLoneTag.test(s);
+    !htmlBlockStart.test(s) && !htmlBlockType1.test(s) && !htmlBlockTag.test(s) && htmlBlockLoneTag.test(s);
   // 列表容器的内容缩进栈。CommonMark 先处理容器块：列表项的内容行至少缩进到内容列，
   // 代码块没有 lazy 延续，所以围栏是否随容器结束只取决于它开在哪一层列表项里。
   // 顶层围栏的缩进只是开围栏自身的缩进，不是容器，不能当边界。
@@ -663,13 +675,15 @@ function closeOpenBlocks(body: string[]): string[] {
       continue;
     }
     if (htmlBlock) {
-      // HTML 块延续到空行；里面的缩进行是原始 HTML，标签与注释仍要结算。
-      if (line.trim() === '') {
-        htmlBlock = false;
+      // 类型 1–5 延续到固定结束标记；类型 6/7 延续到空行。
+      // 块内的缩进行是原始 HTML，标签与注释仍要结算。
+      if (htmlBlock.close === null && line.trim() === '') {
+        htmlBlock = null;
         paragraph = false;
         continue;
       }
       countTags(scanComments(stripCodeSpans(line)));
+      if (htmlBlock.close?.test(line)) htmlBlock = null;
       continue;
     }
     const marker = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
@@ -725,7 +739,13 @@ function closeOpenBlocks(body: string[]): string[] {
     const type7 = htmlBlockType7(line);
     // 段落续行上的类型 7 标签只是段落文本：若当成 HTML 块，其后的真围栏会被当原始
     // HTML 吞掉，EOF 也不补闭合，固定小节与免责声明全部落进代码块（第 712 轮）。
-    if (startsHtmlBlock(line) && !(paragraph && type7)) htmlBlock = true;
+    const blockStart = htmlBlockStartInfo(line);
+    if (blockStart && !(paragraph && type7)) {
+      htmlBlock = blockStart;
+      // 类型 1–5 的结束标记可以就在开启行（单行注释、`<script>…</script>`）：
+      // 块当场结束，下一行的围栏 / 列表才能照常识别（第 713 轮）。
+      if (blockStart.close?.test(line)) htmlBlock = null;
+    }
     // 类型 7 在段落里是惰性续行，段落仍开着（否则下一个独占标签行又会被误判为块开头）。
     paragraph = line.trim() !== '' && (!startsBlock(line) || (paragraph && type7));
   }
@@ -739,6 +759,15 @@ function closeOpenBlocks(body: string[]): string[] {
   if (details > 0) {
     for (let i = 0; i < details; i++) out.push('</details>');
     out.push('');
+  }
+  // 类型 1–5 未闭合到文件结尾时补上结束标记（注释已由 commentOpen 补），
+  // 类型 6/7 补一个空行：紧随其后的固定小节不能被当成 HTML 块内容吞掉（第 713 轮）。
+  if (htmlBlock) {
+    if (htmlBlock.close) {
+      if (htmlBlock.closeSource !== '-->') out.push(htmlBlock.closeSource!, '');
+    } else {
+      out.push('');
+    }
   }
   return out;
 }
