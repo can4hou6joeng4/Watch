@@ -788,6 +788,22 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// csh / tcsh 在解析引号**之前**做历史展开：单引号里的 `!` 也会被当成事件引用，
+/// 命令直接失败（`Event not found`），而终端进程早已返回成功。`\!` 是这两种 shell
+/// 唯一的字面写法；其它 shell 不受影响，不能一并转义（POSIX shell 的单引号会保留反斜杠）。
+#[cfg(not(target_os = "windows"))]
+fn escape_csh_history(text: &str, shell: &str) -> String {
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name == "csh" || name.starts_with("tcsh") {
+        text.replace('!', "\\!")
+    } else {
+        text.to_string()
+    }
+}
+
 /// 把「登录交互 shell 执行 command、结束后留在 shell 里」写成一个自删除的 /bin/sh 脚本，返回路径。
 /// 各终端 `-e` 语义不一：Ghostty < 1.2、gnome-terminal / xfce4-terminal 的 -e 把后面的参数拼成一个字符串再按
 /// shell 切词，xterm / konsole / Debian x-terminal-emulator 则按 argv 直传。只要 -e 后每个参数都不含空白，
@@ -805,12 +821,15 @@ fn write_launch_script(shell: &str, command: &str) -> Result<PathBuf, String> {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     let path = dir.join(format!("watch-launch-{}-{nanos}.sh", std::process::id()));
+    // 命令最终由目标 shell 再解析一遍：csh / tcsh 的 `!` 历史展开发生在引号解析之前，
+    // 必须在写进脚本前转义（第 708 轮审计）。
+    let inner = format!("{command}; exec {}", sh_quote(shell));
     let body = format!(
         "#!/bin/sh\nrm -f -- {p}\nexec {sh} {flags} {cmd}\n",
         p = sh_quote(&path.to_string_lossy()),
         sh = sh_quote(shell),
         flags = shell_exec_args(shell).join(" "),
-        cmd = sh_quote(&format!("{command}; exec {}", sh_quote(shell))),
+        cmd = sh_quote(&escape_csh_history(&inner, shell)),
     );
     let mut f = fs::OpenOptions::new()
         .write(true)
@@ -842,7 +861,8 @@ fn launch_kaku(cwd: &str, command: &str) -> Result<(), String> {
     let bin = kaku_cli().ok_or("找不到 Kaku.app（/Applications 或 ~/Applications）")?;
     let shell = login_shell();
     // 内层 exec 也要引用：-c 字符串由目标 shell 再解析一遍，含空白的 SHELL 会被切词。
-    let prog = format!("{command}; exec {}", sh_quote(&shell));
+    // csh / tcsh 的历史展开还要单独转义 `!`（第 708 轮审计）。
+    let prog = escape_csh_history(&format!("{command}; exec {}", sh_quote(&shell)), &shell);
     let mut last_err = String::new();
     for sock in kaku_sockets() {
         if std::os::unix::net::UnixStream::connect(&sock).is_err() {
@@ -948,7 +968,8 @@ fn launch_terminal_blocking(cwd: &str, command: &str, terminal: &str) -> Result<
         "iterm2" => {
             // iTerm2 词典：write text 自带回车。冷启动时 iTerm2 自己会按偏好开一个默认窗口，再 create window 就是两个；
             // 所以未运行时等它的启动窗口出现，若恰好只有一窗一 tab 一 session 且空闲就写进去，否则照常新建（本机无 iTerm2，未实测）。
-            let cmd = escape_applescript(command);
+            // 命令是敲进交互 shell 的：csh / tcsh 的 `!` 历史展开在引号解析之前，必须按登录 shell 转义。
+            let cmd = escape_applescript(&escape_csh_history(command, &login_shell()));
             let script = if app_process_running("iTerm.app/Contents/MacOS/iTerm2") {
                 format!(
                     "tell application \"iTerm\"\nactivate\nset w to (create window with default profile)\ntell current session of w to write text \"{cmd}\"\nend tell"
@@ -1018,7 +1039,7 @@ fn launch_terminal_blocking(cwd: &str, command: &str, terminal: &str) -> Result<
                     "end if\n",
                     "end tell"
                 ),
-                escape_applescript(command)
+                escape_applescript(&escape_csh_history(command, &login_shell()))
             );
             let mut c = Command::new("osascript");
             c.arg("-e").arg(script);
@@ -1184,7 +1205,7 @@ pub fn run() {
 mod tests {
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
-        codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_candidates_in_path,
+        codex_thread_url, escape_csh_history, fixed_node_candidates, is_plan_id, is_uuid, node_candidates_in_path,
         node_version_problem, open_args, parse_cli_json, parse_node_version, pick_usable_node,
         probe_output_path, run_open_command, run_shell_probe, shell_exec_args, shell_probe,
         sort_node_version_dirs, validate_terminal_text, OpenPlatform, Path, PathBuf, CSH_PATH_PROBE,
@@ -1456,6 +1477,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn escapes_bang_history_expansion_only_for_csh_family() {
+        assert_eq!(escape_csh_history("echo a!b", "/bin/csh"), "echo a\\!b");
+        assert_eq!(escape_csh_history("echo a!b", "/usr/local/bin/tcsh"), "echo a\\!b");
+        // POSIX shell 的单引号会保留反斜杠：一并转义会把 `\!` 原样交给命令。
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh", "/opt/homebrew/bin/fish"] {
+            assert_eq!(escape_csh_history("echo a!b", shell), "echo a!b", "{shell}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn launch_script_runs_the_command_under_csh_when_available() {
@@ -1474,6 +1505,29 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("__WATCH_LAUNCH__"),
             "stdout: {} stderr: {}",
             String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    /// csh 在引号解析之前做历史展开：未转义的 `!` 会让命令以 `Event not found` 失败，
+    /// 而终端进程早已返回成功（第 708 轮审计）。
+    #[cfg(unix)]
+    #[test]
+    fn launch_script_keeps_bang_literal_under_csh() {
+        use std::process::{Command, Stdio};
+        if !Path::new("/bin/csh").exists() {
+            return;
+        }
+        let script = super::write_launch_script("/bin/csh", "echo __WATCH_BANG__!__END__").unwrap();
+        let out = Command::new("/bin/sh")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("__WATCH_BANG__!__END__"),
+            "stdout: {stdout} stderr: {}",
             String::from_utf8_lossy(&out.stderr),
         );
     }
