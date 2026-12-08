@@ -1036,7 +1036,9 @@ export async function openSession(
     const srcMisses: LookupMiss[] = [];
     const source = await resolveById(from, undefined, mapping, adapters, lookup, srcMisses);
     if (!source) {
-      const detail = lookup.length ? `（${lookup.join('；')}）` : '';
+      // warnings（映射库打不开等）与 lookup 一样要进说明：只回「未找到来源会话」会把
+      // 这次其实没查全的原因藏起来，用户只能反复核对那串抄得没错的 id。
+      const detail = [...warnings, ...lookup].length ? `（${[...warnings, ...lookup].join('；')}）` : '';
       // 来源侧与目标侧是同一件事：链 id 与会话 id 都是 UUID、`chain list` 还把它们印在同一行，
       // 只回「未找到来源会话」会让人反复核对那串抄得没错的 id。目标侧早就认链 id，这里补齐。
       const chainUse = mapping ? mapping.describeChainIdMisuse(from) : null;
@@ -1046,7 +1048,8 @@ export async function openSession(
       if (headline) {
         // 来源侧原因已逐家写在第一句里，这里只补目标侧那几家（如果有）的说明
         const prior = lookup.slice(0, beforeSource);
-        const extra = prior.length ? `（${prior.join('；')}）` : '';
+        const extraParts = [...warnings, ...prior];
+        const extra = extraParts.length ? `（${extraParts.join('；')}）` : '';
         return {
           ok: false,
           error: `${chainUse ? `${chainUse}；` : ''}${headline}${extra}；本次未写入任何内容`,
