@@ -338,6 +338,16 @@ export function lookupMissHeadline(
 }
 
 /**
+ * headline 已经逐家写过 misses 的原因（`<provider>：<reason>`），lookup 里同一条
+ * `<provider> 反查失败：<reason>` 不再重复；其余诊断（映射库读 / 刷新 / 写入失败、
+ * 裸 Error 的反查失败）只存在 lookup 里，必须带出，否则第一句只说了一家。
+ */
+function lookupWithoutMissDuplicates(lookup: string[], misses: LookupMiss[]): string[] {
+  const covered = new Set(misses.map((m) => `${m.provider} 反查失败：${m.reason}`));
+  return lookup.filter((entry) => !covered.has(entry));
+}
+
+/**
  * 按原生 session id 全局反查；providerId 指定时只在对应 provider 里查。
  * store 提供时：先查本地映射表快返（记住的 cwd/filePath 且文件仍在），
  * miss 才全盘扫描各 provider 原生库，命中即写回映射，下次免扫。
@@ -937,8 +947,9 @@ export async function openSession(
     // 就是错的第一句：id 往往是对的，要修的是那个文件 / 那个目录。
     const headline = lookupMissHeadline('会话', targetId, misses, provider);
     if (headline) {
-      // 原因已经在第一句里逐家说过，这里只补映射库打不开这类不进 misses 的说明
-      const extra = warnings.length ? `（${warnings.join('；')}）` : '';
+      // 原因已经在第一句里逐家说过，这里补 misses 之外的说明（映射库打不开、裸 Error 的反查失败等）
+      const extraParts = [...warnings, ...lookupWithoutMissDuplicates(lookup, misses)];
+      const extra = extraParts.length ? `（${extraParts.join('；')}）` : '';
       return {
         ok: false,
         error: `${chainUse ? `${chainUse}；` : ''}${headline}${unchecked ? `。${unchecked}` : ''}${extra}`,
@@ -1046,9 +1057,9 @@ export async function openSession(
       // 是错的第一句——它与目标侧共用同一套改写
       const headline = lookupMissHeadline('来源会话', from, srcMisses);
       if (headline) {
-        // 来源侧原因已逐家写在第一句里，这里只补目标侧那几家（如果有）的说明
+        // 来源侧原因已逐家写在第一句里；目标侧那几家照旧全带，来源侧只补 misses 之外的诊断
         const prior = lookup.slice(0, beforeSource);
-        const extraParts = [...warnings, ...prior];
+        const extraParts = [...warnings, ...prior, ...lookupWithoutMissDuplicates(lookup.slice(beforeSource), srcMisses)];
         const extra = extraParts.length ? `（${extraParts.join('；')}）` : '';
         return {
           ok: false,
@@ -1805,9 +1816,12 @@ async function planOpenInProvider(
     // 是错的第一句：id 往往是对的，要修的是那个文件 / 那个目录
     const headline = lookupMissHeadline('来源会话', sourceId, misses);
     if (headline) {
+      // 与 openSession 同口径：misses 之外的反查诊断（映射侧、裸 Error）也要带出
+      const extraParts = lookupWithoutMissDuplicates(lookup, misses);
+      const extra = extraParts.length ? `（${extraParts.join('；')}）` : '';
       return {
         ok: false,
-        error: `${chainUse ? `${chainUse}；` : ''}${headline}；本次未写入任何内容`,
+        error: `${chainUse ? `${chainUse}；` : ''}${headline}${extra}；本次未写入任何内容`,
         ...(misses.length ? { lookupMisses: misses } : {}),
       };
     }
