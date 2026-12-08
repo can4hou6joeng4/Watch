@@ -33,7 +33,7 @@ import { acquireThreadWriterLock, probeThreadWriterHolders, threadWriterLockPath
 export { threadWriterLockPath };
 import type { ProcessEvent, SessionRef, UnifiedTurn } from '../../core/types.js';
 import { streamCommand } from '../../core/streamCommand.js';
-import { codexZeroTurnProblem, parseCodexSession } from './parse.js';
+import { codexZeroTurnProblem, isInternalCodexContext, parseCodexSession } from './parse.js';
 import { codexSessionUsage } from './usage.js';
 import {
   assertCodexAppendTarget,
@@ -908,8 +908,11 @@ async function codexFirstUserText(filePath: string): Promise<{ text: string | nu
             .join(' ');
         }
       }
+      // 与 parse 共用同一判定：只在这里跳过两种前缀会让 AGENTS.md instructions /
+      // <recommended_plugins> 被当成首条用户消息，预览显示注入的上下文而不是用户的提问。
+      if (isInternalCodexContext(text)) continue;
       const clean = text.replace(/\s+/g, ' ').trim();
-      if (clean && !clean.startsWith('<environment_context>') && !clean.startsWith('<user_instructions>')) {
+      if (clean) {
         const problem = lineageProblem() ?? reader.previewGapBeforeLastLine() ?? undefined;
         return { text: clipCodePoints(clean, 80).text, ...(problem ? { error: problem } : {}) };
       }
