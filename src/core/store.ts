@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { cwdControlCharsNote, sameDirectorySync } from './cwd.js';
 import { clipCodePoints, escapeControlChars } from './display.js';
 import { normalizePath } from './platform.js';
+import { quoteCommandArg } from './shell-quote.js';
 import { describeSqliteTableNames, probeSqliteTables, readSqliteFileHead, withReadOnlySqlite } from './sqlite-file.js';
 import type { ProcessEvent, SessionRef, UnifiedTurn } from './types.js';
 
@@ -139,7 +140,7 @@ export function searchElsewhereHint(rows: SearchElsewhere[], cwd: string, query:
   const more = rows.length > 3 ? ` 等 ${rows.length} 个目录` : '';
   return (
     `本地搜索索引里其它目录有匹配：${shown}${more}；` +
-    `搜索按目录限定（--cwd ${escapeControlChars(cwd)} 只查这一条），要看那个目录里的命中，用 watch search ${escapeControlChars(query)} --cwd <那个目录>`
+    `搜索按目录限定（--cwd ${escapeControlChars(cwd)} 只查这一条），要看那个目录里的命中，用 watch search ${quoteCommandArg(escapeControlChars(query))} --cwd <那个目录>`
   );
 }
 
@@ -159,7 +160,7 @@ export function searchSameDirectoryHint(rows: SearchElsewhere[], cwd: string, qu
   const typed = escapeControlChars(target);
   return (
     `本地搜索索引里，同一个目录的另一种写法下有匹配：${shown}${more}；` +
-    `搜索按 --cwd 精确匹配（${escapeControlChars(cwd)} 一条都查不到），把 --cwd 换成 ${typed} 重跑：watch search ${escapeControlChars(query)} --cwd ${typed}` +
+    `搜索按 --cwd 精确匹配（${escapeControlChars(cwd)} 一条都查不到），把 --cwd 换成 ${typed} 重跑：watch search ${quoteCommandArg(escapeControlChars(query))} --cwd ${quoteCommandArg(typed)}` +
     cwdControlCharsNote(target)
   );
 }
