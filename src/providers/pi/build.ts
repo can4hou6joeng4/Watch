@@ -388,7 +388,14 @@ export async function importTurnsToPi(
         filePath: tmp,
         turns,
         provider: 'pi',
-        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t), { dropLeadingUntilUser: true }),
+        // 归一丢弃用户轮后两侧助手轮会变相邻，回读时 ensureAssistant 把它们并成一楼
+        // （pi 以最后一段正文覆盖，见 pi/parse.ts）；期望侧按同一规则重建，否则合法交接
+        // 被自己的 round-trip 校验拒绝（第 710 轮）。
+        expect: (t) =>
+          mergeConsecutiveAssistant(
+            expectNormalizedUserText(expectAttachmentPlaceholders(t), { dropLeadingUntilUser: true }),
+            (prev, next) => (next.trim() ? next : prev),
+          ),
         expectToolCall: expectPiToolCall,
       }),
   });

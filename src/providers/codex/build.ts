@@ -981,6 +981,13 @@ function emitCodexEvent(
 function expectCodexRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
   let droppedUser = false;
   const projected = turns.map((turn): UnifiedTurn | null => {
+    // 写入循环 `if (!turnHasContent(t)) continue;` 根本不写这一轮：期望侧不能给它补占位，
+    // 否则回读里没有它、两侧轮数永远对不上（第 710 轮）。用户轮被跳过时，
+    // 后续助手轮在回读里会并入更早的一轮，下面的 slice 仍按 !sawUser 分支处理。
+    if (!turnHasContent(turn)) {
+      if (turn.role === 'user') droppedUser = true;
+      return null;
+    }
     if (turn.role !== 'user') {
       // 纯附件助手轮：build 把最后一个附件占位写成 final_answer，parse 会把它当正文
       if (!turn.text.trim()) {
@@ -1010,6 +1017,18 @@ function expectCodexRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
   if (!droppedUser) return projected;
   const firstUser = projected.findIndex((t) => t.role === 'user');
   return firstUser < 0 ? [] : projected.slice(firstUser);
+}
+
+/**
+ * 写后校验的完整期望投影。用户轮被丢弃后两侧助手轮会变相邻，回读时 `ensureAssistant`
+ * 把它们并成一楼、`acceptAssistant` 以最后一段正文覆盖（codex/parse.ts）；期望侧必须按
+ * 同一规则重建，否则合法交接被自己的 round-trip 校验拒绝（第 710 轮）。
+ */
+function expectCodexWritten(turns: UnifiedTurn[]): UnifiedTurn[] {
+  return mergeConsecutiveAssistant(
+    expectNormalizedUserText(expectCodexRoundTrip(turns)),
+    (prev, next) => (next.trim() ? next : prev),
+  );
 }
 
 /** 统一时间线 → 原生会话：无 into 则新建；有 into 且文件在则追加；replace 则整文件重写 */
@@ -1068,7 +1087,7 @@ export async function importTurnsToCodex(
           filePath: tmp,
           turns,
           provider: 'codex',
-          expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
+          expect: expectCodexWritten,
           expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
         }),
     });
@@ -1122,7 +1141,7 @@ export async function importTurnsToCodex(
             filePath: tmp,
             turns,
             provider: 'codex',
-            expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
+            expect: expectCodexWritten,
             expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
             // 目标末轮是助手轮时，追加的助手记录会被 parse 并进那一轮（ensureAssistant）；
             // 期望只含本次增量，按合并轮超集核对（与 claude 追加分支同一判定）。
@@ -1152,7 +1171,7 @@ export async function importTurnsToCodex(
         filePath: tmp,
         turns,
         provider: 'codex',
-        expect: (t) => expectNormalizedUserText(expectCodexRoundTrip(t)),
+        expect: expectCodexWritten,
         expectToolCall: (ev) => expectCodexToolCall(ev, cwd),
       }),
   });

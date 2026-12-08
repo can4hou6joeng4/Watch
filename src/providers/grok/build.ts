@@ -983,7 +983,9 @@ export function buildGrokUpdateLines(
  * （空正文且没有 Grok 能承载的过程事件）。附件占位已经进正文，不在此列。
  */
 function expectGrokRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
-  return expectNormalizedUserText(expectAttachmentPlaceholders(turns), { dropLeadingUntilUser: true }).filter(
+  return mergeConsecutiveAssistant(
+    expectNormalizedUserText(expectAttachmentPlaceholders(turns), { dropLeadingUntilUser: true }),
+  ).filter(
     (t) =>
       t.role !== 'assistant' ||
       t.text.trim() !== '' ||

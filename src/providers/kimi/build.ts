@@ -924,7 +924,9 @@ export async function importTurnsToKimi(
         filePath: tmp,
         turns,
         provider: 'kimi',
-        expect: (t) => expectNormalizedUserText(expectAttachmentPlaceholders(t)),
+        // 归一丢弃用户轮后两侧助手轮会变相邻，回读时 ensureAssistant 把它们并成一楼并以
+        // 空行拼接正文（kimi/parse.ts）；期望侧按同一规则重建（第 710 轮）。
+        expect: (t) => mergeConsecutiveAssistant(expectNormalizedUserText(expectAttachmentPlaceholders(t))),
         expectToolCall: expectKimiToolCall,
       }),
   });
