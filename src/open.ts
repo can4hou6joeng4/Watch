@@ -348,6 +348,9 @@ export function lookupMissHeadline(
  * `mappingDiagnostics` 只收**映射侧**的毛病（映射读不出来 / 刷新失败 / 写入失败 / 文件状态读不出来）：
  * 调用方命中后想保留它们，未命中时又想按「没查成」另作处理。以前命中就整块丢掉，
  * 映射刷新失败于是只表现为「本地库里的时间戳一直不更新」，没有任何提示。
+ *
+ * `hitDiagnostics` 只收**命中适配器自身**的降级警告（如 Codex 原生 rollout 权威无法核对）：
+ * 与「别家反查失败」分开，命中后调用方可以只保留这一份，而不必拿别家存储的毛病打扰用户。
  */
 export async function resolveById(
   sessionId: string,
@@ -357,6 +360,7 @@ export async function resolveById(
   diagnostics?: string[],
   lookupMisses?: LookupMiss[],
   mappingDiagnostics?: string[],
+  hitDiagnostics?: string[],
 ): Promise<{ adapter: ProviderAdapter; found: { ref: SessionRef; updatedAt: number } } | null> {
   // 会话 id 一律是各家 CLI 生成的 UUID，不会以空白开头结尾；而命令行里的首尾空白在终端里
   // 看不见（从 `watch sessions` / `chain list` 的表格里连空格复制、`$(…)` 带出换行都很常见）。
@@ -451,7 +455,10 @@ export async function resolveById(
       if (found) {
         // 反查成功但原生权威核对不了（Codex 状态库坏 + 同 thread 多份）时，适配器把
         // 降级事实放在 warnings；不能因为找到了就丢掉，否则 prompt / 首次 open 静默读旧分片。
-        for (const warning of found.warnings ?? []) diagnostics?.push(warning);
+        for (const warning of found.warnings ?? []) {
+          diagnostics?.push(warning);
+          hitDiagnostics?.push(warning);
+        }
         // 共享存储文件（OpenCode）：filePath 是整份库，记下来既证明不了会话存在，
         // 又会让 `recent` 把库的 mtime 当会话时间——不写映射，下次仍按 id 查原生存储。
         if (store && !a.sharedSessionFile) {
@@ -1784,8 +1791,9 @@ async function planOpenInProvider(
   // 命中也照样要披露（以前整块随 `lookup` 丢掉，用户只能感觉到「越用越慢」）
   const lookup: string[] = [];
   const mappingNotes: string[] = [];
+  const hitNotes: string[] = [];
   const misses: LookupMiss[] = [];
-  const source = await resolveById(sourceId, undefined, mapping, undefined, lookup, misses, mappingNotes);
+  const source = await resolveById(sourceId, undefined, mapping, undefined, lookup, misses, mappingNotes, hitNotes);
   if (!source) {
     const detail = lookup.length ? `（${lookup.join('；')}）` : '';
     // 与 openSession 同理：这条路径也会被链 id 撞上（`open <链 id> --to codex`）
@@ -1809,9 +1817,9 @@ async function planOpenInProvider(
       error: `${chainUse ? `${chainUse}；` : ''}未找到来源会话: ${escapeControlChars(sourceId)}${detail}。${typo ? `${typo}。` : ''}${indexed ? `${indexed}。` : ''}请确认 id 正确且该会话属于已安装登录的 CLI；${LOOKUP_NEXT_STEP}。本次未写入任何内容`,
     };
   }
-  // 来源命中了：映射侧的问题仍要进本次诊断（`--check` 与执行都会带出）。
-  // 没命中时它们已经在 `lookup` 里拼进错误，不重复加
-  for (const note of mappingNotes) diagnostics?.push(note);
+  // 来源命中了：映射侧与命中适配器自身的降级问题仍要进本次诊断（`--check` 与执行都会带出）。
+  // 没命中时它们已经在 `lookup` 里拼进错误，不重复加；别家反查失败的原因有意不带出。
+  for (const note of [...hitNotes, ...mappingNotes]) diagnostics?.push(note);
   const cwd = source.found.ref.cwd;
   // 预检与写入都用这个目录：它不在了要提前说，别等用户照着一句必失败的 cd 去执行
   const cwdInspection = await sessionCwdInspection(cwd);
