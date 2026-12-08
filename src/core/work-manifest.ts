@@ -320,8 +320,10 @@ export function extractPatchPaths(command: string): string[] {
  * （2026-12-07 审计）。分隔符允许 `-` / `.` 等字符（如 `EOF-1`、`PATCH.1`），
  * 否则捕获到的短 tag 永远等不到结束行（第 571 轮二次复核）。
  */
-function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arithmetic: number } {
-  const tags: string[] = [];
+type HeredocTag = { tag: string; stripTabs: boolean };
+
+function heredocTags(line: string, arithmeticStart = 0): { tags: HeredocTag[]; arithmetic: number } {
+  const tags: HeredocTag[] = [];
   let quote: '"' | "'" | null = null;
   // 算术上下文深度（`$(( … ))` / `(( … ))`）：里面的 `<<` 是移位，不是重定向。
   // 不区分的话 `n=$((1 << 4))` 会把 `4))` 当 heredoc tag，后面的真实补丁被整段吞掉。
@@ -343,7 +345,9 @@ function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arith
       quote = ch;
       continue;
     }
-    if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]!))) break;
+    // `#` 只有位于行首或空白 / shell 控制符之后才是注释起点（与 stripShellComments 同一规则）：
+    // 只认空白时 `cat a#b <<EOF` 会被当成注释，真实的 heredoc 分隔符没有排队。
+    if (ch === '#' && (i === 0 || /[\s;&|()<>]/.test(line[i - 1]!))) break;
     if (ch === '(' && line[i + 1] === '(') {
       arithmetic += 1;
       i += 1;
@@ -362,7 +366,11 @@ function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arith
     }
     if (arithmetic > 0) continue;
     let j = i + 2;
-    if (line[j] === '-') j += 1;
+    let stripTabs = false;
+    if (line[j] === '-') {
+      stripTabs = true;
+      j += 1;
+    }
     while (j < line.length && /\s/.test(line[j]!)) j += 1;
     if (line[j] === '\\') {
       j += 1;
@@ -370,7 +378,7 @@ function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arith
       const end = line.indexOf(line[j]!, j + 1);
       if (end < 0) break; // 未闭合引号：不猜，交给后续行按普通文本处理
       const tag = line.slice(j + 1, end);
-      if (tag) tags.push(tag);
+      if (tag) tags.push({ tag, stripTabs });
       i = end;
       continue;
     }
@@ -379,7 +387,7 @@ function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arith
       i = j;
       continue;
     }
-    tags.push(match[0]);
+    tags.push({ tag: match[0], stripTabs });
     i = j + match[0].length - 1;
   }
   return { tags, arithmetic };
@@ -388,7 +396,7 @@ function heredocTags(line: string, arithmeticStart = 0): { tags: string[]; arith
 function stripHeredocBodies(command: string): string {
   const lines = command.split('\n');
   const out: string[] = [];
-  let pending: string[] = [];
+  let pending: HeredocTag[] = [];
   let arithmetic = 0;
   for (const line of lines) {
     if (pending.length === 0) {
@@ -398,7 +406,11 @@ function stripHeredocBodies(command: string): string {
       arithmetic = scanned.arithmetic;
       continue;
     }
-    if (line.trim() === pending[0]) pending.shift();
+    // POSIX：`<<TAG` 的终止行必须整行精确等于 TAG；`<<-TAG` 只先剥前导 TAB，尾随空白仍不允许。
+    // 用 trim 会让 `  EOF` / `EOF  ` 提前结束正文，后面的真实补丁被当成 heredoc 数据整段剥掉。
+    const head = pending[0]!;
+    const candidate = head.stripTabs ? line.replace(/^\t+/, '') : line;
+    if (candidate === head.tag) pending.shift();
     out.push('');
   }
   return out.join('\n');
