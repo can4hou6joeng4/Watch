@@ -85,8 +85,10 @@ const responseCookieList = new RegExp(`(?=\\S)(?:${responseCookieHeader})${cooki
 // 由这一步接上。锚在头名后且要求从占位符 / 键值对开始，后面 `explanation: sid=…`
 // 这类说明文字不会被当成 Cookie 续扫命中。
 const cookiePlaceholder = /\[已隐去：[^\]\r\n]+\]/;
+// `(?=\\S)` 只是廉价守卫：头名后的第一对必然从非空白开始，而头名本身是后行断言。
+// 没有它时，`Cookie:` 后面一长串空格会在**每个**空格位置都向前扫一遍后行断言（平方级）。
 const inlineCookiePairChain = new RegExp(
-  `(?:${cookieHeader}|${quotedCookieOption.source}|${bareCookieOption.source})` +
+  `(?=\\S)(?:${cookieHeader}|${quotedCookieOption.source}|${bareCookieOption.source})` +
     `(?:${cookiePlaceholder.source}|${cookiePairName.source}${bareCookieHeaderValue.source}{8,})` +
     `(?:[ \\t]+${cookiePairName.source}${bareCookieHeaderValue.source}{8,})+`,
   'gi',
@@ -265,9 +267,11 @@ const KINDS: readonly CredentialKind[] = [
     // 位置判据（至少 16 位、含数字，`YOUR_API_KEY` 这类占位写法不动）。排在后面前缀规则之后：
     // 带厂商前缀的密钥已被换掉，不会重复计数。
     label: 'API 密钥头的值',
+    // 值首字符的字符类前瞻是守卫：后行断言以 `\s*` 收尾，长空白串里没有它会在每个位置
+    // 向前扫一遍（平方级）。值必然以该字符类开头，守卫不改变匹配集合。
     pattern:
-      /(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}/gi,
-    cut: /(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9._~+/=-]{8,}(?=…)/gi,
+      /(?=[A-Za-z0-9._~+/=-])(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}/gi,
+    cut: /(?=[A-Za-z0-9._~+/=-])(?<=(?:X-[A-Za-z0-9-]*Api-Key|api-key|X-Auth-Token|X-Auth-Key|X-Vault-Token)\\?["']?\s*[:=]\s*\\?["']?|(?<![\w-])apikey\\?["']?\s*[:=]\s*\\?["']?)[A-Za-z0-9._~+/=-]{8,}(?=…)/gi,
   },
   {
     // 识别常见的 Cookie / Set-Cookie 头和 --cookie 参数。`name=value` 的等号后至少有 8 个字符。
@@ -282,11 +286,11 @@ const KINDS: readonly CredentialKind[] = [
     // Bearer / Token 的值至少 20 位且含数字（`YOUR_API_KEY` 这类占位写法不动），
     // Basic 的值是 base64、至少 16 位。
     label: 'Authorization 头的值',
-    // 后行断言写在最前、且以 `\s+` 收尾：绝大多数位置在「前一个字符不是空白」这一步就失败，
-    // 不会在每个位置都向前扫一遍（把前瞻放进后行断言里会让长串无数字文本退化成平方级）。
+    // 值首字符的字符类前瞻是守卫，且必须在后行断言之前：后行断言以 `\s+` 收尾，没有守卫时
+    // 长空白串会在每个空格位置都向前扫一遍（平方级）。值必然以该字符类开头，匹配集合不变。
     pattern:
-      /(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{20,}|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{16,}/gi,
-    cut: /(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)[A-Za-z0-9._~+/=-]{8,}(?=…)|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{8,}(?=…)/gi,
+      /(?=[A-Za-z0-9+/=._~-])(?:(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{20,}|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{16,})/gi,
+    cut: /(?=[A-Za-z0-9+/=._~-])(?:(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?(?:Bearer|Token)\s+)[A-Za-z0-9._~+/=-]{8,}(?=…)|(?<=Authorization\\?["']?\s*[:=]\s*\\?["']?Basic\s+)[A-Za-z0-9+/=]{8,}(?=…))/gi,
   },
 ];
 
