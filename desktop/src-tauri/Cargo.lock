@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.631"
+version = "0.1.632"
 dependencies = [
  "serde_json",
  "tauri",
