@@ -134,6 +134,18 @@ function newMsgId(): string {
 }
 
 /** UnifiedTurn[] → Claude JSONL 行（Rich：thinking / tool_use / tool_result / 最终 text） */
+/**
+ * 用户轮 content 为空时的占位文本（第 713 轮）：取最后一条非空 text 事件，否则「空消息」。
+ * Messages API 拒绝空 content，parse 也会整条丢弃该 user 记录；写入与 round-trip 期望共用这一份。
+ */
+function userFallbackText(turn: UnifiedTurn): string {
+  const rows = (turn.events ?? [])
+    .filter((e) => e.kind === 'text')
+    .map((e) => (e.detail ?? e.summary ?? '').trim())
+    .filter(Boolean);
+  return rows.at(-1) ?? '[空消息]';
+}
+
 export function buildClaudeLines(
   turns: UnifiedTurn[],
   sessionId: string,
@@ -211,6 +223,9 @@ export function buildClaudeLines(
           content.push({ type: 'text', text: placeholder });
         }
       }
+      // content 不能为空数组（第 713 轮）：正文与可还原附件都没有时落一条占位文本，
+      // 否则 parse 整条丢弃该 user 记录、round-trip 拒绝整次导入。期望侧对称预测。
+      if (content.length === 0) content.push({ type: 'text', text: userFallbackText(turn) });
       record.message = { role: 'user', content };
       push(record);
       continue;
@@ -265,7 +280,11 @@ function expectClaudeRoundTrip(turns: UnifiedTurn[]): UnifiedTurn[] {
       // 用户粘贴 `<user_query>…</user_query>` 包裹的提示时，写出的是原文、回读只剩内层。
       const unwrapped = unwrapUserQuery(t.text);
       const base = unwrapped === t.text ? t : { ...t, text: unwrapped };
-      if (filePlaces.length === 0) {
+      const hasImage = (t.events ?? []).some((e) => claudeImageBlock(e));
+      if (filePlaces.length === 0 && !hasImage && !t.text.trim()) {
+        // build 对空 content 补占位文本（第 713 轮），parse 回读后它就是正文
+        out.push({ ...base, text: userFallbackText(t) });
+      } else if (filePlaces.length === 0) {
         out.push(base);
       } else {
         // build 原样写 t.text、parse 按 `\n\n` 拼块；若这里 trim 掉末尾换行，
