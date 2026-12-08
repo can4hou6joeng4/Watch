@@ -55,6 +55,13 @@ export type TextHeadDetail = {
  * 字符——对「取 cwd 字段 / 判首行」这类用途无损。文件短于 `maxBytes` 时全部返回。
  */
 export async function readTextHeadDetail(filePath: string, maxBytes: number): Promise<TextHeadDetail> {
+  // 先判类型再 open：FIFO 没有写端时 open 会永久阻塞（stat 本身不会），调用方就算先 stat
+  // 也有 stat→open 的 TOCTOU 窗口，这里是导出的核心 API，必须自己守。
+  // 目录放行：交给 read 给出 EISDIR，保留既有分档。
+  const info = await stat(filePath);
+  if (!info.isFile() && !info.isDirectory()) {
+    throw new Error(`不是普通文件（可能是命名管道 FIFO 或设备文件）：${escapeControlChars(filePath)}`);
+  }
   const handle = await open(filePath, 'r');
   try {
     const buffer = Buffer.allocUnsafe(Math.max(0, maxBytes));

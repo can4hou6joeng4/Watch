@@ -214,12 +214,16 @@ async function safeRealpath(target: string): Promise<string | null> {
  * `Store.missingChainMessage()` 与 `cmdAdopt` 都在同步上下文里（前者是 `Store` 方法、后者在
  * `catch` 里直接拼文案），所以给一份同步实现，而不是把它们改成异步。
  *
- * 只调 `realpathSync`、不碰别的：两者都能解析时才敢说「同一个目录」；读不出来退回 `normalizePath`
- * 的字符串比较——读不出来不能反过来讲成「就是同一个」。
+ * 只调 `realpathSync.native`、不碰别的：两者都能解析时才敢说「同一个目录」；读不出来退回
+ * `normalizePath` 的字符串比较——读不出来不能反过来讲成「就是同一个」。
+ *
+ * 必须用 `.native`：JS 实现的 `realpathSync` 在大小写不敏感卷（macOS 默认 APFS）上保留调用方
+ * 写法的大小写，`/x/Project` 与 `/x/project` 是同一 inode 却被判成不同目录；native 返回磁盘
+ * 上的真实写法，与异步 `realpath` 一致（第 707 轮审计实测）。
  */
 export function sameDirectorySync(a: string, b: string): boolean {
   try {
-    return normalizePath(realpathSync(a)) === normalizePath(realpathSync(b));
+    return normalizePath(realpathSync.native(a)) === normalizePath(realpathSync.native(b));
   } catch {
     return normalizePath(a) === normalizePath(b);
   }
