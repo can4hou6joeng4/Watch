@@ -30,12 +30,14 @@ const STRUCTURAL_KEYS = new Set(['slug', 'type', 'tone', 'url']);
 
 // 行数组里的结构列：这些值不是文案，而是渲染用的标识。
 // mechanismItems 每行是 [icon 名, 标题, 正文]（build-site 直接拼 /icons.svg#<名>）；
-// paths 每行是 [路径, 入口, 证据, 分类, 状态]（分类同时是 data-category、徽章颜色与筛选键）。
+// paths 每行是 [路径, 入口, 证据, 分类, 状态]（分类同时是 data-category、徽章颜色与筛选键）；
+// antigravityItems 每行是 [标题, 命令, 说明]（命令是要照抄的标识符，译走即失效）。
 // 语言包会把它们当普通词收录（de.json 里 search / limited 本就是独立键），译走后图标消失、
 // 徽章变色、筛选一行不剩，而 site:locales 与 site:build 都不报错。
 const STRUCTURAL_CELLS = new Map([
   ['mechanismItems', new Set([0])],
   ['paths', new Set([3])],
+  ['antigravityItems', new Set([1])],
 ]);
 
 const isStructuralCell = (key, cellIndex) => cellIndex !== undefined && STRUCTURAL_CELLS.get(key)?.has(cellIndex) === true;
