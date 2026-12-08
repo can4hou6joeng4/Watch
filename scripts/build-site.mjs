@@ -318,7 +318,7 @@ function renderGuidePage(page) {
       case 'steps':
         return `<ol class="guide-steps">${block.items.map((item, idx) => `<li id="step-${idx + 1}"><h3>${esc(item.title)}</h3><p>${esc(item.body)}</p></li>`).join('')}</ol>`;
       case 'code':
-        return `<div class="command-list"><div class="command-row"><code>${esc(block.code)}</code><button class="icon-button" data-copy="${esc(block.code)}" title="${t.copy}" aria-label="${t.copy}">${icon('copy')}</button></div></div>`;
+        return `<div class="command-list"><div class="command-row"><code>${esc(block.code)}</code><button class="icon-button" data-copy="${esc(block.code)}" data-copied="${esc(t.copied)}" data-copy-error="${esc(t.copyError)}" title="${t.copy}" aria-label="${t.copy}">${icon('copy')}</button></div></div>`;
       case 'table':
         return `<div class="table-scroll"><table class="compat-table"><thead><tr>${block.headers.map((h) => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${block.rows.map((row) => `<tr>${row.map((cell) => `<td>${esc(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
       default:

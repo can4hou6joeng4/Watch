@@ -1,6 +1,31 @@
 (() => {
   'use strict';
-  const { text: t, samples, agents } = JSON.parse(document.getElementById('demoData').textContent);
+  const demoData = document.getElementById('demoData');
+  if (!demoData) {
+    // 指南页只加载代码复制按钮，没有演示区元素：单独接管复制，
+    // 否则下面第一行就会因 #demoData 缺失抛错，整段脚本（含复制监听）都不会执行。
+    const toast = document.getElementById('copyToast');
+    const message = document.getElementById('toastMessage');
+    let timer;
+    const show = (text) => {
+      if (!toast || !message) return;
+      clearTimeout(timer); message.textContent = text; toast.hidden = false;
+      timer = setTimeout(() => { toast.hidden = true; }, 3000);
+    };
+    document.querySelectorAll('[data-copy]').forEach((button) => button.addEventListener('click', async () => {
+      const text = button.dataset.copy || '';
+      const ok = button.dataset.copied || 'Copied';
+      const fail = button.dataset.copyError || 'Copy failed';
+      try { await navigator.clipboard.writeText(text); show(ok); }
+      catch {
+        const area = document.createElement('textarea'); area.value = text; area.style.position = 'fixed'; area.style.opacity = '0'; document.body.appendChild(area); area.select();
+        try { if (!document.execCommand('copy')) throw new Error('Copy unavailable'); show(ok); } catch { show(fail); }
+        area.remove();
+      }
+    }));
+    return;
+  }
+  const { text: t, samples, agents } = JSON.parse(demoData.textContent);
   const $ = (id) => document.getElementById(id);
   const targetId = '22222222-2222-4222-8222-222222222222';
   let sample = samples[0];
