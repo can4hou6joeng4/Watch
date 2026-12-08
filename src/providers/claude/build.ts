@@ -196,7 +196,10 @@ export function buildClaudeLines(
       userCount += 1;
       const record = baseRecord();
       record.type = 'user';
-      const content: unknown[] = [{ type: 'text', text: turn.text }];
+      // 正文为空（纯附件轮）时不写空 text 块：Messages API 拒绝空文本块，
+      // 写出侧与助手侧（下方 `if (turn.text.trim())`）保持同一守卫。
+      const content: unknown[] = [];
+      if (turn.text.trim()) content.push({ type: 'text', text: turn.text });
       for (const ev of turn.events ?? []) {
         const block = claudeImageBlock(ev);
         if (block) {
