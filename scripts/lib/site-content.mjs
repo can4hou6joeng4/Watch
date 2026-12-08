@@ -1,4 +1,6 @@
-export const siteDate = '2026-11-23';
+// 站点级日期：页脚、JSON-LD、llms.txt 与页面清单共用。有日期性的站点改动时同步这里；
+// 页脚经 {date} 占位符渲染，改它不需要动 9 个语言包。构建会拒绝早于已发布指南 modified 的值。
+export const siteDate = '2026-11-30';
 export const siteUrl = 'https://relay.bobochang.cn';
 export const repo = 'https://github.com/can4hou6joeng4/Watch';
 export const maintainer = { name: 'can4hou6joeng4', url: 'https://bobochang.cn', github: 'https://github.com/can4hou6joeng4', locality: 'Guangzhou' };
@@ -80,7 +82,7 @@ export const content = {
       ['Claude Code 和 Codex 对比之后想两个都用，切换时怎么不丢上下文？', 'Watch 不评测哪家更好。两家都装好并认证后，用 Watch 在两者之间接力：Claude → Codex 走官方导入预览，Codex → Claude 走 CLI 适配器转换；两条路径都保留工作目录。不同格式可能降级部分事件，结果会列出降级项。'],
       ['会话会经过 Watch 的云端服务器吗？', 'Watch 是本地会话工具，不提供自己的中继服务器。部分原生会话创建路径会调用目标 CLI，可能联网；目标 Agent 继续调用模型时，也按它自身的服务与隐私规则通信。本地转换不等于全流程离线。'],
       ['可以保证无损转换或零写入风险吗？', '不能。新建或整文件替换有原子写和反解校验，部分追加路径的保护范围不同。Codex 官方路径使用独立执行日志、目标锁与读后验证；完整边界见架构文档。'],
-    ], fleet: 'The Fleet · 船队', license: 'MIT License', updated: '页面更新 ' + siteDate, footerNote: 'Relieve the watch. The voyage never stalls.', notFound: '页面不存在', notFoundText: '这个地址没有对应页面。', back: '返回会话演示', otherLanguage: 'English homepage',
+    ], fleet: 'The Fleet · 船队', license: 'MIT License', updated: '页面更新 {date}', footerNote: 'Relieve the watch. The voyage never stalls.', notFound: '页面不存在', notFoundText: '这个地址没有对应页面。', back: '返回会话演示', otherLanguage: 'English homepage',
   },
   en: {
     antigravityTitle: 'Antigravity CLI: same-product resume and import', antigravityIntro: 'Official entry points reviewed; not integrated into Watch. These are Antigravity operations, not Watch conversion commands.', antigravityStatus: 'Officially documented / Not Watch-validated', antigravityItems: [
@@ -120,6 +122,6 @@ export const content = {
       ['I use both Claude Code and Codex. How do I move between them without losing context?', 'Watch does not rank the two. With both installed and authenticated, hand sessions across: Claude → Codex uses the official import preview, Codex → Claude uses the CLI adapter conversion; both keep the working directory. Some events may be degraded between formats, and the result lists what was degraded.'],
       ['Does history pass through a Watch cloud server?', 'Watch has no relay server of its own. Some native session creation routes invoke the target CLI and may access its network services. Model continuation also follows that service\u2019s privacy and model rules. Local conversion does not mean an entirely offline workflow.'],
       ['Is conversion lossless or risk-free?', 'No. New files and whole-file replacements have atomic writes and parse-back checks, while some append paths have different protections. Official Codex imports use their own journal, target lock and read-back verification. See the architecture for exact boundaries.'],
-    ], fleet: 'THE FLEET', license: 'MIT License', updated: 'Page updated ' + siteDate, footerNote: 'Relieve the watch. The voyage never stalls.', notFound: 'Page not found', notFoundText: 'There is no page at this address.', back: 'Return to the session demo', otherLanguage: '中文版首页',
+    ], fleet: 'THE FLEET', license: 'MIT License', updated: 'Page updated {date}', footerNote: 'Relieve the watch. The voyage never stalls.', notFound: 'Page not found', notFoundText: 'There is no page at this address.', back: 'Return to the session demo', otherLanguage: '中文版首页',
   },
 };
