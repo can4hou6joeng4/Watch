@@ -651,6 +651,9 @@ async function writeOpencodeTurns(
           const pId = nextId('prt', messageTime + 2 + i);
           db.prepare('INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)').run(pId, msgId, ref.sessionId, messageTime + 2 + i, messageTime + 2 + i, partData);
         }
+        // 事务内读后校验按 part 的 time_created 全局排序回读：下一轮必须排在
+        // 本轮所有 part 之后，否则时间交错会让合法写入被判成顺序不一致并整次回滚。
+        lastMessageTime = Math.max(lastMessageTime, messageTime + 1 + attachmentParts.length);
         continue;
       }
 
@@ -744,7 +747,9 @@ async function writeOpencodeTurns(
           addTextPart(buildStepStartPartData());
           addTextPart(buildTextPartData(turn.text, textPartTime + 1));
           addTextPart(buildStepFinishPartData('stop'));
+          lastMessageTime = Math.max(lastMessageTime, textPartTime);
         }
+        lastMessageTime = Math.max(lastMessageTime, partTime);
       } else {
         const msgId = nextId('msg', messageTime);
         const completedTime = messageTime + (turn.events?.length ?? 0) * 100 + 500;
@@ -762,6 +767,7 @@ async function writeOpencodeTurns(
         for (const partData of attachmentParts) addPart(partData);
         if (hasText) addPart(buildTextPartData(turn.text, partTime + 1));
         addPart(buildStepFinishPartData('stop'));
+        lastMessageTime = Math.max(lastMessageTime, partTime);
       }
     }
     db.prepare('UPDATE session SET time_updated = ? WHERE id = ?').run(nowMs(), ref.sessionId);
