@@ -773,12 +773,15 @@ export function summarize(text: string, fallback: string): string {
  * 先在时间线侧收敛，否则写回全量、parse 合并导致 round-trip 不对称。
  * 文本按 parse 的拼接约定用空行连接，events 保持先后顺序。
  */
-export function mergeConsecutiveAssistant(turns: UnifiedTurn[]): UnifiedTurn[] {
+export function mergeConsecutiveAssistant(
+  turns: UnifiedTurn[],
+  mergeText: (prev: string, next: string) => string = (prev, next) => [prev, next].filter((s) => s.trim()).join('\n\n'),
+): UnifiedTurn[] {
   const out: UnifiedTurn[] = [];
   for (const t of turns) {
     const prev = out.at(-1);
     if (t.role === 'assistant' && prev?.role === 'assistant') {
-      prev.text = [prev.text, t.text].filter((s) => s.trim()).join('\n\n');
+      prev.text = mergeText(prev.text, t.text);
       if (t.events?.length) prev.events = [...(prev.events ?? []), ...t.events];
       // 目标只保留一条回复时，后续独立轮次的真实用量不能凭空消失。
       if (t.usage) {
