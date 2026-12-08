@@ -1107,8 +1107,9 @@ export async function importTurnsToGrok(
   // 一次导入横跨 chat_history / updates / summary 三份文件，每个 writeFileAtomic 各自提交：
   // 第二个失败时第一个已经落盘，而 describeWriteFailureReason() 对 errno 固定附加
   // 「本次未写入任何内容」；原生 /resume 读的 updates 仍是旧内容，重试又会因 chat 已有增量被跳过。
-  // 所以记下已提交的写入，失败时逆序回滚：into 模式每份都有上一代 .bak，用 rename 原子换回
-  // （不占磁盘，磁盘满时也能成功）；新会话模式恢复 chat 原文、删除新建的 updates。
+  // 所以记下已提交的写入，失败时逆序回滚：into 模式对原本存在的文件用上一代 .bak
+  // rename 原子换回（不占磁盘，磁盘满时也能成功），原本不存在的文件直接删除；
+  // 新会话模式恢复 chat 原文、删除新建的 updates。
   const committed: { filePath: string; restore: () => Promise<void> }[] = [];
   const writeInTransaction = async (
     filePath: string,
@@ -1116,11 +1117,25 @@ export async function importTurnsToGrok(
     extra?: { verify?: (tmpPath: string) => Promise<void> },
   ): Promise<void> => {
     const withBackup = Boolean(into?.filePath);
+    // 写入前是否存在决定回滚方式：目标原本不存在时 writeFileAtomic 不会留下 .bak，
+    // 回滚必须是删除新文件；rename 一个不存在的备份会失败，留下 chat 已回滚、
+    // updates 仍是新内容的半写状态（第 708 轮审计：updates.jsonl 原本缺失时）。
+    let existedBefore = false;
+    if (withBackup) {
+      try {
+        await lstat(filePath);
+        existedBefore = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
     await writeFileAtomic(filePath, content, { backup: withBackup, ...extra });
     committed.push({
       filePath,
       restore: withBackup
-        ? () => rename(`${filePath}.bak`, filePath)
+        ? existedBefore
+          ? () => rename(`${filePath}.bak`, filePath)
+          : () => rm(filePath, { force: true })
         : filePath === chatPath
           ? () => writeFileAtomic(chatPath, preWriteChat ?? '')
           : () => rm(filePath, { force: true }),

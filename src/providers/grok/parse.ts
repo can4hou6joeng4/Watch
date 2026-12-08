@@ -210,7 +210,10 @@ export async function parseGrokSession(ref: SessionRef): Promise<UnifiedTurn[]> 
       }
 
       const assistant = ensureAssistant(turns, timestamp, 'grok');
-      if (content.trim()) assistant.text = content;
+      // 同一助手轮可能由多条 assistant 行组成（工具轮前后的说明 + 最终答复）：
+      // 后一行覆盖前一行会静默丢掉前面的正文（第 708 轮审计，真实采样 221 行 / 14582 字符）。
+      // 与上方工具轮合并分支同一拼接口径；Grok 没有可承载中间说明的 text 事件通道。
+      if (content.trim()) assistant.text = assistant.text ? `${assistant.text}\n\n${content}` : content;
       for (const tc of freshCalls) {
         const t = asRecord(tc);
         if (!t) continue;
