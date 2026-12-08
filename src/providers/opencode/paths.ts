@@ -9,7 +9,15 @@ import { escapeControlChars, cliOutputPreview } from '../../core/display.js';
 import { assertDataDirectory } from '../../core/provider-directory.js';
 
 export function opencodeDbPath(): string {
-  if (process.env.WATCH_OPENCODE_DB) return process.env.WATCH_OPENCODE_DB;
+  const fromEnv = process.env.WATCH_OPENCODE_DB;
+  // `:memory:` 每个连接各是一份独立空库：写入报成功、关闭即丢，opencode 也读不到；
+  // 读路径则会把空库讲成「这个目录没聊过」。它是跨进程共享的原生存储，不接受临时库（第 713 轮）。
+  if (fromEnv === ':memory:') {
+    throw new Error(
+      'WATCH_OPENCODE_DB 不能是 :memory:：内存库随连接消失，写入看似成功却无法保留、opencode 也读不到；请指向一个真实的库文件路径（仅 WATCH_DB 支持 :memory: 且会披露）',
+    );
+  }
+  if (fromEnv) return fromEnv;
   const root = opencodeNativeDataRoot();
   // 默认数据根被普通文件占住时，stat 库路径会得到 ENOTDIR；不能当成「没有库」。
   assertDataDirectory(root, 'OpenCode 数据目录');
@@ -83,11 +91,21 @@ function describeSqliteFailure(raw: string): { reason: string; hint: string } {
   return { reason: `无法识别的 SQLite 错误：${cliOutputPreview(raw, 200)}`, hint: '确认该库文件是否可读，必要时先备份再让 opencode 重建' };
 }
 
-/** 打开 / 查询库失败：SQLite 的错误不带 errno，也不说该修哪个路径 */
-export function opencodeDbSqliteError(dbPath: string, action: '打开' | '查询', error: unknown): Error {
+/** 打开 / 查询 / 写入库失败：SQLite 的错误不带 errno，也不说该修哪个路径 */
+export function opencodeDbSqliteError(dbPath: string, action: '打开' | '查询' | '写入', error: unknown): Error {
   const raw = error instanceof Error ? error.message : String(error);
   const { reason, hint } = describeSqliteFailure(raw);
   return new Error(`无法${action} OpenCode 数据库 ${escapeControlChars(dbPath)}：${reason}——${hint}`);
+}
+
+/**
+ * 是不是 node:sqlite 抛出的错误（本机实测带 `code: 'ERR_SQLITE_ERROR'` 与数字 errcode）。
+ * 写入事务里混着本仓库自己的中文校验错误，它们没有这个 code，
+ * 不能被当成 SQLite 原文再包一层（第 713 轮）。
+ */
+export function isOpencodeSqliteError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' && code.startsWith('ERR_SQLITE');
 }
 
 /** 一张都没有就可能不是 opencode 的库；只要命中任意必备表就按 opencode 的库处理 */
