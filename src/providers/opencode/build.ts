@@ -13,6 +13,7 @@ import {
   ensureOpencodeDbDir,
   opencodeDbPath,
   opencodeDbSqliteError,
+  isOpencodeSqliteError,
   probeOpencodeDbFile,
 } from './paths.js';
 
@@ -520,6 +521,11 @@ export async function importTurnsToOpencode(
       try { db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw error;
     }
+  } catch (error) {
+    // 事务内（BEGIN / 写 message/part / COMMIT）的 SQLite 错误同样是英文原文且不带路径，
+    // 与打开 / 查询两档统一中文化；本函数自己的中文校验错误没有 ERR_SQLITE code，原样抛出
+    if (isOpencodeSqliteError(error)) throw opencodeDbSqliteError(dbPath, '写入', error);
+    throw error;
   } finally {
     try { db.close(); } catch { /* ignore */ }
   }
