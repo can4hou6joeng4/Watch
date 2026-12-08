@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFileAtomic } from '../../core/atomic.js';
 import { inspectCwd, type CwdInspection } from '../../core/cwd.js';
-import { parseJsonObject } from '../../core/jsonl.js';
+import { asJsonObject, parseJsonObject } from '../../core/jsonl.js';
 import { describePathReadFailureReason, isMissingPathError } from '../../core/read-text.js';
 import { assistantOnlyIncrementReason, assistantTurnTextForWrite, mergeConsecutiveAssistant, userTurnTextForWrite } from '../../core/rich.js';
 import { expectAttachmentPlaceholders, expectNormalizedUserText, verifyWrittenTurns } from '../../core/verify.js';
@@ -617,8 +617,11 @@ function nextTurnId(lines: string[]): number {
     if (!line.trim()) continue;
     const event = parseJsonObject(line);
     if (!event) continue;
-    if (event.type === 'turn.ended') {
-      const turnId = typeof event.turnId === 'number' ? event.turnId : -1;
+    // turnId 出现在多种记录里：turn.ended 是顶层数字，loop 事件是 event.turnId 字符串。
+    // 只统计 turn.ended 会让进程被杀 / 崩溃留下的未收尾轮（没有 turn.ended）被新轮复用同一个 id。
+    const loop = asJsonObject(event.event);
+    for (const raw of [event.turnId, loop?.turnId]) {
+      const turnId = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : -1;
       if (turnId > maxTurn) maxTurn = turnId;
     }
   }
