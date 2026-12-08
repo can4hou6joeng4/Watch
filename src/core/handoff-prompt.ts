@@ -600,6 +600,9 @@ function closeOpenBlocks(body: string[]): string[] {
     /^ {0,3}(?:<[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
   const startsHtmlBlock = (s: string): boolean =>
     htmlBlockStart.test(s) || htmlBlockTag.test(s) || htmlBlockLoneTag.test(s);
+  // CommonMark：除类型 7 外的 HTML 块都能打断段落，类型 7 不能。
+  const htmlBlockType7 = (s: string): boolean =>
+    !htmlBlockStart.test(s) && !htmlBlockTag.test(s) && htmlBlockLoneTag.test(s);
   // 列表容器的内容缩进栈。CommonMark 先处理容器块：列表项的内容行至少缩进到内容列，
   // 代码块没有 lazy 延续，所以围栏是否随容器结束只取决于它开在哪一层列表项里。
   // 顶层围栏的缩进只是开围栏自身的缩进，不是容器，不能当边界。
@@ -719,8 +722,12 @@ function closeOpenBlocks(body: string[]): string[] {
     }
     // 行内的 HTML 注释段先剥离，剩下的可见文本才参与标签计数
     countTags(scanComments(stripCodeSpans(line)));
-    if (startsHtmlBlock(line)) htmlBlock = true;
-    paragraph = line.trim() !== '' && !startsBlock(line);
+    const type7 = htmlBlockType7(line);
+    // 段落续行上的类型 7 标签只是段落文本：若当成 HTML 块，其后的真围栏会被当原始
+    // HTML 吞掉，EOF 也不补闭合，固定小节与免责声明全部落进代码块（第 712 轮）。
+    if (startsHtmlBlock(line) && !(paragraph && type7)) htmlBlock = true;
+    // 类型 7 在段落里是惰性续行，段落仍开着（否则下一个独占标签行又会被误判为块开头）。
+    paragraph = line.trim() !== '' && (!startsBlock(line) || (paragraph && type7));
   }
   // 顺序先内后外：`<!--` 到 `-->` 之间的一切（包括 `</details>`）都会被当成注释文本，
   // 围栏里的行同理。开围栏时 details 只会是围栏外层打开的，所以先关围栏。
