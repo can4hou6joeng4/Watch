@@ -851,17 +851,26 @@ fn escape_csh_history(text: &str, shell: &str) -> String {
 /// 两种语义结果一致 —— 于是统一传 `/bin/sh <脚本>`，引号全部收进脚本。
 #[cfg(not(target_os = "windows"))]
 fn write_launch_script(shell: &str, command: &str) -> Result<PathBuf, String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut dir = std::env::temp_dir();
     if dir.to_string_lossy().chars().any(char::is_whitespace) {
         dir = PathBuf::from("/tmp");
     }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path = dir.join(format!("watch-launch-{}-{nanos}.sh", std::process::id()));
+    write_launch_script_at(&dir, shell, command, nanos)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_launch_script_at(dir: &Path, shell: &str, command: &str, nanos: u128) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_LAUNCH_SCRIPT: AtomicU64 = AtomicU64::new(0);
+    // Wall-clock resolution can be coarser than concurrent requests.
+    let seq = NEXT_LAUNCH_SCRIPT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("watch-launch-{}-{nanos}-{seq}.sh", std::process::id()));
     // 命令最终由目标 shell 再解析一遍：csh / tcsh 的 `!` 历史展开发生在引号解析之前，
     // 必须在写进脚本前转义（第 708 轮审计）。
     let inner = format!("{command}; exec {}", sh_quote(shell));
@@ -1560,6 +1569,23 @@ mod tests {
         for shell in ["/bin/zsh", "/bin/bash", "/bin/sh", "/opt/homebrew/bin/fish"] {
             assert_eq!(escape_csh_history("echo a!b", shell), "echo a!b", "{shell}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_launch_scripts_do_not_collide_at_the_same_clock_tick() {
+        let dir = std::env::temp_dir();
+        let tick = 17;
+        let first = super::write_launch_script_at(&dir, "/bin/sh", "echo synthetic-first", tick).unwrap();
+        let second = super::write_launch_script_at(&dir, "/bin/sh", "echo synthetic-second", tick);
+        let first_body = std::fs::read_to_string(&first).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        let second = second.unwrap();
+        let second_body = std::fs::read_to_string(&second).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        assert_ne!(first, second);
+        assert!(first_body.contains("synthetic-first"));
+        assert!(second_body.contains("synthetic-second"));
     }
 
     #[cfg(unix)]
