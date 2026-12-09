@@ -676,6 +676,7 @@ dependencies = [
 name = "desktop"
 version = "0.1.634"
 dependencies = [
+ "libc",
  "serde_json",
  "tauri",
  "tauri-build",
