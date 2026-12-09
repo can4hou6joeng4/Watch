@@ -751,7 +751,7 @@ function chainRecordFailureWarning(store: Store, cwd: string, chainId: string | 
   if (!emptyChain) return `链记录失败: ${reason}`;
   return (
     `链记录失败: ${reason}；链「${escapeControlChars(emptyChain)}」本身已经在本地库里（建链是单独一次提交），` +
-    `但这条链上没有任何切换记录——本次切换没有记到链上（链尾没有切换）；重跑同一条命令即可补上`
+    `但这条链上没有任何切换记录——本次切换没有记到链上（链尾没有切换）；请先核对目标会话，再检查本地库并恢复链绑定，不要直接重跑切换`
   );
 }
 
