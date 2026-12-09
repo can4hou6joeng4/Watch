@@ -183,6 +183,20 @@ export function alternatePagesFor(page, pages, locales) {
   return Object.keys(locales).map((locale) => byLocale.get(locale));
 }
 
+/**
+ * 站内自引用链接改指当前语言的同名页面（第 714 轮审计）。
+ * 指南来源里互链 Watch 自己的页面时，英文源写的是 `/en/...` 的 canonical；译文原样保留
+ * 会把 ja / de 读者送回英文页，尽管同语言页面已经生成。外链与没有本地化版本的页面保持原样。
+ * `url` 是结构性字段（不翻译），这一步是渲染期改写，不要求语言包为 URL 建条目。
+ */
+export function localizeSiteUrl(url, locale, pages, siteUrl) {
+  if (typeof url !== 'string' || !url.startsWith(`${siteUrl}/`)) return url;
+  const hit = pages.find((page) => page.canonical === url);
+  if (!hit) return url;
+  const sameLocale = pages.find((page) => page.alternateGroup === hit.alternateGroup && page.locale === locale);
+  return sameLocale?.canonical ?? url;
+}
+
 export function renderSitemap({ pages, siteUrl, locales, defaultLocale, buildDate }) {
   validatePageManifest({ pages, siteUrl, locales, defaultLocale, buildDate });
   // Hreflang stays in HTML. The feed is loc/lastmod only, and Search Console is

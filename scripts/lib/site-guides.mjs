@@ -410,7 +410,8 @@ export const guides = [
   {
     id: 'context-limit-vs-usage-limit-handoff',
     published: '2026-09-21',
-    modified: '2026-10-14',
+    // 2026-11-14 复核了来源，modified 必须不早于来源核对日期（guideDateIssues 构建守卫）
+    modified: '2026-11-14',
     status: 'published',
     locales: {
       zh: {

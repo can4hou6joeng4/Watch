@@ -13,7 +13,7 @@ import { isStructuralKey } from './apply-site-locale.mjs';
 export const CHROME_FALLBACK = new Set([
   'Language', 'Home', 'Frequently Asked Questions', 'Official Sources & Acceptance Records',
   'WATCH TECHNICAL GUIDE / SESSION HANDOFF', 'Published', 'Modified', 'Applies to',
-  'Return to Watch Home', 'Download Watch Desktop',
+  'Return to Watch Home', 'Download Watch Desktop', 'Checked',
 ]);
 
 function collectStrings(value, out, translatable, key, parent, cellIndex) {
@@ -69,10 +69,12 @@ export function collectEnglishStrings(contentEn, guideList) {
 /**
  * 用户指南里写「从 v0.1.x 起……」会把逐版本流水带进长期文档；版本一变，读者看到的仍是历史。
  * 只查手写指南的 zh / en 正文（不是首页的版本展示位，也不是 docs/evidence 的验收记录）。
+ * 草稿不渲染、也不参与语言包缺键判定，草稿里的版本流水不该让整轮构建失败（第 714 轮审计）。
  */
 export function guideVersionHistoryIssues(guideList) {
   const issues = [];
   for (const guide of guideList) {
+    if (guide.status !== 'published') continue;
     for (const locale of ['zh', 'en']) {
       const value = guide.locales?.[locale];
       if (!value) continue;
@@ -81,6 +83,29 @@ export function guideVersionHistoryIssues(guideList) {
       for (const text of strings) {
         const token = text.match(/\bv0\.1\.\d+\b/i)?.[0];
         if (token) issues.push({ guide: guide.id, locale, token, text: text.slice(0, 120) });
+      }
+    }
+  }
+  return issues;
+}
+
+/**
+ * 指南的 `modified` 不得早于它引用的任何来源核对日期（`sources[].accessed`）。
+ * 来源重新核对后忘了改 modified，页面会同时印出「Modified: 2026-10-14」与「(Checked 2026-11-14)」，
+ * sitemap / JSON-LD 的 lastmod 也停在旧值，搜索引擎看到的还是旧时间（第 714 轮审计）。
+ * 与 collectEnglishStrings 一致：草稿不渲染，不参与判定。
+ */
+export function guideDateIssues(guideList) {
+  const issues = [];
+  for (const guide of guideList) {
+    if (guide.status !== 'published' || !guide.modified) continue;
+    for (const [locale, value] of Object.entries(guide.locales ?? {})) {
+      const sources = value && typeof value === 'object' ? value.sources : undefined;
+      if (!Array.isArray(sources)) continue;
+      for (const source of sources) {
+        const accessed = source && typeof source === 'object' ? source.accessed : undefined;
+        if (typeof accessed !== 'string' || accessed <= guide.modified) continue;
+        issues.push({ guide: guide.id, locale, modified: guide.modified, accessed, label: source.label });
       }
     }
   }

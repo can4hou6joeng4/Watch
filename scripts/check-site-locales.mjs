@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { content, defaultLocaleList, locales } from './lib/site-content.mjs';
 import { guides } from './lib/site-guides.mjs';
-import { collectEnglishStrings, guideVersionHistoryIssues, localeGaps, localeTokenIssues } from './lib/site-locales-status.mjs';
+import { collectEnglishStrings, guideDateIssues, guideVersionHistoryIssues, localeGaps, localeTokenIssues } from './lib/site-locales-status.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const localeDir = path.join(root, 'scripts/lib/site-locales');
@@ -23,6 +23,13 @@ if (versionHistory.length) {
   console.log(`指南正文含 ${versionHistory.length} 处 v0.1.x 版本流水：逐版本说明只进 Releases。`);
   for (const issue of versionHistory.slice(0, sampleLimit)) {
     console.log(`  ⚠ ${issue.guide}/${issue.locale} ${issue.token} ← ${JSON.stringify(issue.text.slice(0, 90))}`);
+  }
+}
+const guideDates = guideDateIssues(guides);
+if (guideDates.length) {
+  console.log(`${guideDates.length} 处指南来源核对日期晚于 modified：页面会印出互相矛盾的日期。`);
+  for (const issue of guideDates.slice(0, sampleLimit)) {
+    console.log(`  ⚠ ${issue.guide}/${issue.locale} accessed ${issue.accessed} > modified ${issue.modified}`);
   }
 }
 
@@ -75,5 +82,8 @@ if (tokenProblem) {
 if (versionHistory.length) {
   console.log(`\n${versionHistory.length} 处指南版本流水会让站点正文随发版陈旧：改成当前行为描述，版本历史只进 Releases。`);
 }
-if (missingPacks.length || incomplete || tokenProblem || versionHistory.length) process.exit(1);
+if (guideDates.length) {
+  console.log(`\n${guideDates.length} 处来源核对日期晚于指南 modified：核对来源后同步更新 modified。`);
+}
+if (missingPacks.length || incomplete || tokenProblem || versionHistory.length || guideDates.length) process.exit(1);
 console.log(`\n全部 ${files.length} 个语言包与英文源一致。`);
