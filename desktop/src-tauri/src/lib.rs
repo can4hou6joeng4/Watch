@@ -498,10 +498,34 @@ fn open_args(source_id: &str, provider_id: Option<&str>, check: bool) -> Vec<Str
     args
 }
 
+// Fixed query variants form the boundary for future read supervision.
+// Target writes, import preparation/confirmation and diagnostics stay outside.
+enum DesktopReadQuery<'a> {
+    ResolveCwd { session_id: &'a str },
+    Recent { cwd: Option<&'a str> },
+}
+
+impl DesktopReadQuery<'_> {
+    fn invocation(self) -> (CliLaunch, Vec<String>) {
+        match self {
+            Self::ResolveCwd { session_id } => (CliLaunch::Wrapper, open_args(session_id, None, false)),
+            Self::Recent { cwd } => (CliLaunch::DirectReadOnly, recent_args(cwd)),
+        }
+    }
+}
+
+fn run_desktop_read_query(query: DesktopReadQuery<'_>) -> Result<Value, String> {
+    let (launch, args) = query.invocation();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cli_json_with_launch(&refs, launch)
+}
+
 /// 输入会话 ID，全局反查其 cwd（等价 `watch open <id> --json`，只查询不修改）
 #[tauri::command]
 async fn resolve_cwd(session_id: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_cli_json_owned(open_args(&session_id, None, false)))
+    tauri::async_runtime::spawn_blocking(move || {
+        run_desktop_read_query(DesktopReadQuery::ResolveCwd { session_id: &session_id })
+    })
         .await
         .map_err(|e| format!("resolve_cwd 任务失败: {e}"))?
 }
@@ -521,9 +545,7 @@ fn recent_args(cwd: Option<&str>) -> Vec<String> {
 #[tauri::command]
 async fn list_recent_sessions(cwd: Option<String>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let args = recent_args(cwd.as_deref());
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_cli_json_with_launch(&refs, CliLaunch::DirectReadOnly)
+        run_desktop_read_query(DesktopReadQuery::Recent { cwd: cwd.as_deref() })
     })
         .await
         .map_err(|e| format!("list_recent_sessions 任务失败: {e}"))?
@@ -1296,6 +1318,17 @@ mod tests {
             open_args("--to", Some("codex"), true),
             expected(&["open", "--to", "codex", "--check", "--json", "--", "--to"]),
         );
+    }
+
+    #[test]
+    fn desktop_read_dispatch_keeps_fixed_argv_and_existing_launchers() {
+        use super::{CliLaunch, DesktopReadQuery};
+        let (launch, resolve) = DesktopReadQuery::ResolveCwd { session_id: "--to" }.invocation();
+        assert!(matches!(launch, CliLaunch::Wrapper));
+        assert_eq!(resolve, ["open", "--json", "--", "--to"]);
+        let (launch, recent) = DesktopReadQuery::Recent { cwd: Some("/synthetic project") }.invocation();
+        assert!(matches!(launch, CliLaunch::DirectReadOnly));
+        assert_eq!(recent, ["recent", "--json", "--cwd", "/synthetic project"]);
     }
 
     #[test]
