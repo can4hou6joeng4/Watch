@@ -77,12 +77,13 @@ try {
   } catch (error) {
     problems.push(`缺少 watch-core/package.json（运行期 --version / doctor 会报未知版本）：${error instanceof Error ? error.message : String(error)}`);
   }
-  // Rust 桥在打包态实际执行 watch-core/src/cli.ts 与 watch-core/node_modules/tsx/dist/cli.mjs
+  // Rust 桥在打包态需要 watch-core/src/cli.ts 与 tsx 的命令包装器和直启加载器
   // （desktop/src-tauri/src/lib.rs 的 run_cli_json）：只核对 esbuild / smol-toml 时，
   // 资源映射被改名也能通过发布门禁，安装后每次调用都报「找不到 CLI」或「请先 npm install」。
   for (const [label, relative] of [
     ['watch-core/src/cli.ts', 'src/cli.ts'],
     ['watch-core/node_modules/tsx/dist/cli.mjs', 'node_modules/tsx/dist/cli.mjs'],
+    ['watch-core/node_modules/tsx/dist/loader.mjs', 'node_modules/tsx/dist/loader.mjs'],
   ]) {
     try {
       const info = await stat(path.join(core, relative));
