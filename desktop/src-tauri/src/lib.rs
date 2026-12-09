@@ -365,20 +365,46 @@ fn parse_cli_json(stdout: &str, stderr: &str, exit_code: i32) -> Result<Value, S
     serde_json::from_str(json).map_err(|e| format!("解析 CLI JSON 失败: {e}"))
 }
 
+#[derive(Clone, Copy)]
+enum CliLaunch {
+    Wrapper,
+    DirectReadOnly,
+}
+
+fn cli_loader(repo: &Path, launch: CliLaunch) -> PathBuf {
+    repo.join(match launch {
+        CliLaunch::Wrapper => "node_modules/tsx/dist/cli.mjs",
+        CliLaunch::DirectReadOnly => "node_modules/tsx/dist/loader.mjs",
+    })
+}
+
+fn configure_cli_launch(cmd: &mut Command, launch: CliLaunch, loader: &Path, cli: &Path) {
+    if matches!(launch, CliLaunch::DirectReadOnly) {
+        cmd.arg("--import");
+    }
+    cmd.arg(loader).arg(cli);
+}
+
 fn run_cli_json(args: &[&str]) -> Result<Value, String> {
+    run_cli_json_with_launch(args, CliLaunch::Wrapper)
+}
+
+fn run_cli_json_with_launch(args: &[&str], launch: CliLaunch) -> Result<Value, String> {
     let repo = repo_root()?;
     let cli = repo.join("src/cli.ts");
     if !cli.exists() {
         return Err(format!("找不到 CLI: {}", cli.display()));
     }
-    let tsx_entry = repo.join("node_modules/tsx/dist/cli.mjs");
+    let tsx_entry = cli_loader(&repo, launch);
     if !tsx_entry.exists() {
         return Err("仓库根缺少 node_modules，请先 npm install".into());
     }
     let node = resolve_node()?;
     ensure_node_version(&node)?;
     let mut cmd = Command::new(&node);
-    cmd.current_dir(&repo).arg(&tsx_entry).arg(&cli).args(args);
+    cmd.current_dir(&repo);
+    configure_cli_launch(&mut cmd, launch, &tsx_entry, &cli);
+    cmd.args(args);
     if let Some(path) = shell_path() {
         cmd.env("PATH", path);
     }
@@ -494,7 +520,11 @@ fn recent_args(cwd: Option<&str>) -> Vec<String> {
 /// 获取最近记录的会话列表（等价 `watch recent --json --cwd <cwd>`）
 #[tauri::command]
 async fn list_recent_sessions(cwd: Option<String>) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_cli_json_owned(recent_args(cwd.as_deref())))
+    tauri::async_runtime::spawn_blocking(move || {
+        let args = recent_args(cwd.as_deref());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_cli_json_with_launch(&refs, CliLaunch::DirectReadOnly)
+    })
         .await
         .map_err(|e| format!("list_recent_sessions 任务失败: {e}"))?
 }
@@ -1214,6 +1244,27 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn readonly_recent_launcher_imports_loader_without_changing_wrapper_argv() {
+        let root = std::path::Path::new("watch-core");
+        let cli = root.join("src/cli.ts");
+        for (launch, expected) in [
+            (super::CliLaunch::DirectReadOnly, "loader.mjs"),
+            (super::CliLaunch::Wrapper, "cli.mjs"),
+        ] {
+            let loader = super::cli_loader(root, launch);
+            let mut command = std::process::Command::new("node");
+            super::configure_cli_launch(&mut command, launch, &loader, &cli);
+            let args: Vec<_> = command.get_args().collect();
+            assert!(loader.ends_with(expected));
+            if matches!(launch, super::CliLaunch::DirectReadOnly) {
+                assert_eq!(args, ["--import".as_ref(), loader.as_os_str(), cli.as_os_str()]);
+            } else {
+                assert_eq!(args, [loader.as_os_str(), cli.as_os_str()]);
+            }
+        }
+    }
+
     use super::{
         codex_confirm_args, codex_open_command, codex_prepare_args, codex_status_args,
         codex_thread_url, fixed_node_candidates, is_plan_id, is_uuid, node_candidates_in_path,
