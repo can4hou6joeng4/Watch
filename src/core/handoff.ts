@@ -548,7 +548,7 @@ export async function assertTargetUnchanged(
  * 这一档连「有没有变」都不知道，静默等于向读者断言「没变过」。三态由 `probeSourceState()`
  * 区分，`sourceChangeSince()` 把「量不出来」单独成档并给出原因。
  */
-export type SourceStateSnapshot = { size: number; mtimeMs: number };
+export type SourceStateSnapshot = { size: number; mtimeMs: number; fileIdentity?: string };
 
 /** stat 来源文件的三态：ok / 现在不存在 / 量不出来（权限、I/O、被同名目录占住） */
 export type SourceStateProbe =
@@ -562,7 +562,8 @@ export async function probeSourceState(filePath: string): Promise<SourceStatePro
     if (!st.isFile()) {
       return { state: 'unreadable', reason: '它现在不是普通文件（被同名目录或设备文件占住了）' };
     }
-    return { state: 'ok', snapshot: { size: st.size, mtimeMs: st.mtimeMs } };
+    const fileIdentity = st.ino === 0 ? undefined : `${st.dev}:${st.ino}`;
+    return { state: 'ok', snapshot: { size: st.size, mtimeMs: st.mtimeMs, fileIdentity } };
   } catch (error) {
     const reason = describePathReadFailureReason(error);
     return isMissingPathError(error)
@@ -605,7 +606,10 @@ export async function sourceChangeSince(
     return { kind: 'unverifiable', reason: `读取后再量时${after.reason}` };
   }
   const { size, mtimeMs } = after.snapshot;
-  if (size === before.size && mtimeMs === before.mtimeMs) return { kind: 'unchanged' };
+  // An atomic replacement can preserve both size and modification time.
+  const replaced = before.fileIdentity !== undefined &&
+    after.snapshot.fileIdentity !== undefined && before.fileIdentity !== after.snapshot.fileIdentity;
+  if (!replaced && size === before.size && mtimeMs === before.mtimeMs) return { kind: 'unchanged' };
   return { kind: 'changed', from: before.size, to: size, growth: size > before.size };
 }
 
