@@ -316,7 +316,9 @@ function buildAssistantMessageData(opts: { time: number; completedTime: number; 
     mode: 'build',
     agent: 'build',
     variant: 'high',
-    path: { cwd: opts.cwd, root: '/' },
+    // root 必须由 cwd 推导：Windows 的 `C:\Users\x` 根是 `C:\`，写死 '/' 会让 path 元数据自相矛盾
+    // （official-export.ts 的同一字段就是 path.parse(cwd).root）。
+    path: { cwd: opts.cwd, root: path.parse(opts.cwd).root },
     cost: 0,
     tokens: { total: input + output, input, output, reasoning: 0, cache: { write: 0, read: 0 } },
     modelID: model.modelID ?? 'gpt-5.6-luna',
@@ -668,6 +670,14 @@ async function writeOpencodeTurns(
       // 原来的 `existingUserIds[userIndex - 1]` 永远取不到值——只要写过 user 轮，
       // lastUserMessageId 就非空并先命中；批次以 assistant 开头时 userIndex 为 0，下标 -1 是 undefined。
       const parentId = lastUserMessageId || existingUserIds[existingUserIds.length - 1];
+      if (!parentId) {
+        // 两处都为空：来源以 assistant 轮开头，目标会话里也没有任何 user 消息。
+        // 不写缺 parentID 的孤儿 assistant（OpenCode 原生与 official-export 都会拒绝它），
+        // 事务随调用方 ROLLBACK，库内容保持写入前状态。
+        throw new Error(
+          'OpenCode 的 assistant 消息必须挂在一条 user 消息下（parentID），但目标会话里没有 user 消息可挂；本次未写入任何内容。请换一个有历史的目标会话，或先向目标写入用户提问',
+        );
+      }
       const model = defaultModel(turn.provider);
       const hasToolEvents = turn.events?.some((e) => e.kind === 'tool_call') ?? false;
       const hasText = turn.text.trim().length > 0;
