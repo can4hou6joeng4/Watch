@@ -1099,6 +1099,9 @@ export function buildHandoffPrompt(
       if (!headed) {
         body.push(`### ${roleLabel(turn.role)}`);
         body.push('');
+        // 置真后再进过程记录分支：否则同一轮会再补一次逐字相同的「### 角色」标题，
+        // 读起来像两轮（verbose / full 档位 eventsPerTurn 非 0 时才可见）。
+        headed = true;
       }
       for (const event of compactEvents) {
         body.push(renderEvent(maskEventCredentials(event, credentials), limits.textLimit, stats, detailCharLength(event)));
