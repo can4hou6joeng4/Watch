@@ -9,6 +9,9 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use tauri::Manager;
 
+#[cfg(target_os = "macos")]
+mod recent_deadline;
+
 /// CLI 运行时根目录（含 src/cli.ts 与 node_modules/tsx）。
 /// 开发态 = 仓库根（CARGO_MANIFEST_DIR/../..）；打包态 = 应用 Resources/watch-core。
 static CORE_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -408,7 +411,21 @@ fn run_cli_json_with_launch(args: &[&str], launch: CliLaunch) -> Result<Value, S
     if let Some(path) = shell_path() {
         cmd.env("PATH", path);
     }
-    let output = cmd.output().map_err(|e| format!("启动 tsx 失败: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let output = match launch {
+        CliLaunch::DirectReadOnly => recent_deadline::capture(&mut cmd, std::time::Duration::from_secs(30)),
+        CliLaunch::Wrapper => cmd.output(),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let output = cmd.output();
+    let output = output.map_err(|e| {
+        if cfg!(target_os = "macos") && matches!(launch, CliLaunch::DirectReadOnly)
+            && e.kind() == std::io::ErrorKind::TimedOut {
+            "读取近期会话超时，未返回部分列表；可稍后刷新。".to_string()
+        } else {
+            format!("启动 tsx 失败: {e}")
+        }
+    })?;
     parse_cli_json(
         &String::from_utf8_lossy(&output.stdout),
         &String::from_utf8_lossy(&output.stderr),
